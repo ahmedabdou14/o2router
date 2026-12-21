@@ -15,4 +15,4 @@
 
 - [ ] Preserves all Bifrost OSS invariants in `AGENTS.md` (no `BifrostContextKeyIsEnterprise`, no `app/enterprise/`, `IS_ENTERPRISE=false`, offline trust-based licensing).
 - [ ] No secrets, tokens, private prompts, or personal emails included.
-- [ ] Commits include `Signed-off-by` certifying the DCO and contribution terms in [CONTRIBUTING.md](CONTRIBUTING.md).
+- [ ] Commits include `Signed-off-by` certifying the DCO and contribution terms in [CONTRIBUTING.md](../CONTRIBUTING.md).
