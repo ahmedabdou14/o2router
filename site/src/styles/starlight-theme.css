@@ -1,0 +1,275 @@
+/* Starlight (/docs/*) only. Marketing pages never load this file, so they stay light. */
+
+/* Chambers have no outline on the light canvas and a 3:1 outline on the dark one. */
+:root {
+  --ec-frame-border: transparent;
+}
+
+/* Dark tokens for docs. The media block covers readers without JavaScript, where Starlight
+   cannot set data-theme. */
+:root[data-theme='dark'] {
+  --canvas: #0e0f10;
+  --sheet: #16181a;
+  --surface: #1d2023;
+  --hairline: #2a2d31;
+  --control-border: #6b7179;
+  --ink: #ecedee;
+  --ink-2: #c4c8cd;
+  --muted: #9ba1a8;
+  --accent: #75c9a8;
+  --accent-press: #5dbb96;
+  --on-accent: #0e0f10;
+  --bar-ref: #6b7179;
+  --warn: #e8b05c;
+  --bad: #f2867d;
+  --ec-frame-border: var(--control-border);
+  color-scheme: dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    --canvas: #0e0f10;
+    --sheet: #16181a;
+    --surface: #1d2023;
+    --hairline: #2a2d31;
+    --control-border: #6b7179;
+    --ink: #ecedee;
+    --ink-2: #c4c8cd;
+    --muted: #9ba1a8;
+    --accent: #75c9a8;
+    --accent-press: #5dbb96;
+    --on-accent: #0e0f10;
+    --bar-ref: #6b7179;
+    --warn: #e8b05c;
+    --bad: #f2867d;
+    --ec-frame-border: var(--control-border);
+    color-scheme: dark;
+  }
+}
+
+:root,
+:root[data-theme='light'],
+:root[data-theme='dark'] {
+  --sl-font: var(--font-sans);
+  --sl-font-mono: var(--font-mono);
+  --sl-nav-height: 3.5rem;
+  --sl-line-height: 1.6;
+  --sl-content-width: 48rem;
+
+  --sl-color-white: var(--ink);
+  --sl-color-gray-1: var(--ink);
+  --sl-color-gray-2: var(--ink-2);
+  --sl-color-gray-3: var(--muted);
+  --sl-color-gray-4: var(--control-border);
+  --sl-color-gray-5: var(--hairline);
+  --sl-color-gray-6: var(--surface);
+  --sl-color-gray-7: var(--sheet);
+  --sl-color-black: var(--canvas);
+
+  /* Pine is reserved for focus rings; links and current items are ink. */
+  --sl-color-accent-low: var(--surface);
+  --sl-color-accent: var(--ink);
+  --sl-color-accent-high: var(--ink);
+  --sl-color-text: var(--ink-2);
+  --sl-color-text-accent: var(--ink);
+  --sl-color-text-invert: var(--canvas);
+
+  --sl-color-bg: var(--canvas);
+  --sl-color-bg-nav: var(--canvas);
+  --sl-color-bg-sidebar: var(--canvas);
+  --sl-color-bg-inline-code: var(--surface);
+  --sl-color-hairline: var(--hairline);
+  --sl-color-hairline-light: var(--hairline);
+  --sl-color-hairline-shade: var(--hairline);
+
+  --sl-shadow-sm: none;
+  --sl-shadow-md: none;
+  --sl-shadow-lg: none;
+
+  /* Asides stay neutral; the word in their title carries the meaning. */
+  --sl-color-blue-low: var(--surface);
+  --sl-color-blue: var(--ink-2);
+  --sl-color-blue-high: var(--ink);
+  --sl-color-purple-low: var(--surface);
+  --sl-color-purple: var(--ink-2);
+  --sl-color-purple-high: var(--ink);
+  --sl-color-green-low: var(--surface);
+  --sl-color-green: var(--ink-2);
+  --sl-color-green-high: var(--ink);
+  --sl-color-orange-low: var(--surface);
+  --sl-color-orange: var(--warn);
+  --sl-color-orange-high: var(--ink);
+  --sl-color-red-low: var(--surface);
+  --sl-color-red: var(--bad);
+  --sl-color-red-high: var(--ink);
+}
+
+h1,
+h2,
+h3,
+h4,
+h5,
+h6,
+strong,
+b,
+th,
+dt,
+.sl-markdown-content :is(h1, h2, h3, h4, h5, h6, strong, b, th, dt) {
+  font-weight: 600;
+}
+
+.sl-markdown-content :is(h2, h3) {
+  font-weight: 500;
+}
+
+h1#_top {
+  font-stretch: 94%;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+
+.sl-markdown-content h2 {
+  font-stretch: 94%;
+  letter-spacing: -0.015em;
+  text-wrap: balance;
+}
+
+.sl-markdown-content p {
+  text-wrap: pretty;
+}
+
+.sl-markdown-content a:not(.sl-anchor-link, [role='tab']) {
+  color: var(--ink);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+
+.sl-markdown-content a:not(.sl-anchor-link, [role='tab']):hover {
+  text-decoration-thickness: 2px;
+}
+
+header.header {
+  border-bottom: 1px solid var(--control-border);
+  box-shadow: none;
+}
+
+.site-title img {
+  width: 84px;
+  height: 24px;
+}
+
+.sidebar-content a[aria-current='page'],
+.sidebar-content a[aria-current='page']:hover,
+.sidebar-content a[aria-current='page']:focus {
+  border-inline-start: 2px solid var(--ink);
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  font-weight: 500;
+}
+
+starlight-toc a,
+mobile-starlight-toc a {
+  border-inline-start: 2px solid transparent;
+}
+
+starlight-toc a[aria-current='true'],
+mobile-starlight-toc a[aria-current='true'] {
+  color: var(--ink);
+  border-inline-start: 2px solid var(--ink);
+  border-radius: 0;
+}
+
+starlight-toc h2,
+.right-sidebar-panel h2 {
+  font-weight: 500;
+}
+
+.sl-markdown-content :not(pre) > code {
+  font-size: 0.9375em;
+  padding: 0.08em 0.25em;
+  border: 0;
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.sl-markdown-content table {
+  font-variant-numeric: tabular-nums lining-nums;
+  border-collapse: collapse;
+}
+
+/* Instrument chambers: no fake window chrome, flat frames, 44px copy target. */
+.expressive-code .frame {
+  box-shadow: none;
+}
+
+.expressive-code .frame.is-terminal .header::before {
+  display: none;
+}
+
+.expressive-code .frame.is-terminal:not(.has-title) .header {
+  display: none;
+}
+
+.expressive-code .frame.is-terminal:not(.has-title) pre {
+  border-top: var(--ec-brdWd) solid var(--ec-brdCol);
+  border-radius: calc(var(--ec-brdRad) + var(--ec-brdWd));
+}
+
+.expressive-code .copy button {
+  width: 2.75rem;
+  height: 2.75rem;
+}
+.expressive-code .frame.has-title .header { min-height: 44px; padding-inline-end: 48px; }
+.expressive-code .frame.has-title .copy { top: 0; inset-block-start: 0; }
+
+starlight-tabs [role='tab'] { min-height: 44px; }
+.sl-link-card { border-color: var(--control-border); }
+@media (max-width: 640px), (hover: none) {
+  .expressive-code .copy { opacity: 1; }
+  .expressive-code .copy button { opacity: 1; }
+}
+
+/* Starlight controls: 44px tall with a 3:1 border (WCAG 1.4.11). */
+site-search button[data-open-modal],
+starlight-theme-select select,
+starlight-lang-select select,
+.pagination-links a {
+  min-height: 2.75rem;
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-control);
+  background: var(--sheet);
+  color: var(--ink);
+  box-shadow: none;
+}
+
+site-search dialog {
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-panel);
+  background: var(--sheet);
+  box-shadow: none;
+}
+
+site-search .pagefind-ui__search-input {
+  height: 2.75rem;
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-control);
+  background: var(--canvas);
+  color: var(--ink);
+  font-family: var(--font-sans);
+}
+
+site-search mark {
+  background: var(--surface);
+  color: var(--ink);
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+}
+
+.card {
+  border-color: var(--control-border);
+  border-radius: var(--radius-panel);
+  box-shadow: none;
+}

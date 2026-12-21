@@ -1,0 +1,92 @@
+---
+title: Authenticate with JWTs
+description: Verify bearer JWTs from your OIDC issuers before built-in auth runs and map their claims to a virtual key and user.
+---
+
+import ConfigExample from '../../../../components/ConfigExample.astro';
+
+Accept bearer tokens from your identity provider, verify their issuer and audience, and map a verified claim to an existing virtual key. This is inference authentication, not dashboard sign-in.
+
+## Example
+
+Require a token from one issuer. Map two groups to virtual keys supplied through the gateway environment.
+
+<ConfigExample id="plugins/jwtauth" />
+
+## Before you start
+
+- **An issuer the gateway can reach.** The gateway reads `<issuer>/.well-known/openid-configuration` and the JWKS it names. Discovery runs on the first token, not at startup, so the gateway starts while the issuer is down. The outbound client allows private and loopback addresses, refuses redirects, times out after 10 seconds, and uses the top-level `egress` CA file and proxy. Without network access, point `static_jwks_path` at a local JWKS file instead.
+- **An exact `issuer` value.** The token's `iss` claim selects the issuer entry by exact string match, trailing slash included.
+- **An audience.** Each issuer needs `audience` or `client_id`, which must appear in the token's `aud`. Only `skip_client_check: true` removes that check.
+- **Virtual keys.** Every value a claim maps to must be an existing virtual key in the gateway's governance config. Keep them in environment variables, as the example does.
+
+Set `O2ROUTER_EXAMPLE_VK_PLATFORM` and `O2ROUTER_EXAMPLE_VK_RESEARCH` to two virtual keys before starting. A missing variable stops startup. If no group maps to a key, the request continues without one and the gateway's built-in auth decides: it refuses a verified user that no virtual key covers unless the issuer sets `admit_users_without_vk`.
+
+## Keep users from different issuers separate
+
+Two issuers can assign the same `sub` value to different people. [OpenID Connect identifies a user by both issuer and subject](https://openid.net/specs/openid-connect-core-1_0.html#ClaimStability). With multiple issuers, set a nonempty `user_id_prefix` on each. Startup fails if two prefixes match or one starts with the other. For example, `staff:` and `partner:` turn `123` into `staff:123` and `partner:123`.
+
+A single issuer can omit the prefix to keep existing IDs. Choose prefixes that won't reuse existing user IDs. When adding or changing a prefix, update user-specific grants and limits and reauthorize per-user MCP credentials. User-scoped counters and cache entries stay with the old ID. Budget subject mappings still use the original verified claim.
+
+## Options
+
+| Option | Default | Effect |
+|---|---|---|
+| `require_auth` | `false` | Refuse requests that carry no bearer token. When off, they go to built-in auth unchanged. |
+| `passthrough_non_jwt` | `false` | Let bearer values that are not JWTs, such as `sk-inl-` or `sk-bf-` keys, continue to the next auth step. When off, they are refused. |
+| `strip_bearer` | `true` | Remove the `Authorization` header after verification. |
+| `verify_timeout` | `5s` | Upper bound for one verification, including a first discovery. |
+| `issuers[].allowed_algs` | issuer's advertised asymmetric algorithms | Accepted signing algorithms. |
+| `issuers[].vk_claim`, `claim_to_vk_claim` with `claim_to_vk`, `static_vk` | none | How the virtual key is chosen, tried in that order. |
+| `issuers[].user_claim`, `email_claim` | `sub`, `email` | Claims recorded as the caller's user ID and email. Dotted paths read nested claims. |
+| `issuers[].user_id_prefix` | empty | Added verbatim to a nonempty user claim. Required for each issuer when you configure more than one. |
+| `issuers[].admit_users_without_vk` | `false` | Serve a verified user that no virtual key covers as a key-less request, with no virtual key limits, even when `enforce_auth_on_inference` is on. A virtual key the request carries is still enforced. |
+| `issuers[].max_token_lifetime` | off | Refuse tokens whose `exp` minus `iat` is longer, so a removed user's tokens stop within this window. |
+| `issuers[].jwks_refresh_interval`, `unknown_kid_cooldown` | `15m`, `30s` | How often keys are refreshed, and how soon an unknown key ID may trigger a refetch. |
+| `issuers[].jwks_cache_path` | off | Keep the last good keys on disk so verification survives an issuer outage across restarts. Cannot be combined with `static_jwks_path`. |
+
+To accept O2 Router API keys and JWTs on the same gateway, enable [`apikeys`](/docs/plugins/apikeys/) in `hybrid` mode and set `passthrough_non_jwt: true` here. `jwtauth` runs first.
+
+## Check it works
+
+Use your deployment's [admin credentials](/docs/settings/admin-and-audit/). On a new deployment with the setup lock active:
+
+```bash
+curl -fsS -H "X-Bifrost-Setup-Token: $O2ROUTER_SETUP_TOKEN" \
+  http://127.0.0.1:8081/api/o2router/status | jq '.modules.jwtauth'
+```
+
+`issuer_count` is `1` and `require_auth` is `true`. A request without a token is refused:
+
+```bash
+curl -sS "${O2ROUTER_API_URL}/v1/chat/completions" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "openai/gpt-4o-mini", "messages": [{"role": "user", "content": "ping"}]}'
+```
+
+```json
+{"error":{"code":"missing_token","message":"Bearer token required.","type":"authentication_error"}}
+```
+
+Send the same request with `-H "Authorization: Bearer ${ID_TOKEN}"`, where `ID_TOKEN` comes from your issuer for the `o2router-gateway` audience. It succeeds and `verified_total` goes up by one.
+
+## When something fails
+
+Every refusal is `401` with `type: authentication_error` and a `WWW-Authenticate: Bearer` header. The `code` says why:
+
+| `code` | Meaning |
+|---|---|
+| `missing_token` | No bearer token and `require_auth` is on. |
+| `invalid_token` | Not a JWT (and `passthrough_non_jwt` is off), or verification failed: bad signature, wrong audience, expired, disallowed algorithm, or the issuer could not be reached. |
+| `unknown_issuer` | The token's `iss` matches no configured `issuer`. |
+| `token_lifetime_exceeded` | The token has no `iat` or `exp`, or lives longer than `max_token_lifetime`. |
+| `subject_lookup_failed` | For an issuer with `subject_claim` set, strict claim decoding failed or the claim was missing, invalid, or did not resolve to a valid budget subject. A store failure returns the same code. |
+
+For verification failures logged as `jwtauth: bearer token verification failed`, the gateway includes the issuer but omits the detailed cause when budget subject mapping is enabled, since the cause can include claim values. Budget subject store failures are logged without backend details.
+
+`rejected_total` in status counts all of these. Startup fails if no issuer is listed, an `issuer` is not an `http` or `https` URL, or an issuer has neither `audience` nor `client_id`.
+
+## Related
+
+- [Configuration reference](/docs/configuration/#multi-issuer-jwt-auth-pluginsjwtauth) for the full field list, including budget subject mapping.
+- [Authentication and scopes](/docs/guides/using-the-api/#authentication-and-scopes) for what callers send.

@@ -1,0 +1,59 @@
+{
+  "disable_onboarding": true,
+  "client": {
+    "enable_logging": true,
+    "disable_content_logging": true,
+    "allowed_origins": ["http://localhost:3000", "http://localhost:3001"]
+  },
+  "framework": {
+    "pricing": {
+      "pricing_url": "file:///app/data/pricing.json",
+      "model_parameters_url": "file:///app/data/pricing.json",
+      "mcp_library_sync_interval": 0,
+      "live_models_sync_interval": 0
+    }
+  },
+  "providers": {
+    "openai": {
+      "keys": [{
+        "id": "compose-mock",
+        "name": "compose-mock",
+        "value": "sk-mock-e2e",
+        "models": ["mock-gpt-4o"],
+        "weight": 1
+      }],
+      "network_config": {
+        "base_url": "http://fixture:8091",
+        "allow_private_network": true,
+        "default_request_timeout_in_seconds": 60,
+        "max_retries": 0
+      }
+    }
+  },
+  "governance": {
+    "auth_config": {
+      "is_enabled": true,
+      "admin_username": "admin",
+      "admin_password": "env.O2ROUTER_ADMIN_PASSWORD"
+    },
+    "virtual_keys": [{
+      "id": "vk-compose",
+      "name": "compose",
+      "value": "sk-bf-e2e-test",
+      "is_active": true,
+      "allow_all_providers": true
+    }]
+  },
+  "plugins": [{
+    "name": "otel",
+    "enabled": true,
+    "config": {
+      "service_name": "o2router-compose",
+      "collector_url": "http://openobserve:5080/api/default/v1/traces",
+      "protocol": "http",
+      "trace_type": "genai_extension",
+      "disable_content_logging": true,
+      "headers": {"Authorization": "Basic ZGV2QGlubGFuZC5sb2NhbDpJbmxhbmQtZGV2LW9ubHktMQ=="}
+    }
+  }]
+}

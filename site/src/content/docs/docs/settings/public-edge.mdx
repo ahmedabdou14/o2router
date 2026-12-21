@@ -1,0 +1,62 @@
+---
+title: Public Routes, Edge, and Probes
+description: Choose which inference routes to serve, set public request limits, trust a reverse proxy, and check readiness.
+---
+
+import ConfigExample from '../../../../components/ConfigExample.astro';
+
+## Allow only the routes you use
+
+The public listener never serves the dashboard or management routes, including `/api`, `/ws`, `/metrics`, and `/v1/mcp`. The default `passthrough` mode keeps all public routes. Use `allowlist` to expose fewer of them. This example keeps model inference, Anthropic Messages, and the engine's `/health`, while omitting groups such as audio, images, and stateful operations.
+
+<ConfigExample id="settings/public-edge" surface="gateway" />
+
+Add a group such as `mcp` to enable it. To allow one route without its group, use `extra_routes` with the exact registered `METHOD /template`. It cannot open an admin route. If you publish O2 Router under a URL prefix, strip it at the reverse proxy; the gateway does not support `server.base_path`.
+
+## Limit requests and trust a reverse proxy
+
+The example also enables header checks and caps each request body at 10 MiB. Add `body_budget_bytes` if you also want a total budget for bodies being read concurrently. See [the `edge` reference](/docs/configuration/#top-level-o2routeryaml-sections) for the other header and connection limits.
+
+If a reverse proxy appends `X-Forwarded-For`, add its connecting address and the number of appending hops to the same `edge` block. Replace the documentation address with your proxy's actual address:
+
+```yaml
+edge:
+  trusted_proxies: [192.0.2.10/32]
+  trusted_proxy_hops: 1
+```
+
+O2 Router ignores forwarding headers from other peers when `trusted_proxies` is set. Add `allowed_cidrs` if you also want to restrict the resolved caller address. For browser clients, set `restrict_cors: true` and list the allowed origins under `allowed_origins`; CORS is not an authentication rule.
+
+## Apply the settings
+
+In Helm, the `edge` block belongs under `gateway.o2routerYaml`. Use `gateway.ingress` to publish the public Service and terminate inbound TLS through your ingress controller. The standalone listener address is a [process setting](/docs/settings/process-and-egress/#choose-a-listen-address-and-config-files).
+
+For an embedded gateway, pass the same policy with `gateway.WithEdge`:
+
+```go
+gw, err := gateway.New(gateway.WithEdge(edge.Config{
+	Mode:          edge.ModeAllowlist,
+	AllowedGroups: []edge.RouteGroup{edge.GroupHealth, edge.GroupInference, edge.GroupAnthropic},
+	HardenHeaders: true,
+	MaxBody:       10 << 20,
+}))
+```
+
+There are no dedicated CLI flags or admin writes for `edge` policy. Restart or roll the gateway after changing it.
+
+## Check routes and probes
+
+```bash
+PUBLIC_URL=http://127.0.0.1:8080
+curl -i "$PUBLIC_URL/livez"
+curl -i "$PUBLIC_URL/readyz"
+curl -i "$PUBLIC_URL/health"
+curl -i "$PUBLIC_URL/api/o2router/status"
+curl -i -X POST "$PUBLIC_URL/v1/audio/speech"
+```
+
+With the example running, `/livez` returns `200` with `ok` and `/readyz` returns `200` with `{"ready":true}` while the gateway accepts traffic. When draining or when a registered readiness dependency fails, `/readyz` can return `503` with reasons. Both probes stay available without credentials, even without the `health` group. `/health` is the engine check selected by that group. The last two calls return `404`.
+
+An allowed POST with a body over 10 MiB returns `413`. If you set `allowed_cidrs`, check an allowed route from both sides of that boundary: a client outside those ranges gets `403`, apart from the two edge probes.
+
+The chart uses `/livez` for startup and liveness and `/readyz` for readiness. Neither a passing probe nor an open route proves that a provider can serve your model. Verify that with a [test inference request](/docs/quickstart/#send-your-first-request).

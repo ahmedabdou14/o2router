@@ -1,0 +1,4 @@
+*
+!dev/openobserve/alerts/*.json
+!dev/openobserve/alerts/*.jq
+!dev/openobserve/alerts/rules_test.yml

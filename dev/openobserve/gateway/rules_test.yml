@@ -1,0 +1,85 @@
+rule_files: [rules.json]
+evaluation_interval: 1m
+tests:
+  - name: optional producers absent, healthy, failing, recovered
+    interval: 1m
+    input_series:
+      - series: 'o2router_limits_refused{service_name="gw",service_instance_id="a",kind="tokens"}'
+        values: &counter '_ 0x4 1+1x9 10x20'
+      - series: 'o2router_limits_refused{service_name="gw",service_instance_id="b",kind="budget_exceeded"}'
+        values: '0+1x40'
+      - series: 'o2router_usage_spool_waiting{service_name="gw",service_instance_id="a",sink="ledger"}'
+        values: &gauge '_ 0x4 1x9 0x20'
+      - series: 'o2router_usage_queue_refused{service_name="gw",service_instance_id="a",sink="ledger"}'
+        values: *counter
+      - series: 'o2router_pii_requests{service_name="gw",service_instance_id="a",action="error"}'
+        values: *counter
+      - series: 'o2router_pii_requests{service_name="gw",service_instance_id="b",action="masked"}'
+        values: '0+1x40'
+      - series: 'o2router_routing_breaker_trips{service_name="gw",service_instance_id="a"}'
+        values: *counter
+      - series: 'o2router_mcpguard_connections{service_name="gw",service_instance_id="a",outcome="blocked"}'
+        values: *counter
+      - series: 'o2router_mcpguard_connections{service_name="gw",service_instance_id="b",outcome="allowed"}'
+        values: '0+1x40'
+      - series: 'o2router_apikeys_cache_stale{service_name="gw",service_instance_id="a"}'
+        values: *gauge
+    alert_rule_test:
+      - {alertname: o2router-limits-denials, eval_time: 0m, exp_alerts: []}
+      - {alertname: o2router-limits-denials, eval_time: 5m, exp_alerts: []}
+      - {alertname: o2router-limits-denials, eval_time: 15m, exp_alerts: [{exp_labels: {service_name: gw, service_instance_id: a, kind: tokens}}]}
+      - {alertname: o2router-limits-denials, eval_time: 25m, exp_alerts: []}
+      - {alertname: o2router-usage-spool-backlog, eval_time: 0m, exp_alerts: []}
+      - {alertname: o2router-usage-spool-backlog, eval_time: 5m, exp_alerts: []}
+      - {alertname: o2router-usage-spool-backlog, eval_time: 10m, exp_alerts: []}
+      - {alertname: o2router-usage-spool-backlog, eval_time: 11m, exp_alerts: &sink [{exp_labels: {service_name: gw, service_instance_id: a, sink: ledger}}]}
+      - {alertname: o2router-usage-spool-backlog, eval_time: 25m, exp_alerts: []}
+      - {alertname: o2router-usage-sink-refusals, eval_time: 0m, exp_alerts: []}
+      - {alertname: o2router-usage-sink-refusals, eval_time: 5m, exp_alerts: []}
+      - {alertname: o2router-usage-sink-refusals, eval_time: 15m, exp_alerts: *sink}
+      - {alertname: o2router-usage-sink-refusals, eval_time: 25m, exp_alerts: []}
+      - {alertname: o2router-pii-analyzer-failing, eval_time: 0m, exp_alerts: []}
+      - {alertname: o2router-pii-analyzer-failing, eval_time: 5m, exp_alerts: []}
+      - {alertname: o2router-pii-analyzer-failing, eval_time: 15m, exp_alerts: &replica [{exp_labels: {service_name: gw, service_instance_id: a}}]}
+      - {alertname: o2router-pii-analyzer-failing, eval_time: 25m, exp_alerts: []}
+      - {alertname: o2router-routing-breaker-trips, eval_time: 0m, exp_alerts: []}
+      - {alertname: o2router-routing-breaker-trips, eval_time: 5m, exp_alerts: []}
+      - {alertname: o2router-routing-breaker-trips, eval_time: 15m, exp_alerts: *replica}
+      - {alertname: o2router-routing-breaker-trips, eval_time: 25m, exp_alerts: []}
+      - {alertname: o2router-mcp-connections-blocked, eval_time: 0m, exp_alerts: []}
+      - {alertname: o2router-mcp-connections-blocked, eval_time: 5m, exp_alerts: []}
+      - {alertname: o2router-mcp-connections-blocked, eval_time: 15m, exp_alerts: *replica}
+      - {alertname: o2router-mcp-connections-blocked, eval_time: 25m, exp_alerts: []}
+      - {alertname: o2router-keys-stale, eval_time: 0m, exp_alerts: []}
+      - {alertname: o2router-keys-stale, eval_time: 5m, exp_alerts: []}
+      - {alertname: o2router-keys-stale, eval_time: 7m, exp_alerts: []}
+      - {alertname: o2router-keys-stale, eval_time: 8m, exp_alerts: *replica}
+      - {alertname: o2router-keys-stale, eval_time: 25m, exp_alerts: []}
+
+  - name: traffic weighted fleet burn requires both windows
+    interval: 1m
+    input_series:
+      - series: 'o2router_edge_requests{service_name="gw",service_instance_id="a",listener="public",status_class="2xx"}'
+        values: '0+90x540'
+      - series: 'o2router_edge_requests{service_name="gw",service_instance_id="a",listener="public",status_class="4xx"}'
+        values: '0+10x540'
+      # Another replica starts returning 3 errors per minute at 361m.
+      - series: 'o2router_edge_requests{service_name="gw",service_instance_id="b",listener="public",status_class="5xx"}'
+        values: '0x360 3+3x119 360x60'
+      - series: 'o2router_edge_requests{service_name="gw",service_instance_id="b",listener="admin",status_class="5xx"}'
+        values: '0+1000x540'
+      # At idle the denominator is zero; 0/0 must not page.
+      - series: 'o2router_edge_requests{service_name="idle",listener="public",status_class="5xx"}'
+        values: '20x540'
+    alert_rule_test:
+      - {alertname: o2router-availability-fast-burn, eval_time: 0m, exp_alerts: []}
+      - {alertname: o2router-availability-slow-burn, eval_time: 0m, exp_alerts: []}
+      - {alertname: o2router-availability-fast-burn, eval_time: 360m, exp_alerts: []}
+      - {alertname: o2router-availability-slow-burn, eval_time: 360m, exp_alerts: []}
+      - {alertname: o2router-availability-fast-burn, eval_time: 365m, exp_alerts: []}
+      - {alertname: o2router-availability-fast-burn, eval_time: 420m, exp_alerts: &fleet [{exp_labels: {service_name: gw}}]}
+      - {alertname: o2router-availability-slow-burn, eval_time: 420m, exp_alerts: []}
+      - {alertname: o2router-availability-slow-burn, eval_time: 480m, exp_alerts: *fleet}
+      - {alertname: o2router-availability-fast-burn, eval_time: 486m, exp_alerts: []}
+      - {alertname: o2router-availability-slow-burn, eval_time: 486m, exp_alerts: *fleet}
+      - {alertname: o2router-availability-slow-burn, eval_time: 515m, exp_alerts: []}

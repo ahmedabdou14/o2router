@@ -1,0 +1,72 @@
+---
+title: Route models and fallbacks
+description: Fallback chains, named presets, provider preferences, first-token cutoffs and a circuit breaker for chat, text completion and Responses requests.
+---
+
+import ConfigExample from '../../../../components/ConfigExample.astro';
+
+Use `plugins.routing` to send chat, text or Responses calls through an ordered fallback chain. The plugin does not reroute embeddings, audio or MCP.
+
+## Example
+
+The `fast` preset tries configured targets, skips open circuits and sets a five-second first-token cutoff.
+
+<ConfigExample id="plugins/routing" />
+
+## Prerequisites
+
+- Every `provider/model` target must name a provider already configured in the engine. Routing does not create providers and does not check at startup that a target exists. A target added to a preset before its provider is configured fails when it is tried.
+- `zdr_providers` is your own declaration. O2 Router does not verify a provider's retention terms, and a provider you add later is not treated as zero retention until you list it here.
+- No external service is required. `circuit_breaker.valkey_url` is optional and shares open circuits across replicas.
+
+## Options
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `max_chain` | `5` | Most targets in a request's `models` list or a preset. A longer preset fails startup. A longer request gets `400 too_many_models`. |
+| `first_token_timeout` | off | How long a stream may wait for its first token before the next target is tried. A preset can set its own value. Buffered requests are not affected. |
+| `zdr_providers` | empty | Providers eligible when a request or preset sets `data_collection: "deny"`. With none eligible the request gets `400 no_eligible_provider`. |
+| `circuit_breaker` | on | `failure_threshold` (default `5`) consecutive upstream failures (5xx, 429 or network errors) open an endpoint for `cooldown` (default `30s`). A 429 with a retry hint holds it open for that long instead, up to 5 minutes. `enabled: false` turns it off. |
+| `presets.<name>` | none | `models` (required), plus optional `provider` preferences, `weights`, `sticky_by` and `first_token_timeout`. |
+
+The full field list is in [Configuration](/docs/configuration/#routing-pluginsrouting).
+
+## Routing from the request body
+
+A caller can set the route without a preset. The gateway strips `models` and `provider` before the request goes upstream:
+
+```json
+{
+  "models": ["openai/gpt-4o-mini", "anthropic/claude-3-5-haiku"],
+  "provider": { "data_collection": "deny" },
+  "messages": [{ "role": "user", "content": "Hello" }]
+}
+```
+
+With the example configuration, `data_collection: "deny"` removes `openai` because it is not in `zdr_providers`, so the request goes to `anthropic/claude-3-5-haiku`.
+
+A body that uses these fields must be valid JSON with unique member names, and must spell `model`, `models` and `provider` in lowercase. Anything else gets `400 invalid_request`.
+
+## Check the result
+
+Send a request through the preset:
+
+```bash
+curl -sS "${O2ROUTER_API_URL}/v1/chat/completions" \
+  -H "Authorization: Bearer ${O2ROUTER_API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "@preset/fast", "messages": [{"role": "user", "content": "Hello"}]}'
+```
+
+- The response is a normal completion from one of the preset's models.
+- `GET /api/o2router/status` on the [admin listener](/docs/configuration/#secret-free-inspection-endpoints) shows `"presets": ["fast"]` under `modules.routing`, and `routed_total` has gone up by one. `endpoints` lists each target with its breaker `state`.
+- Change the model to `@preset/missing` and the gateway answers `400` with code `unknown_preset`.
+- When every eligible target is circuit-open, the gateway answers `503` with code `circuit_open`.
+
+When routing changes a route, skips an open endpoint or refuses a request, the engine's request log records the decision under the `o2router-routing` routing engine.
+
+## Related
+
+- [Plugin execution order](/docs/architecture/#plugin-execution-order)
+- [O2 Router API keys](/docs/configuration/#o2-router-api-keys-pluginsapikeys) for per-key `dedicated_models` and `default_fallbacks`, which routing applies
+- [Portable context compaction](/docs/plugins/compaction/) for fallbacks with a smaller context window

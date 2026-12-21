@@ -1,0 +1,51 @@
+---
+title: Shared Configuration Across Replicas
+description: Run the gateway on multiple nodes with Valkey Streams, shared Postgres stores, and one encryption key.
+---
+
+import ConfigExample from '../../../../components/ConfigExample.astro';
+
+Run one replica until shared state is in place. The cluster bus announces changes, while Postgres holds the configuration that peers reload. A load balancer alone does not share state, and a shared Postgres store alone does not reload peer processes when a change is made.
+
+A second production replica or a second production cluster requires a [paid plan](/pricing/), whether or not you enable cluster mode. You declare the replica ceiling. The gateway sends no licensing telemetry.
+
+## Set up the bus and shared stores
+
+1. Point every replica at the same Valkey deployment and stream namespace. Use this block in `o2router.yaml`:
+
+   <ConfigExample id="settings/cluster-bus" surface="gateway" />
+
+2. Use shared Postgres stores and the same encryption key on every replica. Merge these keys into each gateway's `config.json`:
+
+   <ConfigExample id="settings/cluster-stores" surface="engine" />
+
+3. Give each replica its own application directory on a VM, or its own pod data volume in Kubernetes. Load the referenced variables on every replica and start the gateways with the same configuration. If setting `cluster.node_id` explicitly, give each replica a different ID.
+
+The Postgres example uses `verify-full`. Set `O2ROUTER_PG_HOST` to a name on the Postgres certificate and provide the database CA, for example through `PGSSLROOTCERT` pointing at a mounted PEM file. Use a separate Valkey `cluster.key_prefix` for each O2 Router deployment that uses the same Valkey service.
+
+Strict startup checks are on by default. Keep them on for production replicas: a local SQLite store, missing encryption key, or unavailable bus can stop startup. Bifrost's per-node budgets and rate limits are blocked by default in this mode. Use [`plugins.limits` with Valkey](/docs/configuration/#quotas-and-budgets-pluginslimits) for shared budgets and quotas.
+
+## Deploy the replicas
+
+In Helm, combine both snippets under `gateway.o2routerYaml` and `gateway.configJson`. Load the referenced variables with `gateway.envFrom`, then set `gateway.replicaCount` above one. Leave `gateway.persistence.enabled` off. See the [complete Helm example](/docs/guides/kubernetes/#several-replicas) for sizing and autoscaling.
+
+There is no `o2router` flag or admin call to turn on clustering. The engine can read `BIFROST_ENCRYPTION_KEY` if no key is set in `config.json`; the example uses an `env.NAME` file reference instead. In an embedded gateway, pass the bus settings with `gateway.WithCluster`:
+
+```go
+gw, err := gateway.New(
+	gateway.WithAppDir("./data"),
+	gateway.WithCluster(cluster.Config{
+		Enabled:   true,
+		Backend:   cluster.BackendValkey,
+		ValkeyURL: os.Getenv("O2ROUTER_VALKEY_URL"),
+	}),
+)
+```
+
+For an existing Go implementation of `cluster.EventBus`, use `gateway.WithClusterBus(bus)` together with `gateway.WithCluster(cluster.Config{Enabled: true})`, leaving `Backend` empty. The shared engine store still comes from `config.json`.
+
+## Verify that changes reach a peer
+
+1. Check `GET /readyz` on each replica. Then use the [private admin listener](/docs/settings/admin-and-audit/) to query `GET /api/o2router/status` on each replica directly. Look for `modules.cluster.readiness.ready: true` and a distinct `modules.cluster.node_id` on each.
+2. Make an approved change to a shared engine setting on a test replica, such as a [client logging update](/docs/settings/engine/#update-a-running-gateway). Poll a different replica on the corresponding admin read endpoint and confirm it now returns the new value.
+3. Check `GET /api/o2router/cluster/events?topic=config&limit=10` for the event, and `modules.cluster.sync.config_applied` on the peer for the applied change. If an event could not be published, the peer can still pick up the saved value on its next `cluster.reconcile_interval`.

@@ -1,0 +1,78 @@
+---
+title: Restrict MCP tools
+description: An SSRF-checking relay for outbound MCP connections, and per-scope allowlists for MCP clients and tools.
+---
+
+import ConfigExample from '../../../../components/ConfigExample.astro';
+
+Use `plugins.mcpguard` to restrict remote MCP connections and the tools callers may run. The relay checks and pins the destination. Tool rules apply to the caller’s scope.
+
+## Example
+
+Allow one server and its `docs/search_*` tools. Other tools are denied.
+
+<ConfigExample id="plugins/mcpguard" />
+
+## Prerequisites
+
+- A [registered Bifrost MCP client](https://docs.getbifrost.ai/mcp/connecting-to-servers). Use its name in `allow_clients` and before the `/` in a tool pattern. Replace the example names and hostname with yours.
+- A target on a private network also needs its range in `allowed_cidrs`. `allowed_hosts` narrows which hostnames are accepted and does not unlock private addresses by itself.
+- A private certificate authority for an MCP server goes in `egress.ca_file`. The relay always dials MCP servers directly and never uses `egress.proxy_url`.
+
+## Native authentication limits
+
+Do not configure `client_credentials` or `aws_sigv4` MCP clients in deployments that require O2 Router's egress policy. The installed connection hook refuses both modes. It cannot prevent issuer discovery or token requests during configuration or admin saves. Bifrost also starts connecting stored clients before O2 Router finishes installing the hook, so enabling the guard does not protect the first dial or an already open connection.
+
+`allowed_hosts` and `allowed_cidrs` apply to the relay, not to the native OAuth client. There is no opt-in for guarded token acquisition.
+
+## Options
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `block_stdio` | `true` | Refuses `stdio` MCP clients, which run a local process. |
+| `allow_openapi` | `false` | Permits `openapi` MCP clients. |
+| `allow_http` | `false` | Permits plain `http://` targets. Otherwise only `https://` is accepted. |
+| `allowed_hosts`, `allowed_cidrs`, `denied_cidrs` | empty | Host allowlist and address ranges. Loopback, private, carrier-grade NAT, link-local and cloud metadata addresses are blocked unless a range in `allowed_cidrs` unlocks them. Startup fails on `0.0.0.0/0`, `::/0`, `169.254.0.0/16` or `100.64.0.0/10`. |
+| `dial_timeout`, `tool_timeout` | `5s`, `30s` | Connect timeout and the limit for one tool call. |
+| `default_tool_policy` | `allow` | `allow` or `deny`, used when no rule with an allowlist matches the caller. |
+| `rules[]` | none | `scope` (`global`, `customer`, `team`, `vk`, `user`), `id` (required except for `global`, `*` matches any), and `allow_clients`, `deny_clients`, `allow_tools`, `deny_tools`. |
+
+Patterns are shell-style globs. A tool pattern with a `/` matches `client/tool`, and one without matches the tool name on any client.
+
+A deny in any matching rule wins. Otherwise, if any matching rule has an allowlist, one of them must allow the call. Only when no matching rule has an allowlist does `default_tool_policy` decide. Connection health checks and tool listing by the gateway itself are never blocked.
+
+## Check the result
+
+For registration, key assignments and credential rotation, follow [Approve and verify MCP tool servers](/docs/operations/zero-data-retention/#approve-and-verify-mcp-tool-servers-pluginsmcpguard). That walkthrough uses a different client, `statuslab`. To test the `docs` recipe above, use an isolated server with two read-only tools, `search_pages` and `list_topics`.
+
+1. **Gateway operator.** Apply the recipe and set `client.enforce_auth_on_inference` to `true` in `config.json`. In edge allowlist mode, include `mcp` in `edge.allowed_groups`.
+2. **Gateway admin.** Register `docs` through the dashboard or private admin listener. Set `allow_by_default: false` and allow both tools in `tools_to_execute` on the client and its test virtual key. This lets both calls reach the guard. Keep the upstream credential on the gateway.
+3. **Application owner.** Connect a Streamable HTTP client to the public `/mcp` endpoint with the test virtual key as a bearer token. Initialize the session and run `tools/list`. Use the returned names and argument schemas. Discovery alone does not prove permission to run a tool.
+
+Send these as separate messages in the initialized session. The example tools take no arguments.
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"docs-search_pages","arguments":{}}}
+```
+
+```json
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"docs-list_topics","arguments":{}}}
+```
+
+Expect a result for `docs-search_pages` and a refusal for `docs-list_topics`. Both can return HTTP `200`. Check the JSON-RPC `error` and `result.isError`. On the [admin listener](/docs/configuration/#secret-free-inspection-endpoints), `GET /api/o2router/status` should show one more `tools_allowed` and one more `tools_blocked` under `modules.mcpguard`. Look for `mcp_tool_denied` in the gateway's `mcpguard: tool audit` log.
+
+If a tool is missing, check `GET /api/mcp/clients` privately. Find the client by `config.name` and use `config.client_id` for admin changes. Leave a disabled client disabled. For an unhealthy client, check the URL, DNS, certificate and upstream credential. If neither counter changes, check authentication and both tool assignments before refreshing discovery.
+
+| Code | Meaning |
+| --- | --- |
+| `mcp_stdio_blocked` | A `stdio` client while `block_stdio` is on. |
+| `mcp_connection_blocked` | An `openapi` client while `allow_openapi` is off, or a connection using an unsupported native auth mode. |
+| `mcp_ssrf_blocked` | The target is missing, uses a refused scheme or host, or resolves to a blocked address. |
+| `mcp_tool_denied` | The caller's rules do not allow that client or tool. |
+
+Each is raised with status `403`. How a refused tool call appears to an MCP client depends on its transport, so rely on the status counters and the audit log when you verify a policy.
+
+## Related
+
+- [`POST /mcp` in the API reference](/docs/api/operations/callmcp/)
+- [O2 Router API keys](/docs/configuration/#o2-router-api-keys-pluginsapikeys) for per-key `allowed_mcp_tools`

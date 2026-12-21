@@ -1,0 +1,100 @@
+suite: dashboard templates
+templates:
+  - dashboard-deployment.yaml
+  - dashboard-configmap.yaml
+  - dashboard-service.yaml
+tests:
+  - it: renders no dashboard resources when disabled
+    asserts:
+      - template: dashboard-deployment.yaml
+        hasDocuments:
+          count: 0
+      - template: dashboard-configmap.yaml
+        hasDocuments:
+          count: 0
+      - template: dashboard-service.yaml
+        hasDocuments:
+          count: 0
+
+  - it: sets default in-cluster admin URL with allow_insecure_upstream and 45s grace period
+    release:
+      name: o2router
+    set:
+      dashboard.enabled: true
+    asserts:
+      - template: dashboard-configmap.yaml
+        matchRegex:
+          path: data["o2router-ui.yaml"]
+          pattern: "api_url: http://o2router-admin:8081"
+      - template: dashboard-configmap.yaml
+        matchRegex:
+          path: data["o2router-ui.yaml"]
+          pattern: "allow_insecure_upstream: true"
+      - template: dashboard-deployment.yaml
+        equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 45
+      - template: dashboard-deployment.yaml
+        equal:
+          path: spec.template.spec.containers[0].livenessProbe.httpGet.path
+          value: /livez
+      - template: dashboard-deployment.yaml
+        equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet.path
+          value: /readyz
+      - template: dashboard-deployment.yaml
+        notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: O2ROUTER_API_URL
+          any: true
+
+  - it: preserves an explicit https o2routerUiYaml.api_url without allow_insecure_upstream or O2ROUTER_API_URL
+    set:
+      dashboard.enabled: true
+      dashboard.o2routerUiYaml.api_url: "https://admin.example.internal:8443"
+    asserts:
+      - template: dashboard-configmap.yaml
+        matchRegex:
+          path: data["o2router-ui.yaml"]
+          pattern: "api_url: https://admin.example.internal:8443"
+      - template: dashboard-configmap.yaml
+        notMatchRegex:
+          path: data["o2router-ui.yaml"]
+          pattern: "allow_insecure_upstream"
+      - template: dashboard-deployment.yaml
+        notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: O2ROUTER_API_URL
+          any: true
+
+  - it: sets O2ROUTER_API_URL only when dashboard.apiUrl is explicit
+    set:
+      dashboard.enabled: true
+      dashboard.apiUrl: "https://admin.example.internal:8443"
+    asserts:
+      - template: dashboard-deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: O2ROUTER_API_URL
+            value: "https://admin.example.internal:8443"
+      - template: dashboard-configmap.yaml
+        notMatchRegex:
+          path: data["o2router-ui.yaml"]
+          pattern: "allow_insecure_upstream"
+
+  - it: leaves api_url to dashboard.existingConfigMap without setting O2ROUTER_API_URL
+    values:
+      - ../ci/existing-config-values.yaml
+    asserts:
+      - template: dashboard-configmap.yaml
+        hasDocuments:
+          count: 0
+      - template: dashboard-deployment.yaml
+        notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: O2ROUTER_API_URL
+          any: true

@@ -1,0 +1,10 @@
+node_modules
+dist
+.astro
+.task
+.DS_Store
+*.log
+.tmp
+**/data
+!src/data
+**/.env

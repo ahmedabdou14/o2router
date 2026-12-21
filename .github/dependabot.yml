@@ -1,0 +1,63 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: main
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+
+  # One pull request per image across every Dockerfile, so the bake "pins" check stays green.
+  # That check also fails when a directory with a Dockerfile or compose image is missing here.
+  - package-ecosystem: docker
+    directories: ["/charts", "/cmd/o2router", "/cmd/o2router-ui", "/dev/mock-upstream", "/dev/openobserve/alerts", "/dev/security", "/dev/workflows", "/examples/custom-image", "/site", "/testkit/e2e"]
+    target-branch: main
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      images:
+        group-by: dependency-name
+
+  - package-ecosystem: docker-compose
+    directories: ["/dev/gatus", "/dev/inference-sim", "/dev/openobserve", "/dev/presidio", "/dev/valkey"]
+    target-branch: main
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+
+  - package-ecosystem: npm
+    directory: /site
+    target-branch: main
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      site:
+        update-types: [minor, patch]
+
+  - package-ecosystem: npm
+    directory: /dev/agents
+    target-branch: main
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+
+  - package-ecosystem: gomod
+    directory: /
+    target-branch: main
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      opentelemetry:
+        patterns: ["go.opentelemetry.io/*"]
+    ignore:
+      # Bifrost tracks one upstream dev commit, bumped with task bifrost:dev (ADR-0030).
+      - dependency-name: "github.com/maximhq/bifrost/*"

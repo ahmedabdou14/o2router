@@ -1,0 +1,36 @@
+---
+title: Caller release notice
+description: A change notice that tells application owners whether a rollout affects them, what to change, and how to verify the result.
+---
+
+The operator rolling out a gateway publishes a notice for its callers when an API, model alias, capability, or limit changes. A notice for one installation does not announce a change for another.
+
+## Notice template
+
+| Field | What to tell callers |
+| --- | --- |
+| Where and when | Name the affected install or region, previous and target releases, rollout state, and effective time in UTC. |
+| Who is affected | Name the exact API path, alias, SDK behavior, feature, or token limit. Say who can leave their client unchanged. |
+| Action | Show the old and new request fields, any operator action needed to grant access, and any confirmed deadline. |
+| Validation | Name the target gateway, a synthetic request, and the expected status and result. Link the [model catalog](/docs/guides/model-catalog/) and the API contract for that release. |
+| If it fails | Give the install's support channel and next update time, if known. Ask for the UTC time, path without query, status, and request ID, never a key, prompt, or response body. |
+| If rolled back | Update this notice with the affected scope, rollback time, restored release and alias, and whether callers should undo their change. |
+
+Use the contract served with the target release ([OpenAPI YAML](/docs/api/openapi.yaml)). Do not assume that two aliases will run in parallel or promise a notice period unless the release owner has confirmed it.
+
+## Worked example: replace a chat alias
+
+This is an example, not a rollout. Suppose the notice for your install replaces `chat-old` with `chat-new` on `POST /v1/chat/completions`. Clients that send `chat-old` must update their `model` field. Clients using another alias need no change for this rollout. Confirm access to the replacement with your operator before changing application traffic.
+
+From a test client pointed at the **target** gateway, use its assigned origin and caller key as in the [quickstart](/docs/quickstart/). Substitute the actual replacement alias from the notice. This Bash check requires curl and jq:
+
+```bash
+set -o pipefail
+jq -n --arg model 'chat-new' \
+  '{model: $model, messages: [{role: "user", content: "Reply with OK."}]}' |
+  curl --silent --show-error --fail "$O2ROUTER_API_URL/v1/chat/completions" \
+    -H "Authorization: Bearer $O2ROUTER_API_KEY" --json @- |
+  jq -e '.choices[0].message.content | type == "string" and length > 0'
+```
+
+Expect a successful HTTP response and `true`. If the check fails, keep traffic on the last known working configuration if it is still supported. Send only the diagnostic metadata above to your operator. After a rollback, follow the updated notice and repeat the check against the restored alias.

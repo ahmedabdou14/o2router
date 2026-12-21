@@ -1,0 +1,133 @@
+# Sovereign / air-gapped O2 Router profile: inference-only route allowlist with
+# CIDR filtering and CORS restrictions, multi-language Presidio PII masking
+# fail-closed, fail-closed Valkey rate limits, and on-disk SQLite CloudEvents
+# usage spooling. The admin API stays off, so it is unreachable on every port.
+# Without Presidio and Valkey reachable, inference fails closed by design.
+
+drain_timeout: "45s"
+
+edge:
+  mode: allowlist
+  allowed_groups:
+    - health
+    - inference
+    - anthropic
+  max_body_bytes: 4194304       # 4 MiB per request
+  body_budget_bytes: 67108864   # 64 MiB concurrent body cap
+  max_connections: 2048
+  max_headers: 64
+  harden_headers: true
+  reject_transfer_encoding: true
+  strip_upstream_headers: true
+  strip_headers:
+    - x-forwarded-host
+    - traceparent
+    - tracestate
+    - baggage
+  trusted_proxies:
+    - 10.240.0.0/16
+  allowed_cidrs:
+    - 10.0.0.0/8
+    - 192.168.0.0/16
+  restrict_cors: true
+  allowed_origins:
+    - https://portal.sovereign.internal
+
+# The dashboard in o2router-ui.yaml needs the admin API. Opt in on loopback only,
+# so it runs next to the gateway (profiles/run.sh does this for its local copy):
+# admin_api:
+#   enabled: true
+
+plugins:
+  scrub:
+    enabled: true
+    scrub_errors: true
+    failure_message: "The gateway could not complete this request."
+    strip_response_headers: true
+    strip_prefixes:
+      - x-bifrost-
+      - x-upstream-
+    preserve_headers:
+      - x-bifrost-request-id
+
+  limits:
+    enabled: true
+    backend: valkey
+    valkey_url: "env.O2ROUTER_VALKEY_URL"
+    fail_mode: fail_closed
+    timeout: "500ms"
+    lease: "30s"
+    window: "1m"
+    max_hold: "10m"
+    rules:
+      - scope: customer
+        requests_per_minute: 200
+        tokens_per_minute: 300000
+        max_in_flight: 20
+      - scope: vk
+        requests_per_minute: 60
+        tokens_per_minute: 100000
+        max_in_flight: 10
+      - scope: global
+        max_in_flight: 200
+
+  pii:
+    enabled: true
+    mode: mask_restore
+    backend: presidio
+    default_language: en
+    presidio_endpoints:
+      en: "http://presidio-en.sovereign.internal:5001"
+      ar: "http://presidio-ar.sovereign.internal:5001"
+    timeout: "5s"
+    concurrency: 4
+    max_in_flight: 16
+    part_chars: 8000
+    max_chars: 128000
+    fail_closed: true
+    emit_header: true
+    secret_scanner: true
+    prompt_injection:
+      enabled: true
+      mode: block
+      threshold: 0.7
+    # Presidio gets PERSON and LOCATION; the rest are detected in process.
+    entities:
+      - PERSON
+      - EMAIL_ADDRESS
+      - PHONE_NUMBER
+      - CREDIT_CARD
+      - IBAN_CODE
+      - SSN
+      - LOCATION
+
+  cachesalt:
+    enabled: true
+    scope: customer
+    anonymous_policy: random
+    strict_extra_params: true
+    allowed_extra_params: [top_k]
+    on_disallowed: reject
+    block_async: true
+
+  mcpguard:
+    enabled: true
+    block_stdio: true
+    allow_http: false
+    default_tool_policy: deny
+    tool_timeout: "20s"
+
+  usage:
+    enabled: true
+    spool_dir: "/app/data/usage-spool"
+    flush_every: "5s"
+    batch_size: 100
+    send_timeout: "10s"
+    drain_timeout: "20s"
+    sinks:
+      - name: sovereign-billing
+        type: cloudevents
+        url: "https://metering.sovereign.internal/events"
+        token: "env.O2ROUTER_USAGE_TOKEN"
+        spool_path: "/app/data/usage-spool/sovereign-billing.db"
+        only_tokens: true

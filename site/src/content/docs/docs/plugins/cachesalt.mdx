@@ -1,0 +1,60 @@
+---
+title: Isolate prompt caches
+description: Per-tenant prompt-cache salts for shared inference engines, a guard on engine-level parameters, and a block on async execution.
+---
+
+import ConfigExample from '../../../../components/ConfigExample.astro';
+
+Use `plugins.cachesalt` to add an identity-derived salt on engines that honor `cache_salt`. It can also reject caller overrides and refuse async storage routes.
+
+## Example
+
+Use the same HMAC secret on every replica. An engine that ignores the salt does not isolate cache entries.
+
+<ConfigExample id="plugins/cachesalt" />
+
+## Prerequisites
+
+- Set `O2ROUTER_CACHE_SALT_SECRET` in the gateway's environment to a long random value. See [Secrets](/docs/configuration/#secrets).
+- Callers need an identity for a stable salt: a virtual key, team, customer or user. What happens without one is set by `anonymous_policy`.
+- The engine must honor the salt parameter. Engines that ignore unknown fields are not isolated by it.
+
+## Options
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `scope` | `auto` | Identity the salt is derived from: `customer`, `team`, `vk` or `user`. `auto` takes the first one present, in that order. |
+| `hmac_secret` | random per process | Key for the HMAC-SHA256 salt. Without it each process draws its own key, so salts differ between replicas and change on restart, and the engine's cache is never reused across them. Set it whenever you run more than one replica. |
+| `anonymous_policy` | `random` | For a request with no identity: `random` gives it a one-off salt so it shares no cache, `reject` answers `403 missing_tenant_identity`, `skip` sends it unsalted. |
+| `strict_extra_params` | `false` | Disallows a caller-supplied salt and the engine overrides `priority`, `kv_transfer_params`, `chat_template`, `chat_template_kwargs`, `mm_processor_kwargs` and `guided_decoding_backend`. `allowed_extra_params` and `blocked_extra_params` adjust the lists. |
+| `on_disallowed` | `reject` | `reject` answers `400 disallowed_extra_param`. `strip` removes the parameter and continues. |
+| `block_async` | `false` | Refuses `/v1/async/*` and the `x-bf-async` and `x-bf-async-id` headers with `403 zdr_async_blocked`. |
+
+`salt_param` (default `cache_salt`) renames the field, and `providers` limits the plugin to the listed providers. Empty means all of them.
+
+## Retention
+
+Async execution stores each job's result so the caller can fetch it later. That is retained content, which is why a zero data retention deployment sets `block_async: true`. The salt itself is 32 hex characters derived from the scope and identity. It is not reversible to the identity without the secret, and the plugin stores nothing.
+
+Without `strict_extra_params`, a salt sent by the caller is overwritten with the tenant's salt rather than refused.
+
+## Check the result
+
+Async blocking is the quickest check. This request never reaches a provider:
+
+```bash
+curl -sS -i "${O2ROUTER_API_URL}/v1/async/chat/completions" \
+  -H "Authorization: Bearer ${O2ROUTER_API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "vllm/your-chat-model", "messages": [{"role": "user", "content": "Hello"}]}'
+```
+
+- The gateway answers `403` with code `zdr_async_blocked`.
+- A normal chat request that includes `"cache_salt": "mine"` gets `400` with code `disallowed_extra_param`.
+- A normal chat request succeeds, and the engine receives a `cache_salt` field the caller did not send.
+- `GET /api/o2router/status` on the [admin listener](/docs/configuration/#secret-free-inspection-endpoints) reports `salted_total`, `extra_params_rejected`, `extra_params_stripped` and `async_blocked` under `modules.cachesalt`. Each check above raises one of them.
+
+## Related
+
+- [Verify ZDR cache isolation and async blocking](/docs/operations/zero-data-retention/#verify-zdr-cache-isolation-and-async-blocking-pluginscachesalt)
+- [Plugin execution order](/docs/architecture/#plugin-execution-order)

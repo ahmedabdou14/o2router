@@ -1,0 +1,119 @@
+{
+  "cpu": "Apple M5 Max",
+  "go": "go1.27.4",
+  "os": "darwin/arm64",
+  "date": "2026-11-26",
+  "count": 10,
+  "statistic": "median",
+  "command": "go test -run=^$ -bench=. -benchmem -count=10 ./edge/... ./plugins/limits/... ./plugins/routing/... ./plugins/pii/...",
+  "cases": [
+    {
+      "id": "EdgeWrap_AllowlistPassthroughPath",
+      "benchmark": "BenchmarkEdgeWrap_AllowlistPassthroughPath",
+      "package": "edge",
+      "ns_per_op": 422.9,
+      "ns_min": 420.3,
+      "ns_max": 426.3,
+      "bytes_per_op": 136,
+      "allocs_per_op": 6,
+      "allocs_min": 6,
+      "allocs_max": 6
+    },
+    {
+      "id": "MemoryStore_AdmitFinish",
+      "benchmark": "BenchmarkMemoryStore_AdmitFinish",
+      "package": "plugins/limits",
+      "ns_per_op": 153.7,
+      "ns_min": 152.6,
+      "ns_max": 154.6,
+      "bytes_per_op": 48,
+      "allocs_per_op": 3,
+      "allocs_min": 3,
+      "allocs_max": 3
+    },
+    {
+      "id": "RegexAnalyzer_AnalyzeCleanPrompt",
+      "benchmark": "BenchmarkRegexAnalyzer_AnalyzeCleanPrompt",
+      "package": "plugins/pii",
+      "ns_per_op": 8564,
+      "ns_min": 8458,
+      "ns_max": 8697,
+      "bytes_per_op": 24,
+      "allocs_per_op": 1,
+      "allocs_min": 1,
+      "allocs_max": 1
+    },
+    {
+      "id": "RegexAnalyzer_AnalyzePromptWithPII",
+      "benchmark": "BenchmarkRegexAnalyzer_AnalyzePromptWithPII",
+      "package": "plugins/pii",
+      "ns_per_op": 10015.5,
+      "ns_min": 9828,
+      "ns_max": 10124,
+      "bytes_per_op": 610,
+      "allocs_per_op": 14,
+      "allocs_min": 14,
+      "allocs_max": 14
+    },
+    {
+      "id": "clean_prompt",
+      "benchmark": "BenchmarkSecretAndInjectionScan/clean_prompt",
+      "package": "plugins/pii",
+      "ns_per_op": 41054.5,
+      "ns_min": 40494,
+      "ns_max": 42213,
+      "bytes_per_op": 3114,
+      "allocs_per_op": 28,
+      "allocs_min": 28,
+      "allocs_max": 28
+    },
+    {
+      "id": "injection_prompt",
+      "benchmark": "BenchmarkSecretAndInjectionScan/injection_prompt",
+      "package": "plugins/pii",
+      "ns_per_op": 11719.5,
+      "ns_min": 11537,
+      "ns_max": 11914,
+      "bytes_per_op": 3119,
+      "allocs_per_op": 28,
+      "allocs_min": 28,
+      "allocs_max": 28
+    },
+    {
+      "id": "large_100kb_multipart_prompt",
+      "benchmark": "BenchmarkSecretAndInjectionScan/large_100kb_multipart_prompt",
+      "package": "plugins/pii",
+      "ns_per_op": 51392892,
+      "ns_min": 50505479,
+      "ns_max": 51947525,
+      "bytes_per_op": 11525,
+      "allocs_per_op": 43,
+      "allocs_min": 38,
+      "allocs_max": 51
+    },
+    {
+      "id": "secret_bearing_prompt",
+      "benchmark": "BenchmarkSecretAndInjectionScan/secret_bearing_prompt",
+      "package": "plugins/pii",
+      "ns_per_op": 89529,
+      "ns_min": 87918,
+      "ns_max": 91853,
+      "bytes_per_op": 7763.5,
+      "allocs_per_op": 100,
+      "allocs_min": 100,
+      "allocs_max": 100
+    },
+    {
+      "id": "Tracker_AllowAndRecordOutcome",
+      "benchmark": "BenchmarkTracker_AllowAndRecordOutcome",
+      "package": "plugins/routing",
+      "ns_per_op": 71.305,
+      "ns_min": 70.71,
+      "ns_max": 71.55,
+      "bytes_per_op": 0,
+      "allocs_per_op": 0,
+      "allocs_min": 0,
+      "allocs_max": 0
+    }
+  ]
+}

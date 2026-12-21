@@ -1,0 +1,6 @@
+plugins:
+  scrub:
+    enabled: true
+    failure_message: "The model provider is unavailable. Retry later."
+    preserve_headers:
+      - x-bifrost-request-id

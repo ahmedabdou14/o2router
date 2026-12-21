@@ -1,0 +1,25 @@
+meta {
+  name: Chat completion
+  type: http
+  seq: 2
+}
+
+post {
+  url: {{baseUrl}}/v1/chat/completions
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "model": "{{model}}",
+    "messages": [{ "role": "user", "content": "Reply with a short greeting. /no_think" }],
+    "max_tokens": 128
+  }
+}
+
+assert {
+  res.status: eq 200
+  res.body.object: eq chat.completion
+  res.body.choices[0].message.content: isString
+}

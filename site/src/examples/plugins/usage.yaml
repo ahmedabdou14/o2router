@@ -1,0 +1,12 @@
+plugins:
+  usage:
+    enabled: true
+    flush_every: 500ms
+    batch_size: 100
+    sinks:
+      - name: billing
+        type: cloudevents
+        url: https://metering.internal.example/api/v1/events
+        token: env.O2ROUTER_BILLING_TOKEN
+      - name: stdout
+        type: jsonl

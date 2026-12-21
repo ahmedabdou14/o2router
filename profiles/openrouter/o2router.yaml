@@ -1,0 +1,62 @@
+# OpenRouter-style smart routing profile: named @preset/coding and @preset/fast
+# fallback chains, zero-data-retention (ZDR) provider filtering, streaming TTFT
+# fallback cutoffs, adaptive EWMA circuit breaking, and stdout JSONL usage logs.
+
+drain_timeout: "30s"
+
+edge:
+  mode: passthrough
+  max_body_bytes: 16777216      # 16 MiB per request
+  harden_headers: true
+
+plugins:
+  scrub:
+    enabled: true
+
+  routing:
+    enabled: true
+    max_chain: 5
+    first_token_timeout: "8s"
+    zdr_providers:
+      - anthropic
+      - bedrock
+      - vertex
+      - azure
+    circuit_breaker:
+      enabled: true
+      failure_threshold: 5
+      cooldown: "30s"
+      half_open_max_probes: 2
+      ewma_alpha: 0.25
+    presets:
+      coding:
+        models:
+          - anthropic/claude-sonnet-4-5
+          - openai/gpt-4.1
+          - vertex/gemini-2.5-pro
+        first_token_timeout: "10s"
+        provider:
+          order:
+            - anthropic
+            - openai
+            - vertex
+          allow_fallbacks: true
+          data_collection: deny
+          sort: error_rate
+      fast:
+        models:
+          - openai/gpt-4.1-mini
+          - anthropic/claude-haiku-4-5
+          - bedrock/anthropic.claude-3-5-haiku
+        first_token_timeout: "3s"
+        provider:
+          allow_fallbacks: true
+          sort: latency
+
+  usage:
+    enabled: true
+    flush_every: "2s"
+    batch_size: 50
+    sinks:
+      - name: stdout-jsonl
+        type: jsonl

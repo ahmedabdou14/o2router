@@ -1,0 +1,7 @@
+plugins:
+  pii:
+    enabled: true
+    backend: presidio
+    presidio_endpoints:
+      en: "http://presidio-en:3000"
+    fail_closed: true

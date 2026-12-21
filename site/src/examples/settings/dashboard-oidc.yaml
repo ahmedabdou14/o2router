@@ -1,0 +1,15 @@
+auth:
+  enabled: true
+  auth_mode: oidc
+  issuer: https://login.example.com
+  client_id: o2router-dashboard
+  client_secret: env.O2ROUTER_OIDC_CLIENT_SECRET
+  redirect_url: https://dashboard.example.com/auth/callback
+  cookie_secret: env.O2ROUTER_COOKIE_SECRET
+  setup_token: env.O2ROUTER_SETUP_TOKEN
+  role_bindings:
+    - roles: [admin]
+      claim: groups
+      values: [platform-admins]
+    - roles: [viewer]
+      emails: [viewer@example.com]

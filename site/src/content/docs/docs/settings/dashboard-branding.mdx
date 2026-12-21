@@ -1,0 +1,55 @@
+---
+title: Dashboard Branding and Air-Gap Mode
+description: Change the dashboard's appearance without rebuilding the bundle, serve different brands by host, and keep the browser UI local.
+---
+
+import ConfigExample from '../../../../components/ConfigExample.astro';
+
+## Set a title and colors
+
+Put `branding` in `o2router-ui.yaml`, which only the dashboard reads. This example changes the default title, sets light and dark accents, and hides the Docs link while keeping O2 Router's bundled marks. The dashboard applies the settings at startup; there is no UI build step.
+
+<ConfigExample id="settings/dashboard-branding" surface="dashboard" />
+
+Use `accent_color_light` and `accent_color_dark`. The retired `accent_color` key fails startup, as do colors with insufficient contrast. Set `use_stock_brand: true` to use the embedded upstream assets instead of O2 Router branding.
+
+## Replace the marks and CSS
+
+Add these paths under `branding` when you have files to supply. They are local files in the dashboard process, not URLs. Omit any asset you want to keep at its default.
+
+```yaml
+branding:
+  logo_light: /etc/o2router/brand/wordmark-light.svg
+  logo_dark: /etc/o2router/brand/wordmark-dark.svg
+  icon_light: /etc/o2router/brand/icon-light.svg
+  icon_dark: /etc/o2router/brand/icon-dark.svg
+  favicon: /etc/o2router/brand/favicon.ico
+  custom_css: /etc/o2router/brand/theme.css
+```
+
+In Helm, the config goes under `dashboard.o2routerUiYaml`. Supply the assets with `dashboard.extraVolumes` and `dashboard.extraVolumeMounts`, for example by mounting a ConfigMap of the SVG and CSS files at `/etc/o2router/brand`. Restart or roll the dashboard after replacing files; it reads and caches them at startup.
+
+## Use different branding per hostname
+
+The `hosts` map selects a preset from the HTTP `Host` header. Keep the original host when routing through an ingress or reverse proxy. Use exact hostnames such as `research.example.com`; unmatched hosts use the top-level branding. A matched preset is independent: set the desired title, colors, or asset paths within it, because omitted settings use O2 Router defaults, not your top-level overrides.
+
+This only changes appearance. It does not choose a different admin upstream, isolate tenant state, or override [dashboard roles](/docs/settings/dashboard-access/#check-roles-and-permissions).
+
+## Keep the UI local
+
+`air_gap_ui: true` is the dashboard default. It removes the upstream browser release-check origin from the Content Security Policy, strips external connection hints, and handles `/api/rss/*` locally without fetching feeds. Set it to `false` to allow the stock release check and let the gateway handle RSS requests. For an isolated deployment, use local assets and leave Docs hidden or point `docs_url` at internal documentation. Air-gap UI mode does not turn off server-side identity provider or admin API connections; enforce network restrictions separately if needed.
+
+There are no branding or air-gap CLI flags or admin writes. Use `o2router-ui -config ./o2router-ui.yaml` or `O2ROUTER_UI_CONFIG=./o2router-ui.yaml o2router-ui` to select the file. An embedded dashboard can also set the fields directly:
+
+```go
+airGap := true
+cfg := dashboard.FileConfig{
+	AirGapUI: &airGap,
+	Branding: &branding.Config{Title: "Example AI Gateway"},
+}
+srv, err := dashboard.New(cfg, dashboard.Options{UI: ui})
+```
+
+## Check the result
+
+Open the dashboard through the default and research hostnames. The tab titles should be `Example AI Gateway` and `Research Gateway`, respectively. In the browser's network view, reload and confirm there is no release-check request to `getbifrost.ai`. With an admin session, `GET /api/rss/feeds` through the dashboard returns `{"feeds":[]}`, and `GET /api/o2router/status` reports `ui_modules.branding.air_gap_ui: true` and `host_preset_count: 1`.

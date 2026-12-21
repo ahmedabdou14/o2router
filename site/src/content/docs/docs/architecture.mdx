@@ -1,0 +1,87 @@
+---
+title: Architecture
+description: How the O2 Router gateway and dashboard processes fit together, the plugin execution order, single settlement, telemetry, and known limitations.
+---
+
+O2 Router runs inference in a headless gateway. The dashboard is an optional second process that talks to the gateway's private admin listener.
+
+## What comes from Bifrost
+
+The gateway embeds [Bifrost OSS](https://github.com/maximhq/bifrost) without a fork, using the commit pinned in [go.mod](https://github.com/ahmedabdou14/o2router/blob/main/go.mod). Its provider adapters, wire protocols and `config.json` run in the gateway process, so an existing deployment can keep its provider configuration. O2 Router adds policies around that engine, including reversible masking, scoped tool access, shared limits and usage export. Dashboard sign-in runs in `o2router-ui`.
+
+The pin matters: new upstream providers and fixes become available after an O2 Router update and compatibility checks. This build does not enable Bifrost Enterprise. See [Bifrost's Enterprise overview](https://docs.getbifrost.ai/enterprise/overview) for that edition's capabilities.
+
+## Two processes
+
+| Process | Binary | What it contains | Listens on (default) |
+| --- | --- | --- | --- |
+| Gateway | `cmd/o2router` | Embeds a pinned commit of unforked Bifrost OSS, the `edge` middleware, and the compiled-in plugins | Public `0.0.0.0:8080`; admin `127.0.0.1:8081` when enabled |
+| Dashboard | `cmd/o2router-ui` | Built with `CGO_ENABLED=0` and no Bifrost dependency. Serves the embedded UI bundle, the optional OIDC BFF, and runtime branding, and proxies `/api` and `/ws` to the admin listener | `0.0.0.0:8082` |
+
+- **Public listener (`8080`)** serves inference, MCP, `GET /livez`, and `GET /readyz`. It never serves `/api`, `/ws`, `/metrics`, or the UI, in any mode. `/readyz` returns `503` while the process is draining, while a strict cluster bus is unhealthy, while fail-closed Valkey is down, or while the API key replica is stale.
+- **Admin listener (`8081`)** is off by default. Turn it on with `admin_api` in `o2router.yaml` or `-admin-listen`. It serves the management API, `/ws`, `/metrics`, and the secret-free `/api/o2router/{status,me,audit}` endpoints. Keep it on loopback or a private network.
+- **Dashboard (`8082`)** reads `o2router-ui.yaml`, keeps `air_gap_ui` on by default, and holds the only upstream admin credential when dashboard sign-in is enabled.
+
+With no `o2router.yaml`, every plugin and the admin listener stay off, and `edge` runs in `passthrough` mode.
+
+## Request path
+
+```text
+client
+  -> edge (edge guard: /livez, /readyz, route table, body budget, header and CIDR checks)
+  -> HTTPTransportPreAuthHook: jwtauth, then apikeys
+  -> PreBuiltin plugins: scrub, routing, pii
+  -> built-in governance, logging, semantic cache, telemetry
+  -> PostBuiltin plugins: compaction, limits, cachesalt, mcpguard, usage
+  -> provider
+```
+
+The response runs the same plugins in reverse, so `usage` sees provider tokens first, `pii` restores masked values, `routing` records latency and errors, and `scrub` sanitizes errors last.
+
+## Plugin execution order
+
+Plugins run in ascending order inside each placement on the way in, and in reverse on the way out.
+
+| Order | Plugin | Placement | Priority | Why it sits there |
+| --- | --- | --- | --- | --- |
+| 1 | `plugins.scrub` | `PreBuiltin` | `math.MinInt` | Outermost on the response path, so error scrubbing runs last |
+| 2 | `plugins.jwtauth` | `PreBuiltin` | `-1000` | Verifies JWTs in the pre-auth hook before built-in auth |
+| 3 | `plugins.apikeys` | `PreBuiltin` | `-950` | Verifies `sk-inl-` keys after `jwtauth` and installs the key's Grant before governance reads it |
+| 4 | `plugins.routing` | `PreBuiltin` | `-300` | Rewrites targets and fallback chains before other plugins see them |
+| 5 | `plugins.pii` | `PreBuiltin` | `-200` | Masks PII before built-in logging and caching |
+| 6 | `plugins.compaction` | `PostBuiltin` | `-510` | Checks configured fallback context budgets before downstream limits and usage |
+| 7 | `plugins.limits` | `PostBuiltin` | `-500` | Runs after governance resolves key, team, and customer |
+| 8 | `plugins.cachesalt` | `PostBuiltin` | `-450` | Stamps the tenant cache salt and enforces ZDR async blocking after governance |
+| 9 | `plugins.mcpguard` | `PostBuiltin` | `-400` | Routes MCP connections through the SSRF relay and applies tool allowlists |
+| 10 | `plugins.usage` | `PostBuiltin` | `math.MaxInt` | Innermost, so it sees resolved model names and final token usage |
+
+Custom plugins built with [`plugin`](/docs/guides/extend-with-go/) choose their own placement and priority and slot into the same order.
+
+## Single settlement
+
+A logical request can try several providers in a fallback chain, stream for minutes, be cancelled, or still be running at shutdown. `limits` and `usage` therefore settle each request exactly once:
+
+- They acquire in `PreLLMHook`, never in the asymmetric HTTP transport hooks.
+- An atomic state machine settles once across the fallback chain.
+- A context callback settles streams the caller abandons.
+- An HTTP post hook settles only when no attempt is still in flight.
+- On shutdown, plugins that implement `plugin.Drainer` settle what is left before `drain_timeout` expires.
+
+## Telemetry
+
+O2 Router adds no telemetry sink of its own and sends nothing to a vendor. Two sources exist:
+
+- The embedded engine's built-in telemetry and OpenTelemetry plugin, configured through the engine's own config, plus Prometheus `/metrics` on the admin listener.
+- O2 Router plugins, the edge, the admin audit log, and dashboard sign-in record counters on a meter from the global OpenTelemetry provider (`otel.Meter("o2router")`). Nothing is exported until the process installs a meter provider. Labels stay on small fixed sets (listener, status class, reason, outcome), so a tenant or a path never becomes a series.
+
+There is no `plugins.otel` section. Usage events from `plugins.usage` (CloudEvents, webhook, or JSONL) are the supported way to export per-request token counts and the catalog cost in `cost_micro_usd`.
+
+## Known limitations
+
+- **Request bodies are buffered in memory.** The engine and `edge` read full bodies, bounded by `edge.max_body_bytes` and the global `edge.body_budget_bytes`. Large uploads are not streamed through.
+- **Roles cover the dashboard only.** The dashboard enforces roles per request, but any client holding the setup token or admin credentials on the admin listener is an admin. There is no team portal, native SAML, or SCIM.
+- **Engine budgets are single-node.** The engine's own governance budgets and rate limits count per node. Use `plugins.limits` budgets and quotas on Valkey for spend and long-window limits that hold across replicas; built-in budgets settle after completion and can overshoot by up to `max_in_flight` times the costliest request, so pair budgeted scopes with `max_in_flight` and provider-side `max_tokens`.
+- **No leader election or consensus.** Replicas share limits, quotas, budgets, circuit breakers and, with `cluster` on, management changes, dashboard updates and the audit feed through optional Valkey. The shared config store is the source of truth.
+- **Not an inference host.** O2 Router does not serve models on GPUs, fine-tune, or bill customers. It exports usage to the billing system you run.
+
+See [Configuration](/docs/configuration/) for every section and [Build a Go Plugin](/docs/guides/extend-with-go/) to add your own control.

@@ -1,0 +1,46 @@
+{
+  "groups": [{
+    "name": "o2router-gateway",
+    "interval": "1m",
+    "rules": [
+      {
+        "alert": "o2router-limits-denials",
+        "expr": "sum by (service_name, service_instance_id, kind) (increase(o2router_limits_refused{kind=~\"requests|tokens|in_flight\"}[5m])) > 0"
+      },
+      {
+        "alert": "o2router-usage-spool-backlog",
+        "expr": "max by (service_name, service_instance_id, sink) (last_over_time(o2router_usage_spool_waiting[2m])) > 0",
+        "for": "300s"
+      },
+      {
+        "alert": "o2router-usage-sink-refusals",
+        "expr": "sum by (service_name, service_instance_id, sink) (increase(o2router_usage_queue_refused[5m])) > 0"
+      },
+      {
+        "alert": "o2router-pii-analyzer-failing",
+        "expr": "sum by (service_name, service_instance_id) (increase(o2router_pii_requests{action=\"error\"}[5m])) > 0"
+      },
+      {
+        "alert": "o2router-routing-breaker-trips",
+        "expr": "sum by (service_name, service_instance_id) (increase(o2router_routing_breaker_trips[5m])) > 0"
+      },
+      {
+        "alert": "o2router-mcp-connections-blocked",
+        "expr": "sum by (service_name, service_instance_id) (increase(o2router_mcpguard_connections{outcome=\"blocked\"}[5m])) > 0"
+      },
+      {
+        "alert": "o2router-keys-stale",
+        "expr": "max by (service_name, service_instance_id) (last_over_time(o2router_apikeys_cache_stale[2m])) > 0",
+        "for": "120s"
+      },
+      {
+        "alert": "o2router-availability-fast-burn",
+        "expr": "(sum by (service_name) (rate(o2router_edge_requests{listener=\"public\",status_class=\"5xx\"}[1h])) / sum by (service_name) (rate(o2router_edge_requests{listener=\"public\"}[1h])) > 0.0144) and (sum by (service_name) (rate(o2router_edge_requests{listener=\"public\",status_class=\"5xx\"}[5m])) / sum by (service_name) (rate(o2router_edge_requests{listener=\"public\"}[5m])) > 0.0144)"
+      },
+      {
+        "alert": "o2router-availability-slow-burn",
+        "expr": "(sum by (service_name) (rate(o2router_edge_requests{listener=\"public\",status_class=\"5xx\"}[6h])) / sum by (service_name) (rate(o2router_edge_requests{listener=\"public\"}[6h])) > 0.006) and (sum by (service_name) (rate(o2router_edge_requests{listener=\"public\",status_class=\"5xx\"}[30m])) / sum by (service_name) (rate(o2router_edge_requests{listener=\"public\"}[30m])) > 0.006)"
+      }
+    ]
+  }]
+}

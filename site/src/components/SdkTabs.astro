@@ -1,0 +1,84 @@
+---
+import Chamber from './Chamber.astro';
+
+export interface Tab {
+  id: string;
+  label: string;
+  file: string;
+  code: string;
+  mark?: number[];
+}
+
+interface Props {
+  id: string;
+  label: string;
+  tabs: Tab[];
+}
+
+const { id, label, tabs } = Astro.props;
+---
+
+<div class="tabs" data-tabs>
+  <div class="tablist" role="tablist" aria-label={label}>
+    {
+      tabs.map((tab, i) => (
+        <button
+          type="button"
+          role="tab"
+          id={`${id}-tab-${tab.id}`}
+          aria-controls={`${id}-panel-${tab.id}`}
+          aria-selected={i === 0 ? 'true' : 'false'}
+          tabindex={i === 0 ? '0' : '-1'}
+        >
+          {tab.label}
+        </button>
+      ))
+    }
+  </div>
+  {
+    tabs.map((tab, i) => (
+      <div
+        class="tabpanel"
+        role="tabpanel"
+        id={`${id}-panel-${tab.id}`}
+        aria-labelledby={`${id}-tab-${tab.id}`}
+        data-tabpanel
+        hidden={i !== 0}
+      >
+        <Chamber label={tab.file} code={tab.code} mark={tab.mark} />
+      </div>
+    ))
+  }
+</div>
+
+<script>
+  document.querySelectorAll<HTMLElement>('[data-tabs]').forEach((root) => {
+    const tabs = Array.from(root.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    const select = (next: HTMLButtonElement, focus: boolean) => {
+      for (const tab of tabs) {
+        const on = tab === next;
+        tab.setAttribute('aria-selected', String(on));
+        tab.tabIndex = on ? 0 : -1;
+        const panel = document.getElementById(tab.getAttribute('aria-controls') ?? '');
+        if (panel) panel.hidden = !on;
+      }
+      if (focus) next.focus();
+    };
+    tabs.forEach((tab, i) => {
+      tab.addEventListener('click', () => select(tab, false));
+      tab.addEventListener('keydown', (event) => {
+        const last = tabs.length - 1;
+        const target =
+          event.key === 'ArrowRight' ? tabs[i === last ? 0 : i + 1]
+          : event.key === 'ArrowLeft' ? tabs[i === 0 ? last : i - 1]
+          : event.key === 'Home' ? tabs[0]
+          : event.key === 'End' ? tabs[last]
+          : undefined;
+        if (target) {
+          event.preventDefault();
+          select(target, true);
+        }
+      });
+    });
+  });
+</script>

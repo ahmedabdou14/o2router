@@ -1,0 +1,25 @@
+plugins:
+  scrub: {enabled: true}
+  jwtauth:
+    enabled: true
+    passthrough_non_jwt: true
+    issuers: [{issuer: "http://127.0.0.1", audience: "bench"}]
+  apikeys:
+    enabled: true
+    backend: static
+    db_path: %q
+    providers: [mock-openai]
+    keys:
+      - id: bench
+        hash: "%s"
+        cidrs: ["::1/128", "127.0.0.0/8"]
+        allowed_models: [mock-gpt-4o]
+  routing: {enabled: true}
+  pii: {enabled: true, backend: regex, mode: mask_restore}
+  compaction: {enabled: true, input_budgets_bytes: {mock-openai/mock-gpt-4o: 8192}}
+  limits:
+    enabled: true
+    backend: memory
+    rules: [{scope: global, max_in_flight: 1}]
+  cachesalt: {enabled: true, providers: [mock-openai]}
+  mcpguard: {enabled: true, block_stdio: true}

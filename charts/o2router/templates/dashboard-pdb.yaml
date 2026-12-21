@@ -1,0 +1,14 @@
+{{- if and .Values.dashboard.enabled (or .Values.dashboard.pdb.enabled (gt (int64 (include "o2router.int" .Values.dashboard.replicaCount)) 1)) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "o2router.dashboard.fullname" . | quote }}
+  labels:
+    {{- include "o2router.labels" . | nindent 4 }}
+    app.kubernetes.io/component: dashboard
+spec:
+  maxUnavailable: {{ include "o2router.intOrString" .Values.dashboard.pdb.maxUnavailable }}
+  selector:
+    matchLabels:
+      {{- include "o2router.selectorLabels" (dict "ctx" . "component" "dashboard") | nindent 6 }}
+{{- end }}

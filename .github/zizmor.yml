@@ -1,0 +1,9 @@
+rules:
+  # Full commit SHAs with the tag in a comment; dependabot moves both after a cooldown.
+  unpinned-uses:
+    config:
+      policies:
+        "*": hash-pin
+  # actionlint rejects the `$/` form.
+  self-repository:
+    disable: true

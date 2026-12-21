@@ -1,0 +1,47 @@
+# Air-gapped cluster: images from a private registry pinned by digest, strict
+# NetworkPolicy with egress limited to DNS, one in-cluster model server and
+# the Prometheus namespace allowed on the admin port.
+imagePullSecrets:
+  - name: registry-credentials
+gateway:
+  image:
+    repository: registry.example.internal/o2router/o2router
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  adminApi:
+    enabled: true
+  serviceMonitor:
+    enabled: true
+  o2routerYaml:
+    edge:
+      mode: allowlist
+      allowed_groups: [health, inference]
+dashboard:
+  enabled: true
+  image:
+    repository: registry.example.internal/o2router/o2router-ui
+    digest: sha256:1111111111111111111111111111111111111111111111111111111111111111
+  o2routerUiYaml:
+    air_gap_ui: true
+networkPolicy:
+  enabled: true
+  inferenceFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: apps
+  adminFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+  dashboardFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: ingress
+  restrictEgress: true
+  gatewayEgressRules:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: models
+      ports:
+        - port: 8000
+          protocol: TCP

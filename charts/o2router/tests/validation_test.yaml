@@ -1,0 +1,63 @@
+suite: gateway configmap validation guards
+templates:
+  - gateway-configmap.yaml
+tests:
+  - it: refuses contradicting admin_api.enabled in o2routerYaml
+    set:
+      dashboard.enabled: true
+      gateway.o2routerYaml.admin_api.enabled: false
+    asserts:
+      - failedTemplate:
+          errorMessage: "gateway.o2routerYaml.admin_api.enabled must be true while gateway.adminApi.enabled or dashboard.enabled is set"
+
+  - it: refuses contradicting admin_api.allow_non_loopback in o2routerYaml
+    set:
+      gateway.adminApi.enabled: true
+      gateway.o2routerYaml.admin_api.allow_non_loopback: false
+    asserts:
+      - failedTemplate:
+          errorMessage: "gateway.o2routerYaml.admin_api.allow_non_loopback must be true while gateway.adminApi.enabled or dashboard.enabled is set"
+
+  - it: refuses contradicting admin_api.listen in o2routerYaml
+    set:
+      gateway.adminApi.enabled: true
+      gateway.o2routerYaml.admin_api.listen: "127.0.0.1:8081"
+    asserts:
+      - failedTemplate:
+          errorMessage: "gateway.o2routerYaml.admin_api.listen must be 0.0.0.0:8081 (set the port with gateway.adminApi.port)"
+---
+suite: gateway servicemonitor validation guards
+templates:
+  - gateway-servicemonitor.yaml
+tests:
+  - it: refuses ServiceMonitor when the admin listener is disabled
+    set:
+      gateway.serviceMonitor.enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: "gateway.serviceMonitor scrapes /metrics on the admin listener: set gateway.adminApi.enabled or dashboard.enabled"
+---
+suite: dashboard configmap validation guards
+templates:
+  - dashboard-configmap.yaml
+tests:
+  - it: refuses allow_insecure_upstream false with the default plain HTTP admin URL
+    set:
+      dashboard.enabled: true
+      dashboard.o2routerUiYaml.allow_insecure_upstream: false
+    asserts:
+      - failedTemplate:
+          errorMessage: "dashboard.o2routerUiYaml.allow_insecure_upstream cannot be false with the default http:// admin URL: set dashboard.apiUrl or o2routerUiYaml.api_url to an https:// URL"
+---
+suite: dashboard deployment validation guards
+templates:
+  - dashboard-deployment.yaml
+tests:
+  - it: refuses disagreeing dashboard.apiUrl and dashboard.o2routerUiYaml.api_url
+    set:
+      dashboard.enabled: true
+      dashboard.apiUrl: "https://a.example.internal"
+      dashboard.o2routerUiYaml.api_url: "https://b.example.internal"
+    asserts:
+      - failedTemplate:
+          errorMessage: "dashboard.apiUrl and dashboard.o2routerUiYaml.api_url disagree: set one of them, or the same URL in both"

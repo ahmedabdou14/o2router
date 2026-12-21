@@ -1,0 +1,105 @@
+---
+title: Process Settings, Drain, and Egress
+description: Set process flags, tune graceful shutdown, and configure outbound trust and HTTP proxying.
+---
+
+import ConfigExample from '../../../../components/ConfigExample.astro';
+
+## Choose a listen address and config files
+
+Run the gateway on loopback and select the data directory, O2 Router policy file, and process log level:
+
+```bash
+o2router -app-dir ./data -o2router-config ./o2router.yaml -host 127.0.0.1 -port 8080 -log-level info
+```
+
+Or supply the same settings through the environment:
+
+```bash
+APP_DIR=./data O2ROUTER_CONFIG=./o2router.yaml APP_HOST=127.0.0.1 APP_PORT=8080 LOG_LEVEL=info o2router
+```
+
+The CLI and `o2router.New(ctx)` share these settings. The CLI checks explicit flags first. Both then use the environment, the YAML file and finally built-in defaults.
+
+| Environment | YAML | Default |
+| --- | --- | --- |
+| `APP_HOST` | `host` | `0.0.0.0` |
+| `APP_PORT` | `port` | `8080` |
+| `LOG_LEVEL` | `log_level` | `info` |
+| `O2ROUTER_ADMIN_LISTEN` | `admin_api.listen` with `admin_api.enabled` | Off |
+
+`APP_DIR` locates Bifrost's `config.json` and the optional `o2router.yaml`. A file named explicitly through `O2ROUTER_CONFIG` or `-o2router-config` must exist. `O2ROUTER_SETUP_TOKEN` supplies the bootstrap credential. Use `TLS_CA_FILE` for extra outbound CA roots. Use `env.NAME` inside plugin settings to resolve a whole string from the environment.
+
+The Helm chart sets the pod listener and data paths. Use `gateway.logLevel` for process verbosity and `gateway.service.port` for the Service port; the gateway container still listens on `8080`. Use [Dashboard Listener and Sign-In](/docs/settings/dashboard-access/) for dashboard flags. Confirm the new public address answers `GET /livez` with `200`.
+
+## Reload policy without restarting
+
+The gateway normally reads `o2router.yaml` once. To opt in, start it with `-reload-policy` and an existing `o2router.yaml`. Atomically replace that file, then send `SIGHUP` to **each gateway process** that should adopt it. The following fields can change together:
+
+- `edge.allowed_cidrs` in an existing public edge section. Trusted proxies and the admin listener do not change.
+- `plugins.routing.presets.<name>.models` on an existing preset, subject to its chain length and weights.
+- `plugins.pii.mode`, `entities`, and `overrides` on the enabled PII plugin. [Scoped PII rules](/docs/plugins/pii/#add-protection-for-a-customer-or-key) can only add to inherited protection.
+- `plugins.limits.rules` and `plugins.limits.overrides` on the enabled limits plugin. Existing counters and leases stay in their stores. Already admitted requests settle against their original rules, not the new caps; changing a cap does not reconstruct historical usage.
+
+A rejected reload leaves every section on its previous revision. Restore the earlier file and signal again to roll back. New public HTTP requests take the new revision; an active stream finishes under the one it started with. Verify `modules.policy.hash` on each replica's private `GET /api/o2router/status`. `loaded_at` is when that node published the revision, not the time of its latest signal.
+
+Go embedders can pass `gateway.WithPolicyProvider(initial, load)` to `gateway.New`, where `initial` is the configuration used to construct the gateway and plugins. Call `gw.ReloadPolicy(ctx)` on a change notification; `load` returns a complete `gateway.FileConfig`, for example from `gateway.ParseConfigBytes`. No signal listener is installed by this option. This does not reload Bifrost's `config.json`, API key rows, or MCP rules.
+
+## Give the processes time to drain
+
+On the gateway, `drain_timeout` is how long O2 Router waits before asking plugins with drain support to settle work still open on shutdown. On the dashboard, it bounds the HTTP drain after WebSockets close. Add it at the top level of the relevant file:
+
+<ConfigExample id="settings/gateway-drain" surface="gateway" />
+
+The same line goes in `o2router-ui.yaml` for the dashboard. There is no drain-specific flag or admin call. Set it in the file, or set `drain_timeout: env.O2ROUTER_DRAIN_TIMEOUT` there and provide a value such as `45s`. In Go, use `gateway.WithDrainTimeout(45*time.Second)` or `dashboard.FileConfig{DrainTimeout: 45 * time.Second}`.
+
+When using Helm, leave time for `preStopSleepSeconds`, the drain, and cleanup. For a `45s` drain with the default 5-second pre-stop, use:
+
+```yaml
+gateway:
+  terminationGracePeriodSeconds: 65
+  o2routerYaml:
+    drain_timeout: 45s
+dashboard:
+  terminationGracePeriodSeconds: 60
+  o2routerUiYaml:
+    drain_timeout: 45s
+```
+
+Send `SIGTERM` to a test instance during an in-flight request. Once the drain starts, `/readyz` reports `503` while the listener can still answer, and stops responding when the listener closes. On Kubernetes, check that the rollout removes the terminating pod from traffic and that the process exits within its grace period.
+
+## Trust a private CA and route outbound HTTP
+
+Put `egress` in the file for the process making the connection. `ca_file` adds a PEM CA bundle to system trust. Add `proxy_url` only when you want O2 Router's outbound HTTP clients to use a proxy. `proxy_bypass` names exact hosts or subdomain suffixes that should connect directly.
+
+<ConfigExample id="settings/egress" surface="gateway" />
+
+Use the same `egress` block in `o2router-ui.yaml` or `dashboard.o2routerUiYaml` for the dashboard. In Helm, mount a ConfigMap containing the CA with the process's `extraVolumes` and `extraVolumeMounts`, and point `ca_file` at the mounted file. For example, with an `org-roots` ConfigMap containing `org-ca.pem`:
+
+```yaml
+gateway:
+  extraVolumes:
+    - name: org-roots
+      configMap:
+        name: org-roots
+  extraVolumeMounts:
+    - name: org-roots
+      mountPath: /etc/o2router/trust
+      readOnly: true
+```
+
+Both binaries accept `TLS_CA_FILE=/etc/o2router/trust/org-ca.pem` as a fallback when `egress.ca_file` is unset. You can supply that environment variable with the chart's `gateway.env` or `dashboard.env`. There is no standalone proxy flag or admin update for this O2 Router policy, and the HTTP clients using it ignore ambient `HTTP_PROXY` and `HTTPS_PROXY`.
+
+An inspection root in either bundle lets the inspection appliance read content and credentials on intercepted connections. Check the [TLS trust paths for your install](/docs/settings/country-install-tls/) before adding it.
+
+This policy applies to O2 Router HTTP clients such as identity discovery and audit webhooks. The dashboard's reverse proxy to its admin API and the `mcpguard` relay use the CA but dial directly. For model inference to an engine provider with its own CA, set `providers.<name>.network_config.ca_cert_pem` in [`config.json`](/docs/settings/engine/#point-a-provider-at-your-endpoint); `env.NAME` there holds the PEM contents, not a file path.
+
+A Go embedder can use `gateway.LoadFileConfig(path, os.Getenv("TLS_CA_FILE"))` and pass the returned `.Egress` to `gateway.WithEgress`. In a dashboard embed, use `dashboard.LoadFileConfig` and pass the policy as `dashboard.Options.Egress`.
+
+Verify with a call that uses the configured path, such as a dashboard sign-in against your internal identity provider or an [audit event delivered to your receiver](/docs/settings/admin-and-audit/#store-or-forward-audit-records). A passing local `/livez` alone does not test outbound TLS.
+
+## Send traces and metrics to a collector
+
+The engine's `otel` exporter reads `config.json`, not the O2 Router `egress` block. Use `protocol: "grpc"` and set `insecure: false` explicitly: the exporter defaults to `true`. Set `collector_url` and `metrics_endpoint` to the collector's `host:port`. For a private CA, mount its PEM as a regular file and set `tls_ca_cert` to the absolute path. Put credentials in `headers` as `env.NAME` references.
+
+Use gRPC with verified TLS when redirects must never be followed. The pinned engine's HTTP exporters for traces and metrics do not refuse redirects. An `https://` endpoint with `insecure: false` verifies the collector certificate but does not change that redirect policy.

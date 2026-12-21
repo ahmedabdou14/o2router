@@ -1,0 +1,6 @@
+{
+  "version": "1",
+  "name": "O2 Router API workbench",
+  "type": "collection",
+  "ignore": ["node_modules", ".git"]
+}

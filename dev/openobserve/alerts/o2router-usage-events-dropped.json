@@ -1,0 +1,28 @@
+{
+  "name": "o2router-usage-events-dropped",
+  "stream_type": "metrics",
+  "stream_name": "o2router_usage_queue_dropped",
+  "is_real_time": false,
+  "query_condition": {
+    "type": "promql",
+    "promql": "sum by (service_name, service_instance_id, sink) (increase(o2router_usage_queue_dropped[10m]))",
+    "promql_condition": {
+      "column": "value",
+      "operator": ">",
+      "value": 0
+    }
+  },
+  "trigger_condition": {
+    "period": 10,
+    "operator": ">=",
+    "threshold": 1,
+    "frequency": 1,
+    "frequency_type": "minutes",
+    "silence": 10
+  },
+  "destinations": [
+    "o2router-alerts"
+  ],
+  "enabled": true,
+  "pending_period_sec": 0
+}

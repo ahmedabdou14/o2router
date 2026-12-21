@@ -1,0 +1,1678 @@
+// Package limits provides distributed rate limiting (RPM, TPM with input-estimate
+// reconciliation), leased in-flight concurrency caps, request and token quotas over
+// longer windows, and USD budgets as a standard Bifrost plugin.
+//
+// It runs behind a clean Store port with two built-in backends: MemoryStore (zero
+// external dependencies, process-local exact) and ValkeyStore (cluster-exact Lua
+// scripts with background lease renewal and configurable fail_open, fail_closed, or
+// local_fallback behavior). Each logical request is counted once across fallback attempts,
+// and its cost, priced by Bifrost's model catalog, is charged once when it settles.
+package limits
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/schemas"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
+
+	"github.com/ahmedabdou14/o2router/internal/budgetsubject"
+	"github.com/ahmedabdou14/o2router/internal/cfgutil"
+	"github.com/ahmedabdou14/o2router/internal/identity"
+	"github.com/ahmedabdou14/o2router/internal/livepolicy"
+	"github.com/ahmedabdou14/o2router/internal/settle"
+	"github.com/ahmedabdou14/o2router/plugin"
+)
+
+// PluginName is the Bifrost plugin name for limits.
+const PluginName = "o2router.limits"
+
+// ScopeRule defines rate and concurrency limits for one identity scope.
+type ScopeRule struct {
+	Scope             string       `json:"scope" yaml:"scope"` // "vk", "team", "customer", "user", "global"
+	RequestsPerMinute int          `json:"requests_per_minute,omitempty" yaml:"requests_per_minute,omitempty"`
+	TokensPerMinute   int          `json:"tokens_per_minute,omitempty" yaml:"tokens_per_minute,omitempty"`
+	MaxInFlight       int          `json:"max_in_flight,omitempty" yaml:"max_in_flight,omitempty"`
+	Budgets           []BudgetRule `json:"budgets,omitempty" yaml:"budgets,omitempty"`
+	Quotas            []QuotaRule  `json:"quotas,omitempty" yaml:"quotas,omitempty"`
+}
+
+// BudgetRule caps the USD a scope spends per window. Window is "1h", "24h"
+// (or "1d"), "7d", "30d" or "monthly" (the UTC calendar month).
+type BudgetRule struct {
+	Window   string  `json:"window" yaml:"window"`
+	LimitUSD float64 `json:"limit_usd" yaml:"limit_usd"`
+	// AlertThresholds are fractions of LimitUSD, each in (0, 1), that raise one
+	// budget.threshold alert per window.
+	AlertThresholds []float64 `json:"alert_thresholds,omitempty" yaml:"alert_thresholds,omitempty"`
+}
+
+// QuotaRule caps a scope's requests and tokens per window, with the windows
+// of BudgetRule. A zero field is no cap.
+type QuotaRule struct {
+	Window      string `json:"window" yaml:"window"`
+	MaxRequests int64  `json:"max_requests,omitempty" yaml:"max_requests,omitempty"`
+	MaxTokens   int64  `json:"max_tokens,omitempty" yaml:"max_tokens,omitempty"`
+}
+
+// Config configures the limits plugin.
+type Config struct {
+	TokenCountsPerMinute *int          `json:"token_counts_per_minute,omitempty" yaml:"token_counts_per_minute,omitempty"`
+	Enabled              bool          `json:"enabled,omitempty" yaml:"enabled,omitempty"`
+	Backend              string        `json:"backend,omitempty" yaml:"backend,omitempty"` // "memory" (default) or "valkey"
+	ValkeyURL            string        `json:"valkey_url,omitempty" yaml:"valkey_url,omitempty"`
+	FailMode             FailMode      `json:"fail_mode,omitempty" yaml:"fail_mode,omitempty"` // "fail_open" (default), "fail_closed", "local_fallback"
+	Timeout              time.Duration `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+	Lease                time.Duration `json:"lease,omitempty" yaml:"lease,omitempty"`
+	Window               time.Duration `json:"window,omitempty" yaml:"window,omitempty"`
+	MaxHold              time.Duration `json:"max_hold,omitempty" yaml:"max_hold,omitempty"`
+	Rules                []ScopeRule   `json:"rules,omitempty" yaml:"rules,omitempty"`
+	// Overrides maps "<scope>:<id>" (e.g. "vk:vk-vip") to custom limits overriding Rules for that scope.
+	Overrides map[string]ScopeRule `json:"overrides,omitempty" yaml:"overrides,omitempty"`
+}
+
+type (
+	recordKey      struct{}
+	retryMillisKey struct{}
+)
+
+const (
+	reqStateNew int32 = iota
+	reqStateAdmitted
+	reqStateEnded
+)
+
+type trackedRequest struct {
+	headerVK    string
+	tenant      string
+	requestID   string
+	scopes      []ScopeLimit
+	held        Held
+	requestType schemas.RequestType
+	admitted    time.Time
+	needsRenew  bool
+	budgeted    bool
+	state       atomic.Int32
+	retryAfter  atomic.Int64
+	transport   *trackedRequest
+	// attemptActive is true only while a single synchronous PreLLMHook->upstream->PostLLMHook
+	// attempt (or pre-stream attempt before the first chunk) is executing.
+	attemptActive atomic.Bool
+	committed     atomic.Bool
+	overdueLogged atomic.Bool
+	fallbacks     settle.Fallbacks
+
+	// billedTokens and billedCost accumulate what failed attempts billed, so
+	// the request settles them whichever path ends it.
+	billedMu     sync.Mutex
+	billedTokens int
+	billedCost   int64
+
+	abandon    settle.Abandon
+	reported   settle.Reported
+	streamRoot *schemas.BifrostContext
+	streamDone chan struct{}
+}
+
+func (r *trackedRequest) addBilled(tokens int, cost int64) {
+	r.billedMu.Lock()
+	r.billedTokens += tokens
+	r.billedCost += cost
+	r.billedMu.Unlock()
+}
+
+func (r *trackedRequest) takeBilled() (int, int64) {
+	r.billedMu.Lock()
+	defer r.billedMu.Unlock()
+	tokens, cost := r.billedTokens, r.billedCost
+	r.billedTokens, r.billedCost = 0, 0
+	return tokens, cost
+}
+
+// Plugin implements Bifrost LLMPlugin, HTTPTransportPlugin (backstop & Retry-After header),
+// and plugin.Drainer (releasing active leases before shutdown closes the store).
+type Plugin struct {
+	cfg           Config
+	policy        *ruleSet
+	backend       string
+	store         Store
+	wrapStore     func(Store) Store
+	costEstimator CostEstimator
+	refresher     LeaseRefresher
+	valkeyRef     *ValkeyStore
+	lease         time.Duration
+	maxHold       time.Duration
+	nowFn         func() time.Time
+	log           *slog.Logger
+
+	openMu       sync.Mutex
+	open         map[*trackedRequest]struct{}
+	closed       bool
+	renewActive  int
+	renewRunning bool
+	renewStop    context.CancelFunc
+	renewWG      sync.WaitGroup
+	cleanupOnce  sync.Once
+	cleanupErr   error
+
+	admittedTotal atomic.Int64
+	refusedTotal  atomic.Int64
+	inFlightNow   atomic.Int64
+	fallbackIDSeq atomic.Int64
+
+	budgetRefused atomic.Int64
+	budgetAlerts  atomic.Int64
+	costSettled   atomic.Int64
+	meter         metric.Meter
+	metrics       metrics
+	publish       atomic.Pointer[func(plugin.Event)]
+}
+
+// metrics are the plugin's OpenTelemetry instruments; nil ones record nothing.
+type metrics struct {
+	admitted      metric.Int64Counter
+	refused       metric.Int64Counter
+	budgetRefused metric.Int64Counter
+	budgetAlerts  metric.Int64Counter
+	costSettled   metric.Int64Counter
+	gaugeReg      metric.Registration
+	refuseOpts    map[refuseKey]metric.AddOption
+	budgetOpts    map[budgetKey]metric.AddOption
+}
+
+type refuseKey struct {
+	scope string
+	kind  Kind
+}
+
+type budgetKey struct {
+	scope  string
+	window string
+}
+
+var (
+	_ schemas.LLMPlugin           = (*Plugin)(nil)
+	_ schemas.HTTPTransportPlugin = (*Plugin)(nil)
+	_ plugin.Drainer              = (*Plugin)(nil)
+	_ plugin.ClusterPublisher     = (*Plugin)(nil)
+)
+
+// CostEstimator returns the micro-USD budget reservation to request at admission
+// for a budgeted request. Returning 0 or leaving it unset keeps the default
+// settle-only budget policy (ADR-0018).
+type CostEstimator func(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, scopes []ScopeLimit) int64
+
+// Option configures a Plugin.
+type Option func(*Plugin)
+
+const customerScope = "customer"
+
+// WithMeter records rate-limit, concurrency, budget, cost, and Valkey health metrics on m.
+func WithMeter(m metric.Meter) Option {
+	return func(p *Plugin) {
+		p.meter = m
+	}
+}
+
+func (p *Plugin) initMetrics() {
+	m := p.meter
+	if m == nil {
+		return
+	}
+	p.metrics.admitted, _ = m.Int64Counter("o2router.limits.admitted", metric.WithUnit("{request}"))
+	p.metrics.refused, _ = m.Int64Counter("o2router.limits.refused", metric.WithUnit("{request}"))
+	p.metrics.budgetRefused, _ = m.Int64Counter("o2router.limits.budget.refused", metric.WithUnit("{request}"))
+	p.metrics.budgetAlerts, _ = m.Int64Counter("o2router.limits.budget.alerts", metric.WithUnit("{alert}"))
+	p.metrics.costSettled, _ = m.Int64Counter("o2router.limits.cost.settled", metric.WithUnit("{micro_usd}"))
+
+	scopes := []string{"vk", "team", customerScope, "user", "global", "token_count"}
+	kinds := []Kind{KindRequests, KindTokens, KindInFlight, KindBudget, KindUnavailable}
+	p.metrics.refuseOpts = make(map[refuseKey]metric.AddOption, len(scopes)*len(kinds))
+	for _, sc := range scopes {
+		for _, k := range kinds {
+			p.metrics.refuseOpts[refuseKey{scope: sc, kind: k}] = metric.WithAttributes(
+				attribute.String("scope", sc),
+				attribute.String("kind", string(k)),
+			)
+		}
+	}
+	windows := []string{WindowHour, WindowDay, WindowWeek, Window30Days, WindowMonthly}
+	p.metrics.budgetOpts = make(map[budgetKey]metric.AddOption, len(scopes)*len(windows))
+	for _, sc := range scopes {
+		for _, w := range windows {
+			p.metrics.budgetOpts[budgetKey{scope: sc, window: w}] = metric.WithAttributes(
+				attribute.String("scope", sc),
+				attribute.String("window", w),
+			)
+		}
+	}
+
+	inFlight, err1 := m.Int64ObservableGauge("o2router.limits.in_flight", metric.WithUnit("{request}"))
+	degraded, err2 := m.Int64ObservableGauge("o2router.limits.valkey.degraded", metric.WithUnit("1"))
+	if err1 == nil && err2 == nil {
+		p.metrics.gaugeReg, _ = m.RegisterCallback(func(_ context.Context, o metric.Observer) error {
+			o.ObserveInt64(inFlight, p.inFlightNow.Load())
+			var d int64
+			if p.valkeyRef != nil && p.valkeyRef.IsDegraded() {
+				d = 1
+			}
+			o.ObserveInt64(degraded, d)
+			return nil
+		}, inFlight, degraded)
+	}
+}
+
+// WithCostEstimator installs a custom admission-time cost estimator for budgeted
+// scopes. When the active Store implements BudgetReserver, Plugin passes the
+// returned micro-USD amount to AdmitBudget instead of calling Admit.
+func WithCostEstimator(fn CostEstimator) Option {
+	return func(p *Plugin) {
+		p.costEstimator = fn
+	}
+}
+
+// WithStore replaces the built-in memory or valkey Store with a custom Store.
+// When supplied to New or Factory, built-in backend construction is skipped while
+// rules, fail_mode, and durations are still validated.
+func WithStore(s Store) Option {
+	return func(p *Plugin) {
+		if s != nil {
+			p.store = s
+		}
+	}
+}
+
+// WithStoreWrapper wraps the active Store (built-in or supplied via WithStore)
+// with a decorator such as a drop-in BudgetReserver. Multiple wrappers compose
+// in the order registered.
+func WithStoreWrapper(fn func(Store) Store) Option {
+	return func(p *Plugin) {
+		if fn == nil {
+			return
+		}
+		prev := p.wrapStore
+		if prev == nil {
+			p.wrapStore = fn
+			return
+		}
+		p.wrapStore = func(s Store) Store {
+			return fn(prev(s))
+		}
+	}
+}
+
+// New builds a limits Plugin using either MemoryStore or ValkeyStore according to cfg,
+// or a custom Store supplied via WithStore.
+func New(cfg Config, log *slog.Logger, opts ...Option) (*Plugin, error) {
+	if log == nil {
+		log = slog.Default()
+	}
+	p := &Plugin{log: log, nowFn: time.Now, open: map[*trackedRequest]struct{}{}}
+	for _, o := range opts {
+		if o != nil {
+			o(p)
+		}
+	}
+	customStore := p.store != nil
+	backend := resolveBackend(cfg, customStore)
+	if err := validateConfig(cfg, backend, customStore); err != nil {
+		return nil, err
+	}
+
+	var vstore *ValkeyStore
+	if !customStore {
+		var err error
+		p.store, vstore, err = buildBackendStore(cfg, backend, log)
+		if err != nil {
+			return nil, err
+		}
+	} else if vs, ok := p.store.(*ValkeyStore); ok {
+		vstore = vs
+	}
+	p.finishInit(cfg, backend, vstore)
+	return p, nil
+}
+
+func resolveBackend(cfg Config, customStore bool) string {
+	if backend := strings.ToLower(strings.TrimSpace(cfg.Backend)); backend != "" {
+		return backend
+	}
+	switch {
+	case customStore:
+		return "custom"
+	case cfg.ValkeyURL != "":
+		return "valkey"
+	default:
+		return "memory"
+	}
+}
+
+func buildBackendStore(cfg Config, backend string, log *slog.Logger) (Store, *ValkeyStore, error) {
+	window := cfg.Window
+	if window <= 0 {
+		window = defaultWindow
+	}
+	lease := cfg.Lease
+	if lease <= 0 {
+		lease = defaultLease
+	}
+	maxHold := cfg.MaxHold
+	if maxHold <= 0 {
+		maxHold = max(defaultMaxHold, lease)
+	}
+	switch backend {
+	case "memory":
+		return NewMemoryStoreWithOptions(MemoryOptions{
+			Window:  window,
+			Lease:   lease,
+			MaxHold: maxHold,
+		}), nil, nil
+	case "valkey":
+		rdb, err := dialValkey(cfg.ValkeyURL, cfg.Timeout, log)
+		if err != nil {
+			return nil, nil, err
+		}
+		vstore := NewValkeyStore(rdb, rdb.Close, ValkeyOptions{
+			Timeout:  cfg.Timeout,
+			Lease:    lease,
+			Window:   window,
+			MaxHold:  maxHold,
+			FailMode: cfg.FailMode,
+		}, log)
+		return vstore, vstore, nil
+	default:
+		return nil, nil, fmt.Errorf("limits: unknown backend %q (want memory or valkey)", backend)
+	}
+}
+
+// NewWithStore builds a limits Plugin with an explicit Store (useful for tests or
+// custom stores). cfg is not validated; New validates it.
+func NewWithStore(cfg Config, backend string, store Store, vstore *ValkeyStore, log *slog.Logger, opts ...Option) *Plugin {
+	if log == nil {
+		log = slog.Default()
+	}
+	p := &Plugin{
+		store: store,
+		nowFn: time.Now,
+		log:   log,
+		open:  map[*trackedRequest]struct{}{},
+	}
+	for _, o := range opts {
+		if o != nil {
+			o(p)
+		}
+	}
+	if vstore != nil && p.store != Store(vstore) {
+		vstore, _ = p.store.(*ValkeyStore)
+	}
+	p.finishInit(cfg, backend, vstore)
+	return p
+}
+
+func (p *Plugin) finishInit(cfg Config, backend string, vstore *ValkeyStore) {
+	if cfg.TokenCountsPerMinute == nil {
+		cfg.TokenCountsPerMinute = new(1000)
+	}
+	if cfg.FailMode == "" {
+		cfg.FailMode = FailOpen
+	}
+	lease := cfg.Lease
+	if lease <= 0 {
+		lease = defaultLease
+	}
+	maxHold := cfg.MaxHold
+	if maxHold <= 0 {
+		maxHold = max(defaultMaxHold, lease)
+	}
+	baseStore := p.store
+	if p.wrapStore != nil && baseStore != nil {
+		if wrapped := p.wrapStore(baseStore); wrapped != nil {
+			p.store = wrapped
+		}
+	}
+	var refresher LeaseRefresher
+	if r, ok := p.store.(LeaseRefresher); ok {
+		refresher = r
+	} else if vstore == nil && baseStore != nil {
+		refresher, _ = baseStore.(LeaseRefresher)
+	}
+	p.cfg = cfg
+	p.backend = backend
+	p.refresher = refresher
+	p.valkeyRef = vstore
+	p.lease = lease
+	p.maxHold = maxHold
+	p.policy = compileRules(cfg)
+	if vstore != nil {
+		vstore.onSettled(func(cost int64, alerts []BudgetAlert) { p.settled(context.Background(), cost, alerts) })
+	}
+	p.initMetrics()
+}
+
+// SetClusterPublish implements plugin.ClusterPublisher: budget alerts are
+// also published to every node.
+func (p *Plugin) SetClusterPublish(publish func(plugin.Event)) {
+	if publish == nil {
+		p.publish.Store(nil)
+		return
+	}
+	p.publish.Store(&publish)
+}
+
+// Factory returns the plugin.Factory registering limits at PostBuiltin (-500) so it sees
+// Bifrost governance-resolved team/customer/vk identities while still running before usage.
+// Optional Option arguments (such as WithCostEstimator, WithStore, or WithStoreWrapper)
+// customize the plugin constructed from o2router.yaml.
+func Factory(opts ...Option) plugin.Factory {
+	extraOpts := slices.Clone(opts)
+	return plugin.Factory{
+		Name:      "limits",
+		Placement: schemas.PluginPlacementPostBuiltin,
+		Order:     -500,
+		New: func(_ context.Context, raw any, deps plugin.Deps) (schemas.BasePlugin, error) {
+			var cfg Config
+			if err := deps.DecodeSection(raw, &cfg); err != nil {
+				return nil, fmt.Errorf("limits config: %w", err)
+			}
+			callOpts := make([]Option, 0, len(extraOpts)+1)
+			callOpts = append(callOpts, WithMeter(deps.Meter))
+			callOpts = append(callOpts, extraOpts...)
+			p, err := New(cfg, deps.Logger, callOpts...)
+			if err != nil {
+				return nil, err
+			}
+			deps.Status.Register("limits", func() any { return p.Status() })
+			deps.Status.RegisterReady("limits", p.Ready)
+			return p, nil
+		},
+	}
+}
+
+func validateConfig(cfg Config, backend string, customStore bool) error {
+	if cfg.TokenCountsPerMinute != nil && *cfg.TokenCountsPerMinute < 0 {
+		return errors.New("limits: token_counts_per_minute must not be negative")
+	}
+	if !customStore && backend == "valkey" && strings.TrimSpace(cfg.ValkeyURL) == "" {
+		return errors.New("limits: valkey_url is required when backend is valkey")
+	}
+	if cfg.FailMode != "" && cfg.FailMode != FailOpen && cfg.FailMode != FailClosed && cfg.FailMode != LocalFallback {
+		return fmt.Errorf("limits: unknown fail_mode %q", cfg.FailMode)
+	}
+	if err := validateDurations(cfg); err != nil {
+		return err
+	}
+	return validateRules(cfg)
+}
+
+func validateRules(cfg Config) error {
+	for _, r := range cfg.Rules {
+		if !knownScope(r.Scope) {
+			return fmt.Errorf("limits: unknown scope %q", r.Scope)
+		}
+		if err := validateRule(r); err != nil {
+			return fmt.Errorf("limits: rule for scope %q: %w", r.Scope, err)
+		}
+	}
+	for key, r := range cfg.Overrides {
+		scope, id, ok := strings.Cut(key, ":")
+		if !ok || id == "" || !knownScope(scope) {
+			return fmt.Errorf("limits: override %q must be <scope>:<id> with a known scope", key)
+		}
+		if err := validateRule(r); err != nil {
+			return fmt.Errorf("limits: override %q: %w", key, err)
+		}
+	}
+	return nil
+}
+
+func knownScope(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "vk", "virtual_key", "key", "team", customerScope, "tenant", "user", "global":
+		return true
+	}
+	return false
+}
+
+func validateRule(r ScopeRule) error {
+	if r.RequestsPerMinute < 0 || r.TokensPerMinute < 0 || r.MaxInFlight < 0 {
+		return errors.New("limits must be non-negative")
+	}
+	seen := map[string]bool{}
+	for _, b := range r.Budgets {
+		w, err := uniqueWindow("budget", b.Window, seen)
+		if err != nil {
+			return err
+		}
+		if err := validateBudget(w, b); err != nil {
+			return err
+		}
+	}
+	clear(seen)
+	for _, q := range r.Quotas {
+		w, err := uniqueWindow("quota", q.Window, seen)
+		if err != nil {
+			return err
+		}
+		if q.MaxRequests < 0 || q.MaxTokens < 0 || (q.MaxRequests == 0 && q.MaxTokens == 0) {
+			return fmt.Errorf("quota %s: set max_requests or max_tokens above 0, and neither below", w)
+		}
+		if q.MaxRequests > maxMicroUSD || q.MaxTokens > maxMicroUSD {
+			return fmt.Errorf("quota %s: max_requests and max_tokens must be at most %d", w, int64(maxMicroUSD))
+		}
+	}
+	return nil
+}
+
+// uniqueWindow returns window's canonical name, refusing an unknown window
+// or one already in seen.
+func uniqueWindow(kind, window string, seen map[string]bool) (string, error) {
+	w := canonicalWindow(window)
+	if w == "" {
+		return "", fmt.Errorf("%s window %q must be 1h, 24h, 1d, 7d, 30d or monthly", kind, window)
+	}
+	if seen[w] {
+		return "", fmt.Errorf("two %ss for window %s", kind, w)
+	}
+	seen[w] = true
+	return w, nil
+}
+
+func validateBudget(w string, b BudgetRule) error {
+	if math.IsNaN(b.LimitUSD) || math.IsInf(b.LimitUSD, 0) || b.LimitUSD <= 0 {
+		return fmt.Errorf("budget %s: limit_usd must be a positive number", w)
+	}
+	if m := math.Round(b.LimitUSD * microPerUSD); b.LimitUSD < 1.0/microPerUSD || m > maxMicroUSD {
+		return fmt.Errorf("budget %s: limit_usd must be between 0.000001 and %d", w, int64(maxMicroUSD/microPerUSD))
+	}
+	sorted := slices.Sorted(slices.Values(b.AlertThresholds))
+	for i, f := range sorted {
+		if math.IsNaN(f) || f <= 0 || f >= 1 {
+			return fmt.Errorf("budget %s: alert thresholds must be fractions between 0 and 1", w)
+		}
+		if i > 0 && f == sorted[i-1] {
+			return fmt.Errorf("budget %s: duplicate alert threshold %v", w, f)
+		}
+	}
+	return nil
+}
+
+const (
+	microPerUSD = 1_000_000
+	// maxMicroUSD keeps every amount, and every quota count, exact in Lua's
+	// double-precision numbers.
+	maxMicroUSD = 1 << 53
+)
+
+// toMicroUSD converts dollars to whole micro-dollars the same way usage events do.
+func toMicroUSD(usd float64) int64 { return settle.MicroUSD(usd) }
+
+// compiledRule is a ScopeRule with its budgets and quotas merged per window.
+type compiledRule struct {
+	ScopeRule
+	scope   string
+	windows []WindowLimit
+}
+
+func (r compiledRule) limited() bool {
+	return r.RequestsPerMinute > 0 || r.TokensPerMinute > 0 || r.MaxInFlight > 0 || len(r.windows) > 0
+}
+
+type ruleSet struct {
+	rules     []compiledRule
+	overrides map[string]compiledRule
+}
+
+func (*Plugin) CompilePolicy(_ context.Context, raw any) (any, error) {
+	var cfg Config
+	if err := cfgutil.DecodeLiteral(raw, &cfg); err != nil {
+		return nil, err
+	}
+	if err := validateRules(cfg); err != nil {
+		return nil, err
+	}
+	rules := compileRules(cfg)
+	if len(rules.overrides) != len(cfg.Overrides) {
+		return nil, errors.New("limits: duplicate override for the same scope and ID")
+	}
+	seen := map[string]bool{}
+	for _, r := range rules.rules {
+		if seen[r.scope] {
+			return nil, fmt.Errorf("limits: duplicate rule for scope %q", r.scope)
+		}
+		seen[r.scope] = true
+	}
+	return rules, nil
+}
+
+func compileRules(cfg Config) *ruleSet {
+	compile := func(r ScopeRule) compiledRule {
+		return compiledRule{ScopeRule: r, scope: normalizeScope(r.Scope), windows: compileWindows(r)}
+	}
+	rules := make([]compiledRule, 0, len(cfg.Rules))
+	for _, r := range cfg.Rules {
+		rules = append(rules, compile(r))
+	}
+	overrides := make(map[string]compiledRule, len(cfg.Overrides))
+	for key, r := range cfg.Overrides {
+		scope, id, _ := strings.Cut(key, ":")
+		overrides[normalizeScope(scope)+":"+id] = compile(r)
+	}
+	return &ruleSet{rules, overrides}
+}
+
+// windowOrder is the order of a scope's windows in Held and the Lua scripts.
+var windowOrder = []string{WindowHour, WindowDay, WindowWeek, Window30Days, WindowMonthly}
+
+func compileWindows(r ScopeRule) []WindowLimit {
+	byWindow := map[string]*WindowLimit{}
+	get := func(name string) *WindowLimit {
+		w := canonicalWindow(name)
+		if w == "" {
+			return nil
+		}
+		if byWindow[w] == nil {
+			byWindow[w] = &WindowLimit{Window: w}
+		}
+		return byWindow[w]
+	}
+	for _, b := range r.Budgets {
+		if w := get(b.Window); w != nil {
+			w.LimitMicroUSD = toMicroUSD(b.LimitUSD)
+			w.Alerts = thresholds(w.LimitMicroUSD, b.AlertThresholds)
+		}
+	}
+	for _, q := range r.Quotas {
+		if w := get(q.Window); w != nil {
+			w.MaxRequests, w.MaxTokens = max(q.MaxRequests, 0), max(q.MaxTokens, 0)
+		}
+	}
+	var out []WindowLimit
+	for _, name := range windowOrder {
+		if w := byWindow[name]; w != nil && (w.LimitMicroUSD > 0 || w.MaxRequests > 0 || w.MaxTokens > 0) {
+			out = append(out, *w)
+		}
+	}
+	return out
+}
+
+func thresholds(limit int64, fractions []float64) []BudgetThreshold {
+	if limit <= 0 {
+		return nil
+	}
+	var out []BudgetThreshold
+	for _, f := range slices.Sorted(slices.Values(fractions)) {
+		if f <= 0 || f >= 1 {
+			continue
+		}
+		// The slack absorbs float error such as 50000*0.8 = 40000.000000000004.
+		amount := max(int64(math.Ceil(float64(limit)*f-1e-6)), 1)
+		out = append(out, BudgetThreshold{Fraction: f, MicroUSD: amount, Label: strconv.FormatFloat(f, 'f', -1, 64)})
+	}
+	return out
+}
+
+func validateDurations(cfg Config) error {
+	if cfg.Timeout < 0 || cfg.Lease < 0 || cfg.Window < 0 || cfg.MaxHold < 0 {
+		return errors.New("limits: timeout, lease, window, and max_hold must be non-negative")
+	}
+	effectiveLease := cfg.Lease
+	if effectiveLease <= 0 {
+		effectiveLease = defaultLease
+	}
+	if cfg.MaxHold > 0 && cfg.MaxHold < effectiveLease {
+		return errors.New("limits: max_hold must be at least lease")
+	}
+	return nil
+}
+
+func (p *Plugin) GetName() string { return PluginName }
+
+// EndRequests implements plugin.Drainer by releasing every still-open lease before
+// graceful shutdown closes the backing store.
+func (p *Plugin) EndRequests(ctx context.Context) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p.openMu.Lock()
+	snapshot := make([]*trackedRequest, 0, len(p.open))
+	for rec := range p.open {
+		snapshot = append(snapshot, rec)
+	}
+	p.openMu.Unlock()
+
+	settled := 0
+	for _, rec := range snapshot {
+		if rec.streamRoot != nil {
+			rec.streamRoot.Cancel()
+		} else if p.finishOnce(ctx, rec, 0, 0) {
+			settled++
+		}
+	}
+	for _, rec := range snapshot {
+		if rec.streamDone == nil {
+			continue
+		}
+		select {
+		case <-rec.streamDone:
+			settled++
+		case <-ctx.Done():
+			if p.finishOnce(ctx, rec, 0, 0) {
+				settled++
+			}
+		}
+	}
+	return settled, ctx.Err()
+}
+
+// Ready reports whether the limits backend can admit traffic. Only fail_closed
+// Valkey deployments fail readiness while Valkey is degraded; fail_open and
+// local_fallback continue serving traffic.
+func (p *Plugin) Ready(ctx context.Context) error {
+	if p.valkeyRef != nil && p.cfg.FailMode == FailClosed && !p.valkeyRef.ready(ctx) {
+		return plugin.NotReadyError("valkey_unavailable")
+	}
+	return nil
+}
+
+func (p *Plugin) Cleanup() error {
+	p.cleanupOnce.Do(func() { p.cleanupErr = p.close() })
+	return p.cleanupErr
+}
+
+func (p *Plugin) close() error {
+	p.openMu.Lock()
+	p.closed = true
+	cancel := p.renewStop
+	p.renewStop = nil
+	p.openMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	p.renewWG.Wait()
+	var err error
+	if p.metrics.gaugeReg != nil {
+		err = p.metrics.gaugeReg.Unregister()
+		p.metrics.gaugeReg = nil
+	}
+	if p.store != nil {
+		err = errors.Join(err, p.store.Close())
+	}
+	return err
+}
+
+// Status returns a secret-free runtime summary for /api/o2router/status.
+func (p *Plugin) Status() map[string]any {
+	return p.PolicyStatus(nil)
+}
+
+func (p *Plugin) PolicyStatus(s *livepolicy.Snapshot) map[string]any {
+	rules := livepolicy.Part(s, PluginName, p.policy)
+	budgets, quotas := rules.configured()
+	out := map[string]any{
+		"enabled":                      true,
+		"backend":                      p.backend,
+		"fail_mode":                    string(p.cfg.FailMode),
+		"rule_count":                   len(rules.rules),
+		"admitted_total":               p.admittedTotal.Load(),
+		"refused_total":                p.refusedTotal.Load(),
+		"in_flight":                    p.inFlightNow.Load(),
+		"budgets_configured":           budgets,
+		"quotas_configured":            quotas,
+		"budget_refused_total":         p.budgetRefused.Load(),
+		"budget_alerts_total":          p.budgetAlerts.Load(),
+		"cost_micro_usd_settled_total": p.costSettled.Load(),
+	}
+	if p.valkeyRef != nil {
+		out["valkey_degraded"] = p.valkeyRef.IsDegraded()
+		out["valkey_errors_total"] = p.valkeyRef.ErrorsTotal()
+	}
+	return out
+}
+
+// configured reports whether any rule or override sets a budget or a quota.
+func (p *ruleSet) configured() (budgets, quotas bool) {
+	check := func(r compiledRule) {
+		for _, w := range r.windows {
+			budgets = budgets || w.LimitMicroUSD > 0
+			quotas = quotas || w.MaxRequests > 0 || w.MaxTokens > 0
+		}
+	}
+	for _, r := range p.rules {
+		check(r)
+	}
+	for _, r := range p.overrides {
+		check(r)
+	}
+	return budgets, quotas
+}
+
+func (p *Plugin) HTTPTransportPreAuthHook(_ *schemas.BifrostContext, _ *schemas.HTTPRequest) (*schemas.HTTPResponse, error) {
+	return nil, nil
+}
+
+// HTTPTransportPreHook allocates the shared trackedRequest pointer so LLM hooks,
+// HTTPTransportResponseHeadersHook, and HTTPTransportPostHook observe the same state.
+func (p *Plugin) HTTPTransportPreHook(ctx *schemas.BifrostContext, req *schemas.HTTPRequest) (*schemas.HTTPResponse, error) {
+	var hdrVK string
+	if req != nil {
+		hdrVK = strings.TrimSpace(req.CaseInsensitiveHeaderLookup("x-bf-vk"))
+	}
+	ctx.SetValue(recordKey{}, &trackedRequest{headerVK: hdrVK})
+	ctx.SetValue(retryMillisKey{}, new(atomic.Int64))
+	return nil, nil
+}
+
+// HTTPTransportPostHook releases slots left held after transport completion.
+func (p *Plugin) HTTPTransportPostHook(ctx *schemas.BifrostContext, _ *schemas.HTTPRequest, resp *schemas.HTTPResponse) error {
+	rec, ok := ctx.Value(recordKey{}).(*trackedRequest)
+	if !ok || rec == nil || rec.state.Load() != reqStateAdmitted {
+		return nil
+	}
+	endedSSE := settle.EndedSSE(rec.requestType, resp)
+	if rec.attemptActive.Load() && !endedSSE {
+		return nil
+	}
+	if p.finishOnce(ctx, rec, 0, 0) && endedSSE {
+		p.log.Warn("limits: stream ended without a terminal LLM hook", "request_type", rec.requestType)
+	}
+	return nil
+}
+
+// HTTPTransportResponseHeadersHook emits Retry-After when limits refused the request.
+func (p *Plugin) HTTPTransportResponseHeadersHook(ctx *schemas.BifrostContext, _ *schemas.HTTPRequest, resp *schemas.HTTPResponseMetadata) error {
+	if ctx == nil || resp == nil {
+		return nil
+	}
+	if ms, ok := ctx.Value(retryMillisKey{}).(*atomic.Int64); ok && ms.Load() > 0 {
+		resp.SetHeader("retry-after-ms", strconv.FormatInt(ms.Load(), 10))
+	}
+	if rec, ok := ctx.Value(recordKey{}).(*trackedRequest); ok && rec != nil {
+		if secs := rec.retryAfter.Load(); secs > 0 {
+			resp.SetHeader("Retry-After", strconv.FormatInt(secs, 10))
+		}
+	}
+	return nil
+}
+
+func (p *Plugin) HTTPTransportStreamChunkHook(_ *schemas.BifrostContext, _ *schemas.HTTPRequest, chunk *schemas.BifrostStreamChunk) (*schemas.BifrostStreamChunk, error) {
+	return chunk, nil
+}
+
+func (p *Plugin) PreRequestHook(_ *schemas.BifrostContext, _ *schemas.BifrostRequest) error {
+	return nil
+}
+
+// PreLLMHook admits the request once on its first attempt across any fallback chain.
+func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	if req == nil || !isMeteredRequestType(req.RequestType) {
+		return req, nil, nil
+	}
+	if skip, _ := ctx.Value(schemas.BifrostContextKeySkipBudgetAndRateLimits).(bool); skip {
+		return req, nil, nil
+	}
+
+	rec := p.turnRecord(ctx, req.RequestType)
+	rec.attemptActive.Store(true)
+	if rec.requestType == "" {
+		rec.requestType = req.RequestType
+	}
+	rec.fallbacks.Observe(req)
+
+	switch rec.state.Load() {
+	case reqStateAdmitted:
+		// Fallback attempt for an already-admitted request: do not double count.
+		return req, nil, nil
+	case reqStateEnded:
+		rec.attemptActive.Store(false)
+		return req, shortCircuit(http.StatusConflict, "request_ended", "Request has already ended."), nil
+	}
+
+	id := identity.FromContext(ctx)
+	if id.VirtualKeyRaw == "" && rec.headerVK != "" {
+		id.VirtualKeyRaw = rec.headerVK
+	}
+	scopes := livepolicy.Part(livepolicy.From(ctx), PluginName, p.policy).resolveScopes(id, budgetsubject.From(ctx))
+	if req.RequestType == schemas.CountTokensRequest {
+		scopes = nil
+		if rpm := *p.cfg.TokenCountsPerMinute; rpm > 0 {
+			key := id.EffectiveVirtualKey()
+			if key == "" {
+				key = "anonymous"
+			}
+			scopes = []ScopeLimit{{Scope: "token_count", ID: key, RequestsPerMinute: rpm}}
+		}
+	}
+	if len(scopes) == 0 {
+		rec.attemptActive.Store(false)
+		return req, nil, nil
+	}
+
+	if sc := p.admitAndRecord(ctx, req, rec, id, scopes); sc != nil {
+		return req, sc, nil
+	}
+	return req, nil, nil
+}
+
+func (p *Plugin) admitStore(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, tenant, reqID string, scopes []ScopeLimit, estimate int, budgeted bool) (Held, *Refusal) {
+	if br, ok := p.store.(BudgetReserver); ok {
+		var reserveMicroUSD int64
+		if p.costEstimator != nil && budgeted {
+			reserveMicroUSD = max(p.costEstimator(ctx, req, scopes), 0)
+		}
+		return br.AdmitBudget(ctx, tenant, reqID, scopes, estimate, reserveMicroUSD)
+	}
+	return p.store.Admit(ctx, tenant, reqID, scopes, estimate)
+}
+
+func (p *Plugin) admitAndRecord(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, rec *trackedRequest, id identity.Info, scopes []ScopeLimit) *schemas.LLMPluginShortCircuit {
+	reqID := id.RequestID
+	if reqID == "" {
+		reqID = "o2router-" + strconv.FormatInt(p.fallbackIDSeq.Add(1), 10)
+	}
+	tenant := id.PrimaryTenant()
+	estimate := 0
+	if hasTokenLimit(scopes) {
+		estimate = estimateInputTokens(req)
+	}
+
+	budgeted := hasBudget(scopes)
+	held, refusal := p.admitStore(ctx, req, tenant, reqID, scopes, estimate, budgeted)
+	if refusal != nil {
+		rec.attemptActive.Store(false)
+		return p.rejectAdmission(ctx, rec, refusal)
+	}
+
+	rec.tenant = tenant
+	rec.requestID = reqID
+	rec.scopes = scopes
+	rec.held = held
+	rec.admitted = p.nowFn()
+	rec.needsRenew = hasInFlightCap(scopes) || held.RenewLease
+	rec.budgeted = budgeted
+
+	if bifrost.IsStreamRequestType(req.RequestType) {
+		rec.streamRoot = ctx.Root()
+		rec.streamDone = make(chan struct{})
+	}
+	p.openMu.Lock()
+	if p.open == nil {
+		p.open = map[*trackedRequest]struct{}{}
+	}
+	p.open[rec] = struct{}{}
+	rec.state.Store(reqStateAdmitted)
+	p.admittedTotal.Add(1)
+	if c := p.metrics.admitted; c != nil {
+		c.Add(ctx, 1)
+	}
+	p.inFlightNow.Add(1)
+	if p.refresher != nil && rec.needsRenew && !p.closed {
+		p.renewActive++
+		if !p.renewRunning {
+			p.startRenewerLocked()
+		}
+	}
+	p.openMu.Unlock()
+
+	if bifrost.IsStreamRequestType(req.RequestType) {
+		root := ctx.Root()
+		rec.abandon.Watch(root, func() { p.finishOnce(root, rec, 0, 0) })
+	}
+	return nil
+}
+
+func (p *Plugin) rejectAdmission(ctx *schemas.BifrostContext, rec *trackedRequest, refusal *Refusal) *schemas.LLMPluginShortCircuit {
+	p.refusedTotal.Add(1)
+	if ms, ok := ctx.Value(retryMillisKey{}).(*atomic.Int64); ok {
+		delay := refusal.RetryAfter
+		if delay <= 0 {
+			delay = time.Second
+		}
+		ms.Store(1 + int64((delay-1)/time.Millisecond))
+	}
+	if c, opt := p.metrics.refused, p.metrics.refuseOpts[refuseKey{scope: refusal.Scope, kind: refusal.Kind}]; c != nil && opt != nil {
+		c.Add(ctx, 1, opt)
+	}
+	if refusal.Kind == KindBudget {
+		p.budgetRefused.Add(1)
+		if c, opt := p.metrics.budgetRefused, p.metrics.budgetOpts[budgetKey{scope: refusal.Scope, window: refusal.Window}]; c != nil && opt != nil {
+			c.Add(ctx, 1, opt)
+		}
+	}
+	waitSecs := 1 + int64((max(refusal.RetryAfter, time.Nanosecond)-1)/time.Second)
+	rec.retryAfter.Store(waitSecs)
+	if rec.transport != nil {
+		rec.transport.retryAfter.Store(waitSecs)
+	}
+	status := refusal.StatusCode
+	if status == 0 {
+		status = http.StatusTooManyRequests
+	}
+	return shortCircuit(status, string(refusal.Kind), refusalMessage(refusal, waitSecs))
+}
+
+// PostLLMHook releases in-flight leases and reconciles actual token counts once the
+// request's final attempt (or final stream chunk) completes.
+func (p *Plugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	rec, ok := ctx.Value(recordKey{}).(*trackedRequest)
+	if !ok || rec == nil {
+		return resp, bifrostErr, nil
+	}
+
+	streamEnd, _ := ctx.Value(schemas.BifrostContextKeyStreamEndIndicator).(bool)
+	if bifrostErr == nil && !streamEnd && bifrost.IsStreamRequestType(rec.requestType) {
+		if settle.HasOutput(resp) {
+			rec.reported.Observe(ctx, resp, rec.budgeted)
+			rec.committed.Store(true)
+		}
+		// Clear attemptActive once streaming chunks begin arriving so HTTPTransportPostHook can
+		// backstop an abandoned stream that never delivers a final streamEnd chunk.
+		rec.attemptActive.Store(false)
+		return resp, bifrostErr, nil
+	}
+
+	defer rec.attemptActive.Store(false)
+
+	tokens, cost := p.attemptUsage(ctx, rec, resp, bifrostErr)
+	// If this attempt failed and Bifrost may still execute a fallback, keep the
+	// slot open and carry what the attempt billed to the request's settlement.
+	if bifrostErr != nil && rec.fallbacks.Continue(ctx, rec.committed.Load(), bifrostErr) {
+		rec.addBilled(tokens, cost)
+		return resp, bifrostErr, nil
+	}
+	if bifrostErr != nil && bifrostErr.ExtraFields.BilledUsage == nil {
+		p.finishOnce(ctx, rec, tokens, cost)
+	} else {
+		p.finishActual(ctx, rec, tokens, cost)
+	}
+	return resp, bifrostErr, nil
+}
+
+// attemptUsage returns the tokens and micro-USD one attempt used, including
+// what a failed attempt's provider still billed.
+func (p *Plugin) attemptUsage(ctx *schemas.BifrostContext, rec *trackedRequest, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (int, int64) {
+	tokens := totalTokens(resp, bifrostErr)
+	if !rec.budgeted || rec.state.Load() != reqStateAdmitted {
+		return tokens, 0
+	}
+	// Bifrost's model catalog prices the response; it reads the request's
+	// pricing overrides from ctx, so this must run inside the hook.
+	return tokens, toMicroUSD(ctx.CalculateCost(settle.CostedResponse(resp, bifrostErr)))
+}
+
+func (p *Plugin) finishOnce(ctx context.Context, rec *trackedRequest, tokens int, cost int64) bool {
+	if tokens == 0 && cost == 0 {
+		if u, c := rec.reported.Last(); u != nil {
+			tokens, cost = llmTokens(u), c
+		}
+	}
+	return p.finishActual(ctx, rec, tokens, cost)
+}
+
+func (p *Plugin) finishActual(ctx context.Context, rec *trackedRequest, tokens int, cost int64) bool {
+	if !rec.state.CompareAndSwap(reqStateAdmitted, reqStateEnded) {
+		return false
+	}
+	rec.abandon.Stop()
+	var cancel context.CancelFunc
+	p.openMu.Lock()
+	if rec.streamDone == nil {
+		delete(p.open, rec)
+	}
+	if p.refresher != nil && rec.needsRenew {
+		rec.needsRenew = false
+		p.renewActive--
+		if p.renewActive <= 0 && p.renewStop != nil {
+			cancel = p.renewStop
+			p.renewStop = nil
+		}
+	}
+	p.openMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	p.inFlightNow.Add(-1)
+	billedTokens, billedCost := rec.takeBilled()
+	tokens += billedTokens
+	cost += billedCost
+	alerts, charged := p.store.Finish(ctx, rec.tenant, rec.requestID, rec.scopes, tokens, cost, rec.held)
+	if !charged {
+		cost = 0
+	}
+	p.settled(ctx, cost, alerts)
+	if rec.streamDone != nil {
+		// EndRequests can take its snapshot while the store is reconciling.
+		p.openMu.Lock()
+		delete(p.open, rec)
+		close(rec.streamDone)
+		p.openMu.Unlock()
+	}
+	return true
+}
+
+// settled counts the cost a store recorded against every budget and raises
+// the alerts it crossed.
+func (p *Plugin) settled(ctx context.Context, cost int64, alerts []BudgetAlert) {
+	if cost > 0 {
+		p.costSettled.Add(cost)
+		if c := p.metrics.costSettled; c != nil {
+			c.Add(ctx, cost)
+		}
+	}
+	for _, a := range alerts {
+		p.alert(ctx, a)
+	}
+}
+
+// budgetAlert is the payload of a budget event.
+type budgetAlert struct {
+	Scope         string    `json:"scope"`
+	ScopeID       string    `json:"scope_id"`
+	Window        string    `json:"window"`
+	WindowStart   time.Time `json:"window_start"`
+	Threshold     float64   `json:"threshold,omitempty"`
+	UsedMicroUSD  int64     `json:"used_micro_usd"`
+	LimitMicroUSD int64     `json:"limit_micro_usd"`
+}
+
+// alert logs a and publishes it to the cluster. The store returns each alert
+// once per window across every node sharing it, so nothing here deduplicates.
+func (p *Plugin) alert(ctx context.Context, a BudgetAlert) {
+	p.budgetAlerts.Add(1)
+	typ := "budget.threshold"
+	if a.Exceeded() {
+		typ = "budget.exceeded"
+	}
+	if c := p.metrics.budgetAlerts; c != nil {
+		c.Add(ctx, 1, metric.WithAttributes(attribute.String("type", typ), attribute.String("scope", a.Scope), attribute.String("window", a.Window)))
+	}
+	p.log.Warn("limits: "+typ, "scope", a.Scope, "scope_id", a.ScopeID, "window", a.Window,
+		"window_start", a.WindowStart, "threshold", a.Threshold,
+		"used_micro_usd", a.UsedMicroUSD, "limit_micro_usd", a.LimitMicroUSD)
+	publish := p.publish.Load()
+	if publish == nil {
+		return
+	}
+	payload, err := json.Marshal(budgetAlert(a))
+	if err != nil {
+		return
+	}
+	(*publish)(plugin.Event{
+		Topic: plugin.TopicBudget, Type: typ,
+		TargetType: a.Scope, TargetID: a.ScopeID, Payload: payload,
+	})
+}
+
+func (p *Plugin) startRenewerLocked() {
+	rctx, cancel := context.WithCancel(context.Background())
+	p.renewRunning = true
+	p.renewStop = cancel
+	p.renewWG.Add(1)
+	go p.renewLoop(rctx, cancel)
+}
+
+func (p *Plugin) renewInterval() time.Duration {
+	d := p.lease / 3
+	if d < 10*time.Millisecond {
+		return 10 * time.Millisecond
+	}
+	if d > 10*time.Second {
+		return 10 * time.Second
+	}
+	return d
+}
+
+func (p *Plugin) renewLoop(ctx context.Context, cancel context.CancelFunc) {
+	defer func() {
+		cancel()
+		p.openMu.Lock()
+		p.renewRunning = false
+		p.renewStop = nil
+		if p.renewActive > 0 && !p.closed {
+			p.startRenewerLocked()
+		}
+		p.openMu.Unlock()
+		p.renewWG.Done()
+	}()
+
+	ticker := time.NewTicker(p.renewInterval())
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if !p.renewPass(ctx) {
+				return
+			}
+		}
+	}
+}
+
+// renewPass refreshes all active in-flight leases for LeaseRefresher stores and
+// returns true if any leases remain eligible for further renewal.
+func (p *Plugin) renewPass(ctx context.Context) bool {
+	if p.refresher == nil {
+		return false
+	}
+	p.openMu.Lock()
+	snapshot := make([]*trackedRequest, 0, p.renewActive)
+	for rec := range p.open {
+		if rec.needsRenew {
+			snapshot = append(snapshot, rec)
+		}
+	}
+	p.openMu.Unlock()
+
+	if len(snapshot) == 0 {
+		return false
+	}
+
+	now := p.nowFn()
+	remaining := 0
+	for _, rec := range snapshot {
+		if ctx.Err() != nil {
+			return false
+		}
+		if rec.state.Load() != reqStateAdmitted {
+			continue
+		}
+		if p.refresher.Refresh(ctx, rec.tenant, rec.held, rec.scopes) {
+			remaining++
+			continue
+		}
+		if p.maxHold > 0 && !now.Before(rec.admitted.Add(p.maxHold)) && !rec.overdueLogged.Swap(true) {
+			p.log.Warn("limits: request held in-flight slot past max_hold; letting lease expire",
+				"tenant", rec.tenant, "request_id", rec.requestID)
+		}
+		p.openMu.Lock()
+		if rec.needsRenew {
+			rec.needsRenew = false
+			p.renewActive--
+		}
+		p.openMu.Unlock()
+	}
+	return remaining > 0
+}
+
+func (p *Plugin) getOrCreateRecord(ctx *schemas.BifrostContext) *trackedRequest {
+	if rec, ok := ctx.Value(recordKey{}).(*trackedRequest); ok && rec != nil {
+		return rec
+	}
+	rec := &trackedRequest{}
+	ctx.Root().SetValue(recordKey{}, rec)
+	return rec
+}
+
+// turnRecord returns the request's record, or a fresh one for an MCP agent
+// continuation after the previous turn ended. transport stays the first
+// turn's record, which the transport hooks hold.
+func (p *Plugin) turnRecord(ctx *schemas.BifrostContext, rt schemas.RequestType) *trackedRequest {
+	ended := p.getOrCreateRecord(ctx)
+	if ended.state.Load() != reqStateEnded || !settle.AgentTurn(ctx, rt) {
+		return ended
+	}
+	first := ended.transport
+	if first == nil {
+		first = ended
+	}
+	rec := &trackedRequest{headerVK: ended.headerVK, transport: first}
+	ctx.Root().SetValue(recordKey{}, rec)
+	return rec
+}
+
+func (p *ruleSet) resolveScopes(id identity.Info, budgetID string) []ScopeLimit {
+	out := make([]ScopeLimit, 0, len(p.rules))
+	for _, r := range p.rules {
+		entityID := id.ScopeKey(r.scope)
+		budgetOnly := r.scope == customerScope && entityID == ""
+		if budgetOnly {
+			entityID = budgetID
+		}
+		if entityID == "" {
+			continue
+		}
+		eff := r
+		if ov, ok := p.overrides[r.scope+":"+entityID]; ok {
+			eff = ov
+		}
+		if budgetOnly {
+			if windows := usdWindows(eff.windows); len(windows) > 0 {
+				out = append(out, ScopeLimit{Scope: r.scope, ID: entityID, Windows: windows})
+			}
+			continue
+		}
+		if !eff.limited() {
+			continue
+		}
+		out = append(out, ScopeLimit{
+			Scope:             r.scope,
+			ID:                entityID,
+			RequestsPerMinute: eff.RequestsPerMinute,
+			TokensPerMinute:   eff.TokensPerMinute,
+			MaxInFlight:       eff.MaxInFlight,
+			Windows:           eff.windows,
+		})
+	}
+	return out
+}
+
+// A compiled window can carry both USD limits and request or token quotas.
+func usdWindows(windows []WindowLimit) []WindowLimit {
+	var out []WindowLimit
+	for _, w := range windows {
+		if w.LimitMicroUSD > 0 {
+			out = append(out, WindowLimit{Window: w.Window, LimitMicroUSD: w.LimitMicroUSD, Alerts: w.Alerts})
+		}
+	}
+	return out
+}
+
+func normalizeScope(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "vk", "virtual_key", "key":
+		return "vk"
+	case customerScope, "tenant":
+		return customerScope
+	default:
+		return strings.ToLower(strings.TrimSpace(s))
+	}
+}
+
+func hasTokenLimit(scopes []ScopeLimit) bool {
+	for _, s := range scopes {
+		if s.TokensPerMinute > 0 || slices.ContainsFunc(s.Windows, func(w WindowLimit) bool { return w.MaxTokens > 0 }) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasBudget(scopes []ScopeLimit) bool {
+	for _, s := range scopes {
+		if slices.ContainsFunc(s.Windows, func(w WindowLimit) bool { return w.LimitMicroUSD > 0 }) {
+			return true
+		}
+	}
+	return false
+}
+
+// isMeteredRequestType reports whether limits counts a request type: every
+// type that does inference and that Bifrost's model catalog can price.
+func isMeteredRequestType(rt schemas.RequestType) bool {
+	switch rt {
+	case schemas.ChatCompletionRequest, schemas.ChatCompletionStreamRequest,
+		schemas.TextCompletionRequest, schemas.TextCompletionStreamRequest,
+		schemas.ResponsesRequest, schemas.ResponsesStreamRequest, schemas.WebSocketResponsesRequest,
+		schemas.EmbeddingRequest, schemas.RerankRequest, schemas.DecisionRequest, schemas.CountTokensRequest,
+		schemas.SpeechRequest, schemas.SpeechStreamRequest,
+		schemas.TranscriptionRequest, schemas.TranscriptionStreamRequest,
+		schemas.ImageGenerationRequest, schemas.ImageGenerationStreamRequest,
+		schemas.ImageEditRequest, schemas.ImageEditStreamRequest, schemas.ImageVariationRequest,
+		schemas.VideoGenerationRequest, schemas.VideoRemixRequest, schemas.VideoEditRequest,
+		schemas.OCRRequest, schemas.CompactionRequest, schemas.ContainerCreateRequest,
+		schemas.PassthroughRequest, schemas.PassthroughStreamRequest:
+		return true
+	default:
+		return false
+	}
+}
+
+func totalTokens(resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) int {
+	if bifrostErr != nil {
+		return llmTokens(bifrostErr.ExtraFields.BilledUsage)
+	}
+	if resp == nil {
+		return 0
+	}
+	if n, ok := mediaTokens(resp); ok {
+		return n
+	}
+	return llmTokens(settle.LLMUsage(resp))
+}
+
+// mediaTokens counts the responses BifrostResponse.NormalizedUsage misses or
+// counts differently: stream variants, video, a passthrough's image usage, and
+// transcription and image usage that reports only a total.
+func mediaTokens(resp *schemas.BifrostResponse) (int, bool) {
+	switch {
+	case resp.PassthroughResponse != nil && resp.PassthroughResponse.PassthroughUsage != nil:
+		u := resp.PassthroughResponse.PassthroughUsage
+		return llmTokens(u.LLMUsage) + imageTokens(u.ImageUsage), true
+	case resp.SpeechStreamResponse != nil:
+		return speechTokens(resp.SpeechStreamResponse.Usage), true
+	case resp.TranscriptionResponse != nil:
+		return transcriptionTokens(resp.TranscriptionResponse.Usage), true
+	case resp.TranscriptionStreamResponse != nil:
+		return transcriptionTokens(resp.TranscriptionStreamResponse.Usage), true
+	case resp.ImageGenerationResponse != nil:
+		return imageTokens(resp.ImageGenerationResponse.Usage), true
+	case resp.ImageGenerationStreamResponse != nil:
+		return imageTokens(resp.ImageGenerationStreamResponse.Usage), true
+	case resp.VideoGenerationResponse != nil && resp.VideoGenerationResponse.Usage != nil:
+		return max(resp.VideoGenerationResponse.Usage.OutputTokens, 0), true
+	}
+	return 0, false
+}
+
+func llmTokens(u *schemas.BifrostLLMUsage) int {
+	if u == nil {
+		return 0
+	}
+	return max(u.PromptTokens, 0) + max(u.CompletionTokens, 0)
+}
+
+func speechTokens(u *schemas.SpeechUsage) int {
+	if u == nil {
+		return 0
+	}
+	return max(u.InputTokens, 0) + max(u.OutputTokens, 0)
+}
+
+func transcriptionTokens(u *schemas.TranscriptionUsage) int {
+	if u == nil {
+		return 0
+	}
+	n := 0
+	for _, v := range []*int{u.InputTokens, u.OutputTokens} {
+		if v != nil {
+			n += max(*v, 0)
+		}
+	}
+	if n == 0 && u.TotalTokens != nil {
+		n = max(*u.TotalTokens, 0)
+	}
+	return n
+}
+
+func imageTokens(u *schemas.ImageUsage) int {
+	if u == nil {
+		return 0
+	}
+	if n := max(u.InputTokens, 0) + max(u.OutputTokens, 0); n > 0 {
+		return n
+	}
+	return max(u.TotalTokens, 0)
+}
+
+func estimateInputTokens(req *schemas.BifrostRequest) int {
+	const bytesPerToken = 4
+	bytesCount, tokenIDs := 0, 0
+	switch {
+	case req.ChatRequest != nil:
+		bytesCount = estimateChatBytes(req.ChatRequest.Input)
+		if p := req.ChatRequest.Params; p != nil {
+			bytesCount += schemaSizes(p.Tools, p.ResponseFormat, p.ExtraParams)
+		}
+	case req.TextCompletionRequest != nil && req.TextCompletionRequest.Input != nil:
+		bytesCount = estimateCompletionBytes(req.TextCompletionRequest.Input)
+	case req.ResponsesRequest != nil:
+		bytesCount = estimateResponsesBytes(req.ResponsesRequest)
+	case req.EmbeddingRequest != nil:
+		bytesCount, tokenIDs = estimateEmbeddingInput(req.EmbeddingRequest.Input)
+	case req.RerankRequest != nil:
+		bytesCount = estimateRerankBytes(req.RerankRequest)
+	}
+	return (bytesCount+bytesPerToken-1)/bytesPerToken + tokenIDs
+}
+
+func estimateChatBytes(msgs []schemas.ChatMessage) int {
+	n := 0
+	for i := range msgs {
+		if a := msgs[i].ChatAssistantMessage; a != nil {
+			n += textSize(a.Reasoning) + textSize(a.Refusal)
+			for j := range a.ReasoningDetails {
+				n += textSize(a.ReasoningDetails[j].Text) + textSize(a.ReasoningDetails[j].Summary)
+			}
+			for j := range a.ToolCalls {
+				f := &a.ToolCalls[j].Function
+				n += textSize(f.Name) + len(f.Arguments)
+			}
+		}
+		c := msgs[i].Content
+		if c == nil {
+			continue
+		}
+		if c.ContentStr != nil {
+			n += len(*c.ContentStr)
+		}
+		for j := range c.ContentBlocks {
+			n += textSize(c.ContentBlocks[j].Text) + textSize(c.ContentBlocks[j].Refusal)
+		}
+	}
+	return n
+}
+
+func estimateCompletionBytes(in *schemas.TextCompletionInput) int {
+	n := 0
+	if in.PromptStr != nil {
+		n += len(*in.PromptStr)
+	}
+	for _, p := range in.PromptArray {
+		n += len(p)
+	}
+	return n
+}
+
+func estimateResponsesBytes(req *schemas.BifrostResponsesRequest) int {
+	n := 0
+	if p := req.Params; p != nil {
+		n += textSize(p.Instructions) + schemaSizes(p.Tools, nil, p.ExtraParams)
+		if p.Text != nil && p.Text.Format != nil {
+			n += jsonSize(p.Text.Format)
+		}
+	}
+	for i := range req.Input {
+		m := &req.Input[i]
+		if c := m.Content; c != nil {
+			n += responsesTextSize(c.ContentStr, c.ContentBlocks)
+		}
+		if t := m.ResponsesToolMessage; t != nil {
+			n += textSize(t.Name) + textSize(t.Arguments)
+			if o := t.Output; o != nil {
+				n += responsesTextSize(o.ResponsesToolCallOutputStr, o.ResponsesFunctionToolCallOutputBlocks)
+			}
+		}
+		if r := m.ResponsesReasoning; r != nil {
+			for j := range r.Summary {
+				n += len(r.Summary[j].Text)
+			}
+		}
+	}
+	return n
+}
+
+func responsesTextSize(s *string, blocks []schemas.ResponsesMessageContentBlock) int {
+	n := textSize(s)
+	for i := range blocks {
+		n += textSize(blocks[i].Text)
+	}
+	return n
+}
+
+func textSize(s *string) int {
+	if s == nil {
+		return 0
+	}
+	return len(*s)
+}
+
+// Count schema bytes only for token-limited scopes. Media bytes are not tokens.
+func schemaSizes[T any](tools []T, format *any, extra map[string]any) int {
+	n := 0
+	for _, k := range []string{"tools", "functions", "response_format"} {
+		if v := extra[k]; v != nil {
+			n += jsonSize(v)
+		} else if k == "tools" && len(tools) > 0 {
+			n += jsonSize(tools)
+		} else if k == "response_format" && format != nil {
+			n += jsonSize(*format)
+		}
+	}
+	return n
+}
+
+func jsonSize(v any) int {
+	b, _ := json.Marshal(v)
+	return len(b)
+}
+
+func estimateEmbeddingInput(items []schemas.EmbeddingInputItem) (bytesCount, tokenIDs int) {
+	for _, item := range items {
+		for _, part := range item.Content {
+			if part.Text != nil {
+				bytesCount += len(*part.Text)
+			}
+			tokenIDs += len(part.Tokens)
+		}
+	}
+	return bytesCount, tokenIDs
+}
+
+func estimateRerankBytes(req *schemas.BifrostRerankRequest) int {
+	n := len(req.Query) * len(req.Documents)
+	for _, doc := range req.Documents {
+		n += len(doc.Text)
+	}
+	return n
+}
+
+func refusalMessage(r *Refusal, waitSecs int64) string {
+	switch {
+	case r.Kind == KindUnavailable:
+		return "Rate limiter backend unavailable; retry shortly."
+	case r.Kind == KindBudget:
+		return fmt.Sprintf("Budget exceeded (%s budget on scope %s). Retry in %ds.", r.Window, r.Scope, waitSecs)
+	case r.Window != "":
+		return fmt.Sprintf("Quota exceeded (%s per %s on scope %s). Retry in %ds.", r.Kind, r.Window, r.Scope, waitSecs)
+	}
+	return fmt.Sprintf("Rate limit exceeded (%s on scope %s). Retry in %ds.", r.Kind, r.Scope, waitSecs)
+}
+
+func shortCircuit(status int, code, msg string) *schemas.LLMPluginShortCircuit {
+	return &schemas.LLMPluginShortCircuit{
+		Error: &schemas.BifrostError{
+			StatusCode:     new(status),
+			Type:           new(code),
+			AllowFallbacks: new(false),
+			Error: &schemas.ErrorField{
+				Code:    new(code),
+				Type:    new(code),
+				Message: msg,
+			},
+		},
+	}
+}

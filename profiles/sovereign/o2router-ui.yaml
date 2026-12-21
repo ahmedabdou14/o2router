@@ -1,0 +1,15 @@
+# Sovereign dashboard profile for cmd/o2router-ui, run next to the gateway so the
+# admin listener stays on loopback. air_gap_ui is on by default: the dashboard
+# makes no external requests and its CSP allows no external origins.
+
+api_url: "http://127.0.0.1:8081"
+
+edge:
+  harden_headers: true
+  reject_transfer_encoding: true
+  allowed_cidrs:
+    - 10.0.0.0/8
+
+branding:
+  title: "Sovereign AI Gateway"
+  docs_url: hide

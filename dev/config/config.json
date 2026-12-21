@@ -1,0 +1,48 @@
+{
+  "$schema": "https://www.getbifrost.ai/schema",
+  "client": {
+    "enable_logging": true,
+    "disable_content_logging": true,
+    "allow_direct_keys": false
+  },
+  "providers": {
+    "openai": {
+      "keys": [
+        {
+          "id": "dev-mock-key",
+          "name": "dev-inference-sim",
+          "value": "sk-o2router-dev-mock",
+          "models": ["mock-gpt-4o", "mock-claude-sonnet", "mock-fast"],
+          "weight": 1.0
+        }
+      ],
+      "network_config": {
+        "base_url": "http://inference-sim:8000",
+        "allow_private_network": true,
+        "default_request_timeout_in_seconds": 30,
+        "max_retries": 1
+      }
+    }
+  },
+  "plugins": [
+    {
+      "name": "otel",
+      "enabled": true,
+      "config": {
+        "service_name": "o2router-dev",
+        "traces_enabled": false,
+        "protocol": "grpc",
+        "insecure": false,
+        "tls_ca_cert": "/etc/otlp-trust/collector.pem",
+        "disable_content_logging": true,
+        "metrics_enabled": true,
+        "metrics_endpoint": "openobserve:5081",
+        "metrics_push_interval": 15,
+        "metrics_headers": {
+          "organization": "default",
+          "authorization": "env.O2ROUTER_DEV_OTLP_AUTHORIZATION"
+        }
+      }
+    }
+  ]
+}

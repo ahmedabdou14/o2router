@@ -1,0 +1,16 @@
+{{- if not .Values.gateway.existingConfigMap.name }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "o2router.gateway.fullname" . | quote }}
+  labels:
+    {{- include "o2router.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+data:
+  o2router.yaml: |
+    {{- include "o2router.gateway.o2routerYaml" . | nindent 4 }}
+  {{- with .Values.gateway.configJson }}
+  config.json: |
+    {{- toPrettyJson . | nindent 4 }}
+  {{- end }}
+{{- end }}

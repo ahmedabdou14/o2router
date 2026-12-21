@@ -1,0 +1,92 @@
+---
+import { contactDetails } from '../data/contact.mjs';
+import MarketingLayout from '../layouts/MarketingLayout.astro';
+
+const { contactEmail, mailtoHref } = contactDetails(import.meta.env.PUBLIC_CONTACT_EMAIL);
+---
+
+<MarketingLayout
+  title="Contact | O2 Router"
+  description="Contact the O2 Router team about self-hosted VPC or air-gapped AI gateway deployments, cluster pricing, security reviews and evaluations."
+  activePath="/contact/"
+>
+  <section class="section pad-page">
+    <div class="wrap stack-24">
+      <h1>Talk to the O2 Router team.</h1>
+      <p class="lead">
+        Email us about cluster pricing, VPC or air-gapped deployments, security reviews and
+        evaluations. This page loads no third-party scripts, trackers or forms.
+      </p>
+    </div>
+  </section>
+
+  <section class="section sheet pad-std">
+    <div class="wrap"><div class="prose">
+      <h2>Email</h2>
+      <p class="contact-address" id="contact-email-value">{contactEmail}</p>
+      <div class="acts">
+        <button class="btn" type="button" id="copy-email-btn" data-email={contactEmail} data-js-only>Copy address</button>
+        <a class="btn" href={mailtoHref}>Open mail app</a>
+      </div>
+      <p class="copy-status" id="copy-email-status" role="status" aria-live="polite"></p>
+
+      <h2>What to include</h2>
+      <ol class="steps">
+        <li>
+          <b>Deployment environment</b>
+          <span>Private VPC, on-premises data center, or air-gapped enclave, and how many production replicas you expect.</span>
+        </li>
+        <li>
+          <b>Models, APIs and coding tools</b>
+          <span>OpenAI Chat or Responses, Anthropic Messages, embeddings and rerank, MCP servers, or coding agents such as Codex, OpenCode and Claude Code.</span>
+        </li>
+        <li>
+          <b>Identity and review requirements</b>
+          <span>Your OIDC provider, PII or zero retention requirements, and the documents your security team needs.</span>
+        </li>
+        <li>
+          <b>Keep credentials out of email</b>
+          <span>Never send live API keys, tokens, certificates or confidential prompts.</span>
+        </li>
+      </ol>
+    </div></div>
+  </section>
+
+  <section class="section pad-close">
+    <div class="wrap close">
+      <h2>Prefer to read first?</h2>
+      <div class="acts">
+        <a class="link" href="/docs/quickstart/">Run the quickstart</a>
+        <a class="link" href="/security/">Read the security controls</a>
+        <a class="link" href="/privacy/">Website privacy</a>
+      </div>
+    </div>
+  </section>
+
+  <script>
+    const button = document.getElementById('copy-email-btn');
+    const status = document.getElementById('copy-email-status');
+    if (button instanceof HTMLButtonElement && status) {
+      const email = button.dataset.email ?? '';
+      button.addEventListener('click', async () => {
+        if (!email) return;
+        try {
+          await navigator.clipboard.writeText(email);
+          status.textContent = `Copied ${email}.`;
+          return;
+        } catch {
+          // Fall back to selecting the address for a manual copy.
+        }
+        const emailEl = document.getElementById('contact-email-value');
+        const selection = window.getSelection();
+        if (emailEl && selection) {
+          const range = document.createRange();
+          range.selectNodeContents(emailEl);
+          selection.removeAllRanges();
+          selection.addRange(range);
+        }
+        status.textContent = `Selected ${email}. Press Ctrl+C or Cmd+C to copy.`;
+      });
+    }
+  </script>
+</MarketingLayout>

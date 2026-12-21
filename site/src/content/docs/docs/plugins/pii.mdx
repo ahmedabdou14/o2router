@@ -1,0 +1,101 @@
+---
+title: Mask or block PII
+description: Mask personal data and secrets in prompts before logging, caching or the provider sees them, then restore them in responses.
+---
+
+import ConfigExample from '../../../../components/ConfigExample.astro';
+
+Use `plugins.pii` to replace detected fields with placeholders before built-in logging, caching and model calls. Restore them in supported replies, or block the request instead.
+
+## Example
+
+Enable the local regex analyzer and secret scanner. This profile needs no external analyzer.
+
+<ConfigExample id="plugins/pii" />
+
+## Before you start
+
+- **With `backend: regex` (the default)**, nothing. Detection runs in the gateway process and no text leaves it.
+- **With `backend: presidio`**, a [Presidio analyzer](https://microsoft.github.io/presidio/) endpoint per language, for entities that have no local detector, such as `PERSON` and `LOCATION`. See the [configuration reference](/docs/configuration/#pii-masking-pluginspii).
+- **Requests it cannot read are refused** while `fail_closed` is on. That includes audio and image generation routes, and chat messages with image, audio or file parts unless `allow_non_text` is set. Keep this plugin off on a gateway that serves only those routes.
+
+### Deploy Presidio privately
+
+The analyzer receives text before remote detection. Its `/analyze` endpoint has no built-in authentication and accepts caller-supplied recognizers. Do not publish it through the inference ingress. On Kubernetes, enforce a NetworkPolicy on the analyzer pods allowing ingress only from the gateway pods on the analyzer port. Keep request text out of analyzer and proxy logs.
+
+Set memory and PID limits for each replica. Size them with the deployed language model, worker count, and longest allowed synthetic input under load. A single worker can queue a probe behind an analysis call. Allow for model loading at startup, then measure probe latency during a burst before choosing timeouts and retries. The [local Presidio fixture](https://github.com/ahmedabdou14/o2router/blob/main/dev/presidio/compose.yaml) shows a bounded single-worker deployment and a probe that checks actual detections.
+
+## Options
+
+| Option | Default | Effect |
+|---|---|---|
+| `mode` | `mask_restore` | `block` refuses any request with a detected entity instead of masking it. |
+| `backend` | `regex` | `presidio` adds remote detection for entities without a local detector. |
+| `entities` | the local defaults | Entities to detect. With `regex`, an entity without a local detector is a startup error. |
+| `overrides` | none | Add required entities or blocking for verified customer, team, user or key IDs. |
+| `secret_scanner` | `false` | Add the secret scanner entities to `entities`. |
+| `fail_closed` | `true` | Refuse a request when it cannot be inspected. When off, it passes through unmasked. |
+| `allow_non_text` | `false` | Pass image, audio and file parts through uninspected and inspect the text, instead of refusing the request. |
+| `max_chars` | `256000` | Longest prompt text inspected. Longer requests are refused. |
+| `emit_header` | `true` | Add `X-O2Router-PII-Masked` to the response with entity counts, never values. |
+
+Prompt injection screening is configured in the same section under `prompt_injection`.
+
+## Add protection for a customer or key
+
+For PII, **a key may add protection but cannot weaken its customer's requirements**. All matching rules apply. O2 Router inspects the union of their entities and the operator's entities. If any matching rule or the operator requires `block`, detections in that union block the request. An absent rule, an omitted field, `entities: []`, or a key setting `mode: mask_restore` cannot remove inherited protection.
+
+```yaml
+plugins:
+  pii:
+    enabled: true
+    entities: [EMAIL_ADDRESS]
+    overrides:
+      "customer:acme":
+        mode: block
+        entities: [CREDIT_CARD]
+      "key:inlk_support":
+        entities: [SSN]
+```
+
+For this key in Acme, an email, card number, or SSN blocks the request. A different key in Acme still blocks emails and cards. Keys in other customers inherit the operator's email masking unless a matching rule adds more protection.
+
+Selectors use the native Grant's `customer`, `team`, `user`, or `key` ID (`vk` also means key), **never a credential value**. All matching customers and teams contribute. The PII hook runs before built-in logging and caching. If a scope can add protection, O2 Router returns `503 pii_identity_unavailable` when it lacks resolved access or an ID for that scope at inspection time. An install adding user-specific protection therefore needs verified user IDs even on service requests. Rules that only repeat or inherit the operator's protection require no additional identity.
+
+With [policy reload](/docs/settings/process-and-egress/#reload-policy-without-restarting), changes affect new requests. A stream keeps the protection and placeholder mappings it started with.
+
+## Check it works
+
+With this section added to the [minimal profile](/docs/quickstart/), send a prompt that contains a test email address:
+
+```bash
+curl -sS -D - "${O2ROUTER_API_URL}/v1/chat/completions" \
+  -H "Authorization: Bearer ${O2ROUTER_API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "openai/mock-gpt-4o", "messages": [{"role": "user", "content": "Reply to jane.doe@example.com"}]}'
+```
+
+The response headers include `X-O2Router-PII-Masked: EMAIL_ADDRESS=1`, and the provider and request log saw `<EMAIL_ADDRESS_1>` in place of the address. With the [admin listener](/docs/configuration/#secret-free-inspection-endpoints) on:
+
+```bash
+curl -fsS -H "X-Bifrost-Setup-Token: $O2ROUTER_SETUP_TOKEN" \
+  http://127.0.0.1:8081/api/o2router/status | jq '.modules.pii'
+```
+
+`backend` is `regex`, `mode` is `mask_restore`, `secret_scanner_enabled` is `true`, and `entities_masked_total` and `entity_counts.EMAIL_ADDRESS` went up.
+
+## When something fails
+
+| Status | `type` | Meaning |
+|---|---|---|
+| `400` | `pii_detected` | `mode: block` found an entity. The message names the entity types, never the values. |
+| `400` | `pii_unsupported_request` | The request type or a message part cannot be inspected and `fail_closed` is on. |
+| `413` | `pii_input_too_long` | The prompt text is longer than `max_chars`. |
+| `503` | `pii_unavailable` | The analyzer failed, for example Presidio could not be reached, and `fail_closed` is on. `analyzer_errors_total` counts these. |
+
+At startup the gateway refuses an unknown `mode` or `backend`, and an entity the chosen backend cannot detect.
+
+## Related
+
+- [Configuration reference](/docs/configuration/#pii-masking-pluginspii) for national ID rules, Unicode matching and Presidio endpoints.
+- [Zero data retention](/docs/operations/zero-data-retention/) for keeping prompts out of storage entirely.

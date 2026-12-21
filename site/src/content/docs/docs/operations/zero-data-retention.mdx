@@ -1,0 +1,192 @@
+---
+title: Zero Data Retention and Operations
+description: Verify prompt privacy, air-gap zero-egress controls, rate-limit and 503 troubleshooting, and approved MCP tool servers in O2 Router v2.
+---
+
+Self-hosting the gateway does not, by itself, give you zero data retention (ZDR). A request can leave through a model provider, an analyzer or a tool server. Verify each destination and its retention terms separately from what the gateway stores.
+
+## Set the request log policy first
+
+The engine can log request and response content by default. In `config.json`, `client.disable_content_logging: true` suppresses content fields, not every piece of request metadata or provider error text. The `sovereign` profile disables the engine request logger and its log store altogether. This does not erase existing data or switch off the process logs, usage spool, or provider caches.
+
+The dev stack sends OTLP metrics to OpenObserve with request span export off. An operator can still configure a standard OTLP trace destination. Review span names, attributes and error status text before enabling it: the content-logging switch is not an export allowlist. On an untrusted listener, `edge.strip_headers` can remove `traceparent`, `tracestate` and `baggage` before Bifrost receives them, as the sovereign profile does.
+
+Use synthetic input for the checks below. Inspect the request log, configured cache and usage destination separately: an empty prompt field in a usage event says nothing about your request log.
+
+**Protect the model server, not just the gateway.** SGLang 0.5.23 exposes about 45 administrative routes without authentication in its default configuration. They include `/configure_logging`, which can change what the engine records independently of O2 Router. On that version, start each chat and embedding replica with `--tokenizer-worker-num 1` and a dedicated `--admin-api-key`. Never give that secret to O2 Router, including its provider and tokenizer clients. Keep engine administration off the caller network. Verify admin authentication on each installed engine version and check that synthetic inference still works with only the inference credential.
+
+## Verify prompt privacy (`plugins.pii`)
+
+Enable `plugins.pii` in `o2router.yaml` in either `mask_restore` or `block` mode (with `emit_header: true`). On supported content, detected entities are masked or rejected before built-in logging and semantic caching. Values outside the configured detectors are not covered by this check.
+
+Send one synthetic request containing a fictional email address to `POST /v1/chat/completions`:
+
+```bash
+curl -i "$O2ROUTER_API_URL/v1/chat/completions" \
+  -H "Authorization: Bearer $O2ROUTER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "openai/gpt-4o-mini",
+    "max_completion_tokens": 64,
+    "messages": [
+      {
+        "role": "user",
+        "content": "Reply with OK. The synthetic address is privacy-check@example.com."
+      }
+    ]
+  }'
+```
+
+Expected results:
+
+- **`mode: mask_restore`:** The HTTP 200 response includes the `X-O2Router-PII-Masked` header showing that an email entity was masked before calling the provider. If the model echoes the placeholder, O2 Router restores it in the response (including across SSE chunks).
+- **`mode: block`:** O2 Router rejects the request before calling the model provider with HTTP `400` and error code `pii_detected`, naming the detected entity type without echoing the raw value.
+
+To check [Arabic text coverage](/docs/configuration/#arabic-text), repeat the request with `backend: regex`, `mode: mask_restore`, the default entities and the synthetic message `أحمد يدفع بالبطاقة ٤١١١ ١١١١ ١١١١ ١١١١`. The masking header should report `CREDIT_CARD=1`. The card number is masked before the model call; the name `أحمد` is not.
+
+### PII and guardrail refusal codes
+
+| HTTP status | Error code | Meaning and action |
+| --- | --- | --- |
+| `400` | `pii_detected` | Request matched blocked PII or secret patterns under `mode: block`. Remove sensitive values or review configured `entities` / `secret_scanner`. |
+| `413` | `pii_input_too_long` | Request text exceeded `plugins.pii.max_chars` (default `256000`). Trim conversation history or tool outputs. |
+| `400` | `pii_unsupported_request` | Request contained non-text blocks or unsupported input while `fail_closed: true` and `allow_non_text: false`. |
+| `503` | `pii_unavailable` | Configured PII analyzer backend was unavailable under `fail_closed: true`. Check local analyzer health before retrying. |
+| `400` | `prompt_injection_detected` | Request triggered `plugins.pii.prompt_injection` in `block` mode. |
+| `503` | `prompt_injection_unavailable` | Optional local prompt-injection classifier failed under `fail_closed: true`. |
+
+## Verify ZDR cache isolation and async blocking (`plugins.cachesalt`)
+
+Enable `plugins.cachesalt` with `strict_extra_params: true` and `block_async: true` in `o2router.yaml`:
+
+```yaml
+plugins:
+  cachesalt:
+    enabled: true
+    scope: auto
+    hmac_secret: "env.O2ROUTER_CACHE_SALT_SECRET"
+    strict_extra_params: true
+    on_disallowed: reject
+    block_async: true
+```
+
+Verify the refusals and the usage destination separately:
+
+1. **Async ZDR blocking:** Send a request to `/v1/async/chat/completions` (or include async job headers). O2 Router rejects it with HTTP `403` and error code `zdr_async_blocked`.
+2. **Strict extra-parameter guard:** Send an inference request containing a blocked engine override such as `cache_salt`, `priority`, or `kv_transfer_params`. Under `on_disallowed: reject`, O2 Router returns HTTP `400` with error code `disallowed_extra_param`.
+3. **Usage event hygiene:** Inspect records emitted by `plugins.usage` (for example with a `jsonl` sink). Expect metadata such as model IDs, latency, token counts and catalog cost, but no prompt or completion text.
+
+`strict_extra_params` blocks specific engine overrides. The sovereign profile also sets a nonempty `allowed_extra_params` list, so unlisted extra fields are refused on supported request types. `block_async` also rejects typed Responses requests with `background: true`.
+
+The sovereign profile sets `providers.openai.openai_config.disable_store: true` in `config.json`. Bifrost's OpenAI adapter sends `store: false` on typed chat and Responses calls. This does not reject conversation references such as `previous_response_id`, guarantee that the provider honors the setting, or cover another provider on a fallback. Check each configured target separately.
+
+## Verify air-gap and zero-egress UI mode (`air_gap_ui`)
+
+Air-gap mode is on by default in the dashboard server (`o2router-ui`). It is set in `o2router-ui.yaml`, and only `air_gap_ui: false` turns it off. Verify it through the dashboard server:
+
+1. **Status snapshot:** Query `GET /api/o2router/status` (with admin auth) and confirm `ui_modules.branding` reports `"air_gap_ui": true` and `"air_gap_rss_blocked": true`.
+2. **RSS egress blocked:** Request `/api/rss/` and verify O2 Router blocks it with an `air_gap_ui` error payload rather than fetching external feeds.
+3. **Strict UI CSP:** Inspect the `Content-Security-Policy` response header on the dashboard root and verify it names no external origin, and that the HTML has no external asset or font URLs.
+4. **Network namespace check:** Run O2 Router in a container with no external route except your approved internal model endpoints and confirm `/livez` returns `200` and inference succeeds with zero external DNS queries.
+
+## Troubleshoot rate limits (`429`) and `503` responses
+
+### HTTP 429 rate and concurrency limits (`plugins.limits`)
+
+O2 Router enforces `requests_per_minute`, `tokens_per_minute`, and leased `max_in_flight` limits across `vk`, `team`, `customer`, `user`, and `global` scopes, counting each logical request once across fallback chains.
+
+For a `429` from `plugins.limits`, read `error.code`: `requests`, `tokens`, or `in_flight` tells you which resource ran out. An upstream provider can return its own `429` with a different code. See the [limits recipe](/docs/plugins/limits/#check-the-result) for a reproducible check.
+
+- Honor the `Retry-After` response header (in seconds) before retrying.
+- Budget retries across the application, SDK, and gateway. Increasing a provider's `network_config.max_retries` in `config.json` can recover a transient error, but also adds latency and upstream attempts before a fallback. An SDK retry starts another gateway request.
+- Check whether multiple services share the same virtual key, team, or customer rule in `plugins.limits.rules` and `plugins.limits.overrides`.
+
+### HTTP 503 service unavailable responses
+
+Inspect the error code and response headers before retrying a `503`:
+
+| Error code / condition | Source | Next check |
+| --- | --- | --- |
+| `gateway_busy` (with `Retry-After: 1`) | `edge` middleware | Global request body buffer budget (`edge.body_budget_bytes`) was saturated. Reduce concurrent large uploads and honor `Retry-After`. |
+| `pii_unavailable` or `prompt_injection_unavailable` | `plugins.pii` | External analyzer/classifier backend timed out under `fail_closed: true`. Verify backend reachability and `timeout` / `max_in_flight`. |
+| `limiter_unavailable` | `plugins.limits` | The shared store is unavailable and `fail_mode: fail_closed` is set. Check connectivity. Switching to `local_fallback` would count per replica during the outage. |
+| Upstream provider `503` / overloaded | Model provider | Configure fallback model chains and adaptive circuit breakers under `plugins.routing`. |
+
+Never retry automatically after a client has already acted on partial streamed output.
+
+## Approve and verify MCP tool servers (`plugins.mcpguard`)
+
+`plugins.mcpguard` routes outbound HTTP/SSE MCP server connections through an in-process loopback SSRF-validating relay with DNS pinning, blocks local `stdio` and `openapi` connections by default, and enforces per-scope tool allowlists.
+
+**Gateway operator:** Require authenticated callers (`client.enforce_auth_on_inference: true` in `config.json`). If `edge.mode` is `allowlist`, include `mcp` in `edge.allowed_groups`. Approve the upstream host, its private network if needed, and the caller's tool policy in `o2router.yaml`:
+
+```yaml
+plugins:
+  mcpguard:
+    enabled: true
+    block_stdio: true
+    allow_openapi: false
+    allowed_hosts:
+      - "tools.internal.example"
+    allowed_cidrs:
+      - "10.20.0.0/16"
+    dial_timeout: 5s
+    tool_timeout: 30s
+    default_tool_policy: deny
+    rules:
+      - scope: team
+        id: engineering
+        allow_clients: ["statuslab"]
+        allow_tools: ["status"]
+```
+
+`allowed_cidrs` unlocks private ranges for tenant-supplied URLs, so an entry may not overlap link-local, unspecified, or cloud metadata addresses. O2 Router refuses to start with `0.0.0.0/0`, `::/0`, `169.254.0.0/16`, or `100.64.0.0/10` (which holds Alibaba Cloud metadata); list your real ranges instead.
+
+The relay verifies MCP server certificates against the system roots plus `egress.ca_file` (or `TLS_CA_FILE`). Bifrost's per-client `tls_config` does not reach the upstream once the relay takes over, so add a private MCP server CA to `egress.ca_file`. MCP traffic never uses `egress.proxy_url`.
+
+**Gateway admin:** With the config store enabled, register the Bifrost client through the dashboard or authenticated `POST /api/mcp/client` on the private admin listener. For the rule above, the create body is:
+
+```json
+{
+  "name": "statuslab",
+  "connection_type": "http",
+  "connection_string": "https://tools.internal.example/mcp",
+  "auth_type": "headers",
+  "headers": {"X-Tool-Key": "env.STATUSLAB_TOOL_KEY"},
+  "tools_to_execute": ["status"],
+  "allow_by_default": false
+}
+```
+
+Supply `STATUSLAB_TOOL_KEY` to the gateway, not the application. Grant the application's `engineering` team virtual key access to `status` on this client. For a new client, `PUT /api/mcp/client/{id}` accepts `{"vk_configs":[{"virtual_key_id":"KEY_ROW_ID","tools_to_execute":["status"]}]}`. Use the Bifrost `client_id` in the path and the key's row ID, not its secret, in the body. Updating `vk_configs` replaces the assignments: preserve any others you intend to keep.
+
+**Application owner:** Connect an MCP client to O2 Router's public Streamable HTTP endpoint at `/mcp` using that scoped virtual key. Inject the bearer value from your private client settings:
+
+```json
+{
+  "mcpServers": {
+    "o2router": {
+      "type": "http",
+      "url": "https://gateway.internal.example/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_O2ROUTER_KEY"
+      }
+    }
+  }
+}
+```
+
+Initialize the connection, refresh `tools/list`, and call the discovered `statuslab-status` tool with synthetic inputs matching its schema. Check the tool result and JSON-RPC error, not just HTTP `200`. The upstream credential, gateway admin credential, and application key serve different hops; the application needs only its own key.
+
+### MCP guardrail error codes
+
+| Error code | Meaning and verification |
+| --- | --- |
+| `mcp_stdio_blocked` | Local stdio MCP server execution was blocked because `block_stdio` defaults to `true`. |
+| `mcp_connection_blocked` | Disallowed MCP connection type, such as `openapi` when `allow_openapi: false`. |
+| `mcp_ssrf_blocked` | The relay refused the target. Check the approved hostname, scheme, and resolved addresses against the configured network policy. |
+| `mcp_tool_denied` | Caller's identity scope is not permitted to invoke that tool under `default_tool_policy` and `rules`. |
+
+If the tool is missing, have the admin check `GET /api/mcp/clients` privately. Leave an intentionally disabled client disabled. For an unhealthy client, verify the upstream URL, DNS, CA, and credential. The HTTP client above connects per call; `POST /api/mcp/client/{id}/reconnect` is only for a persistent connection. Check the client and key tool assignments, refresh discovery with `POST /api/mcp/client/{id}/refresh-tools`, and list tools again as the app.
+
+To rotate `X-Tool-Key`, provision the replacement at the tool server. Update the client's `headers` using `PUT /api/mcp/client/{id}` with the new secret reference, or roll replicas to load the new environment value. Refresh discovery and repeat the read-only call with the same application key before retiring the old secret. Keep keys, session IDs, tool arguments, and results out of incident reports.

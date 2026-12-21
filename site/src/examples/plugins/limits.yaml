@@ -1,0 +1,16 @@
+plugins:
+  limits:
+    enabled: true
+    backend: memory
+    rules:
+      - scope: vk
+        requests_per_minute: 120
+        tokens_per_minute: 200000
+        max_in_flight: 16
+        budgets:
+          - window: monthly
+            limit_usd: 500
+            alert_thresholds: [0.8, 0.95]
+        quotas:
+          - window: 24h
+            max_requests: 50000

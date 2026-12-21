@@ -1,0 +1,196 @@
+---
+import {
+  CLAIMS,
+  O2ROUTER_ROW,
+  SEGMENTS,
+  VENDORS,
+  VERDICT_LABEL,
+  type Segment,
+  type Verdict,
+} from '../data/gateways';
+
+const segments = Object.keys(SEGMENTS) as Segment[];
+const verdicts = Object.keys(VERDICT_LABEL) as Verdict[];
+
+---
+
+<section class="section pad-std" id="landscape">
+  <div class="wrap">
+    <div class="sec-head">
+      <h2>The AI gateway landscape</h2>
+      <p class="intro">
+        O2 Router is pinned first for reference. Every other row links the public page it was read from
+        and the date it was read. A row describes what that vendor publishes, not a test of its product.
+      </p>
+    </div>
+    <div data-filter data-filter-pinned=" (+ O2 Router pinned)">
+      <div class="filter-bar" data-js-only>
+        <div class="seg-group" role="group" aria-label="Filter by segment">
+          <button type="button" class="seg-btn" data-filter-value="all" aria-pressed="true">
+            All ({VENDORS.length})
+          </button>
+          {
+            segments.map((s) => (
+              <button type="button" class="seg-btn" data-filter-value={s} aria-pressed="false">
+                {SEGMENTS[s]} ({VENDORS.filter((v) => v.segment === s).length})
+              </button>
+            ))
+          }
+        </div>
+        <input class="search" type="search" placeholder="Search gateways" aria-label="Search the landscape" aria-describedby="landscape-status" data-filter-search />
+      </div>
+      <p class="filter-status" id="landscape-status" role="status" aria-live="polite" data-filter-status></p>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="AI gateway landscape">
+        <table class="data matrix">
+          <caption class="sr-only">AI gateway landscape compared with O2 Router</caption>
+          <thead>
+            <tr>
+              <th scope="col">Product and status</th>
+              <th scope="col">Deploy and license</th>
+              <th scope="col">Pricing</th>
+              <th scope="col">Strengths</th>
+              <th scope="col">Limits</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="is-o2router" data-o2router-row>
+              <th scope="row">{O2ROUTER_ROW.name}<small>{O2ROUTER_ROW.status}</small></th>
+              <td>{O2ROUTER_ROW.deploy}<small>License: {O2ROUTER_ROW.license}</small></td>
+              <td>{O2ROUTER_ROW.pricing}</td>
+              <td>{O2ROUTER_ROW.strengths}</td>
+              <td>{O2ROUTER_ROW.limits}</td>
+            </tr>
+            {
+              segments.map((s) => (
+                <>
+                  <tr class="group-row" data-group-heading={s}>
+                    <th scope="colgroup" colspan="5" id={`segment-${s.toLowerCase()}`}>{SEGMENTS[s]}</th>
+                  </tr>
+                  {VENDORS.filter((v) => v.segment === s).map((v) => (
+                    <tr data-vendor={v.slug} data-value={s} data-source={v.source} data-checked={v.checked} data-filter-row>
+                      <th scope="row">
+                        {v.name}
+                        <small>{v.status}</small>
+                      </th>
+                      <td>
+                        {v.deploy}
+                        <small><span data-third-party-license={v.slug}>{v.license}</span></small>
+                      </td>
+                      <td>{v.pricing}</td>
+                      <td>{v.strengths}</td>
+                      <td>
+                        {v.limits}
+                        <small>
+                          <a href={v.source} rel="noreferrer">Source</a>, read {v.checked}
+                        </small>
+                      </td>
+                    </tr>
+                  ))}
+                </>
+              ))
+            }
+            <tr data-empty-row hidden>
+              <td colspan="5">No rows match that filter. Choose All or clear the search field.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="section sheet pad-std" id="claims">
+  <div class="wrap">
+    <div class="sec-head">
+      <h2>Every competitor claim, audited</h2>
+      <p class="intro">
+        Each headline capability a competitor advertises, checked against the O2 Router source. Pass
+        means O2 Router has it, Partial means part of it, and Fail means it does not. The last column
+        names who advertises the capability. Most controls are off until you turn them on in
+        configuration.
+      </p>
+    </div>
+    <div data-filter>
+      <div class="filter-bar" data-js-only>
+        <div class="seg-group" role="group" aria-label="Filter by result">
+          <button type="button" class="seg-btn" data-filter-value="all" aria-pressed="true">All ({CLAIMS.length})</button>
+          {
+            verdicts.map((v) => (
+              <button type="button" class="seg-btn" data-filter-value={v} aria-pressed="false">
+                {VERDICT_LABEL[v]} ({CLAIMS.filter((c) => c.verdict === v).length})
+              </button>
+            ))
+          }
+        </div>
+        <input class="search" type="search" placeholder="Search claims or competitors" aria-label="Search claims" aria-describedby="claims-status" data-filter-search />
+      </div>
+      <p class="filter-status" id="claims-status" role="status" aria-live="polite" data-filter-status></p>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="Competitor claims">
+        <table class="data matrix claims">
+          <caption class="sr-only">Competitor claims and whether O2 Router ships them</caption>
+          <thead>
+            <tr>
+              <th scope="col">Competitor claim</th>
+              <th scope="col">O2 Router</th>
+              <th scope="col">O2 Router today</th>
+              <th scope="col">Who advertises it</th>
+            </tr>
+          </thead>
+          <tbody>
+            {
+              CLAIMS.map((c) => (
+                <tr data-claim data-value={c.verdict} data-filter-row>
+                  <th scope="row">{c.claim}</th>
+                  <td><span class={`verdict ${c.verdict}`}>{VERDICT_LABEL[c.verdict]}</span></td>
+                  <td>{c.o2router}</td>
+                  <td>{c.competitors}</td>
+                </tr>
+              ))
+            }
+            <tr data-empty-row hidden>
+              <td colspan="4">No claims match that filter. Choose All or clear the search field.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+  document.querySelectorAll<HTMLElement>('[data-filter]').forEach((root) => {
+    const chips = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-filter-value]'));
+    const search = root.querySelector<HTMLInputElement>('[data-filter-search]');
+    const status = root.querySelector<HTMLElement>('[data-filter-status]');
+    const rows = Array.from(root.querySelectorAll<HTMLTableRowElement>('[data-filter-row]'));
+    const headings = Array.from(root.querySelectorAll<HTMLTableRowElement>('[data-group-heading]'));
+    const empty = root.querySelector<HTMLTableRowElement>('[data-empty-row]');
+    const pinned = root.dataset.filterPinned ?? '';
+    let active = 'all';
+
+    const apply = () => {
+      const q = (search?.value ?? '').trim().toLowerCase();
+      let shown = 0;
+      for (const row of rows) {
+        const visible =
+          (active === 'all' || row.dataset.value === active) && (!q || (row.textContent ?? '').toLowerCase().includes(q));
+        row.hidden = !visible;
+        if (visible) shown += 1;
+      }
+      for (const heading of headings) {
+        heading.hidden = !rows.some((r) => !r.hidden && r.dataset.value === heading.dataset.groupHeading);
+      }
+      if (empty) empty.hidden = shown > 0;
+      if (status) status.textContent = `Showing ${shown} of ${rows.length}${pinned}`;
+    };
+
+    chips.forEach((chip) => {
+      chip.addEventListener('click', () => {
+        active = chip.dataset.filterValue ?? 'all';
+        chips.forEach((c) => c.setAttribute('aria-pressed', String(c === chip)));
+        apply();
+      });
+    });
+    search?.addEventListener('input', apply);
+  });
+</script>

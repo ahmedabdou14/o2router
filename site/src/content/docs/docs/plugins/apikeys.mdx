@@ -1,0 +1,81 @@
+---
+title: Use hashed API keys
+description: Issue scoped sk-inl- keys, store only their SHA-256 digest, and let built-in governance enforce each key's models and tools.
+---
+
+import ConfigExample from '../../../../components/ConfigExample.astro';
+
+Give a caller a scoped `sk-inl-` key and store only its digest. `plugins.apikeys` projects its identity and permissions into built-in governance.
+
+## Example
+
+Allow a single model for the Finance service. Set the key digest in the gateway environment.
+
+<ConfigExample id="plugins/apikeys" />
+
+## Before you start
+
+- **Built-in governance is loaded.** It is by default, and it is what enforces `allowed_models` and `allowed_mcp_tools`. Without it nothing checks the allow lists.
+- **The allowed model's provider is configured** in `config.json`.
+- **A key and its digest.** Keys have a fixed length and checksum. Use the offline command or call `apikeys.GenerateKey` in Go.
+
+```bash
+o2router keys generate -out caller.key
+```
+
+Run the command in a private directory outside your checkout. It writes the secret to a new owner-only file and prints just its SHA-256 digest. It refuses to overwrite a file or follow a link at the output name. Generating a key does not activate it.
+
+Set `O2ROUTER_EXAMPLE_KEY_HASH` on the gateway to the printed digest before starting the example. Deliver the file contents to the caller as `O2ROUTER_API_KEY` through your secret store.
+
+## Options
+
+| Option | Default | Effect |
+|---|---|---|
+| `backend` | required | `static` reads `keys` from this file at startup. `postgres` syncs keys from a table; see the [Postgres backend](/docs/configuration/#postgres-backend). |
+| `mode` | `exclusive` | `exclusive` refuses requests without an O2 Router key. `hybrid` sends them to built-in auth unchanged, so virtual keys keep working. |
+| `keys[].id`, `hash`, `name` | `name` defaults to `id` | `id` is 1 to 64 letters, digits, `.`, `_` or `-`. `hash` is the digest. |
+| `keys[].user`, `team`, `customer` | none | Owner scopes, each with `id`, `name`, `email` and optional `cidrs`. |
+| `keys[].allowed_models` | none | `provider/model` entries apply to that provider only; `["*"]` allows every model. |
+| `keys[].allowed_mcp_tools` | none | `<client>-<tool>` or `<client>-*`; `["*"]` allows every tool. |
+| `keys[].expires_at`, `revoked_at` | none | RFC 3339 timestamps after which the key is refused. |
+| `keys[].cidrs` | none | Client networks the key may be used from. |
+
+Callers send the key in `Authorization: Bearer`, `x-api-key`, `x-goog-api-key`, `api-key` or `x-bf-vk`. The gateway blanks that header before the request goes upstream.
+
+## Check it works
+
+On a new deployment, use its setup token on the [private admin listener](/docs/settings/admin-and-audit/). Use an authenticated admin session instead once you have set up an account.
+
+```bash
+curl -fsS -H "X-Bifrost-Setup-Token: $O2ROUTER_SETUP_TOKEN" \
+  http://127.0.0.1:8081/api/o2router/status | jq '.modules.apikeys'
+```
+
+`backend` is `static`, `mode` is `exclusive`, `keys_cached` is `1` and `stale` is `false`. Then call the allowed model with the caller's key in `O2ROUTER_API_KEY`:
+
+```bash
+curl -sS "${O2ROUTER_API_URL}/v1/chat/completions" \
+  -H "Authorization: Bearer ${O2ROUTER_API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "openai/gpt-4o-mini", "messages": [{"role": "user", "content": "ping"}]}'
+```
+
+The call succeeds and `accepted_total` goes up by one. The same call without the header returns `401` with `code: missing_api_key`, and a call to any other model is refused by governance.
+
+## When something fails
+
+| Status | `code` | Meaning |
+|---|---|---|
+| `400` | `ambiguous_credentials` | The request carried an O2 Router key and another credential, such as a virtual key or a second key. Send one. |
+| `401` | `missing_api_key` | No O2 Router key in `exclusive` mode. |
+| `401` | `invalid_api_key` | The key is malformed or its digest is not configured. |
+| `401` | `revoked_api_key`, `expired_api_key` | `revoked_at` or `expires_at` has passed. |
+| `403` | `address_not_allowed` | A scope lists `cidrs` and the client address is outside them. |
+| `503` | `key_store_unavailable` | The local store could not be read or the Postgres replica reached `max_stale`. Check [replica status](/docs/configuration/#postgres-backend) for `cache_expired` and retry after recovery. |
+
+At startup, a missing `O2ROUTER_EXAMPLE_KEY_HASH` stops the gateway, and a value that is not a 64-character hex digest fails with `hash must be the 64 character SHA-256 hex digest of the key`. The secret and digest never appear in logs or status.
+
+## Related
+
+- [Configuration reference](/docs/configuration/#o2-router-api-keys-pluginsapikeys) for routing fields (`dedicated_models`, `default_fallbacks`) and `providers`.
+- [Authenticate with JWTs](/docs/plugins/jwtauth/) to accept identity provider tokens on the same gateway.

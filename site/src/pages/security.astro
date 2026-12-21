@@ -1,0 +1,171 @@
+---
+import MarketingLayout from '../layouts/MarketingLayout.astro';
+import ArchitectureSchematic from '../components/ArchitectureSchematic.astro';
+
+const boundaries = [
+  {
+    title: 'Edge',
+    items: [
+      'The public listener excludes management routes. Allowlist mode also restricts public traffic to the route groups and exceptions you name.',
+      'Per-request body limits and a global body memory budget, with 503 and Retry-After when full.',
+      'Paths with control characters, backslashes, .. or an early encoded slash are refused with 400.',
+      'Trusted proxy CIDRs are evaluated right to left; CORS and client allowlists are explicit.',
+    ],
+  },
+  {
+    title: 'Inference identity',
+    items: [
+      'JWTs from several OIDC issuers, verified against their published keys.',
+      'O2 Router API keys stored as SHA-256 digests, scoped to models, MCP tools, networks and fallbacks.',
+      'Keys can sync from your Postgres table. Each replica serves a local copy and reconciles changes after a connection outage.',
+    ],
+  },
+  {
+    title: 'Dashboard access',
+    items: [
+      'OIDC with PKCE, verified Cloudflare Access tokens, or trusted proxy headers accepted only from the proxy CIDRs you name.',
+      'Four built-in roles plus custom roles on the dashboard. Keep direct access to the private admin listener separate.',
+      'Virtual key values are redacted for roles without read access to secrets, and a response that cannot be redacted fails closed.',
+      'Dashboard writes that generate an admin API audit record carry the signed-in actor. Management tool calls do not use that audit path.',
+    ],
+  },
+  {
+    title: 'Privacy',
+    items: [
+      'When enabled, masking replaces detected personal data before gateway logging and caching, and can restore it in supported responses.',
+      'Local secret scanning and prompt injection scoring, or an external analyzer you host.',
+    ],
+  },
+  {
+    title: 'MCP tools',
+    items: [
+      'Tool servers are reached through a loopback relay that resolves DNS, refuses private, link-local and metadata ranges, and pins the checked IP.',
+      'Local commands are off by default; tool allowlists apply per key, team, customer or user.',
+    ],
+  },
+  {
+    title: 'Retention and caches',
+    items: [
+      'Usage records contain metadata such as model, token counts, latency and estimated cost, not prompt or completion text. Request logs are separate: turn off content logging for a restricted deployment.',
+      'Per-tenant HMAC cache salts keep prompt caches apart; async storage routes can return 403.',
+      'The dashboard runs in air-gap mode by default with a same-origin content security policy.',
+    ],
+  },
+  {
+    title: 'Cluster',
+    items: [
+      'Shared session state is sealed with AES-256-GCM before it leaves a replica.',
+      'Dashboard replicas that share a cookie secret accept encrypted WebSocket tickets without sticky sessions. Configure a shared replay store for cluster-wide single use.',
+      'One audit feed lists configuration writes from every replica; entries shared between replicas leave out the changed values.',
+      'The default cluster startup check refuses incompatible local stores and reports which subsystems still keep local state.',
+      'The cluster profile shares rate limits, quotas and settled spend. Requests already in flight can exceed a budget; store outages follow your configured failure policy.',
+    ],
+  },
+];
+
+const checks = [
+  ['Air-gap deployment', 'Run with local catalogs, endpoints and sinks in an isolated network with DNS logging.', 'Gateway and dashboard work without outbound access to public services.'],
+  ['PII masking and blocking', 'Send privacy-check@example.com to POST /v1/chat/completions.', 'X-O2Router-PII-Masked in mask_restore mode, or 400 pii_detected in block mode.'],
+  ['Strict ZDR async blocking', 'Call /v1/async/chat/completions with block_async: true.', '403 zdr_async_blocked.'],
+  ['Prompt-cache isolation', 'Send a disallowed engine field with strict_extra_params: true and on_disallowed: reject.', '400 disallowed_extra_param; the refused request is not forwarded.'],
+  ['MCP SSRF protection', 'Register a tool server on a loopback or cloud metadata address.', 'mcp_ssrf_blocked before an upstream socket opens.'],
+  ['Secret redaction by role', 'List virtual keys signed in as a viewer.', '"value": "<redacted>" in place of every key.'],
+  ['Single-node guard', 'With cluster mode on, create a per-node budget.', '409 single_node_feature_blocked.'],
+  ['Secret-free status and logs', 'Read GET /api/o2router/status, GET /api/o2router/audit and a usage sink record.', 'Module health, config changes and token counts; no prompts, tokens or key secrets.'],
+];
+---
+
+<MarketingLayout
+  title="Security | O2 Router"
+  description="Security controls for self-hosted and air-gapped O2 Router deployments, and the checks your security team can run against a gateway to verify each one."
+  activePath="/security/"
+>
+  <section class="section pad-page">
+    <div class="wrap stack-24">
+      <h1>Security you can verify against a running gateway.</h1>
+      <p class="lead">
+        O2 Router runs inside your own network. Every boundary below is set in configuration and can be
+        tested directly, so your security team does not have to take a claim on trust.
+      </p>
+    </div>
+  </section>
+
+  <section class="section sheet pad-std" id="architecture">
+    <div class="wrap">
+      <div class="sec-head">
+        <h2>Where it runs</h2>
+        <p class="intro">
+          Both deployments run the same gateway build. Model traffic goes to the endpoints you
+          configure. In an isolated network, those endpoints, catalogs and any enabled analyzers
+          or sinks must be available inside the boundary.
+        </p>
+      </div>
+      <ArchitectureSchematic />
+    </div>
+  </section>
+
+  <section class="section pad-std" id="controls">
+    <div class="wrap">
+      <div class="sec-head">
+        <h2>Controls at each boundary</h2>
+      </div>
+      <div class="rows">
+        {
+          boundaries.map((b) => (
+            <article>
+              <h3>{b.title}</h3>
+              <ul class="plain">
+                {b.items.map((item) => <li>{item}</li>)}
+              </ul>
+            </article>
+          ))
+        }
+      </div>
+    </div>
+  </section>
+
+  <section class="section sheet pad-std" id="verify">
+    <div class="wrap">
+      <div class="sec-head">
+        <h2>Checks your security team can run</h2>
+        <p class="intro">
+          Run these against a staging or isolated deployment. Commands and expected errors are in the{' '}
+          <a href="/docs/operations/zero-data-retention/">zero data retention guide</a>.
+        </p>
+      </div>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="Verification checks">
+        <table class="data">
+          <thead>
+            <tr>
+              <th scope="col">Claim</th>
+              <th scope="col">Check</th>
+              <th scope="col">Expected evidence</th>
+            </tr>
+          </thead>
+          <tbody>
+            {
+              checks.map(([claim, check, evidence]) => (
+                <tr>
+                  <th scope="row">{claim}</th>
+                  <td>{check}</td>
+                  <td class="m">{evidence}</td>
+                </tr>
+              ))
+            }
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="section pad-close">
+    <div class="wrap close">
+      <h2>Running a formal security review?</h2>
+      <p class="intro">Walk through the architecture, threat model and air-gap options with our engineers.</p>
+      <div class="acts">
+        <a class="btn" href="/contact/">Contact security</a>
+        <a class="link" href="/docs/configuration/">Configuration reference</a>
+      </div>
+    </div>
+  </section>
+</MarketingLayout>

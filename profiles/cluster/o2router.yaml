@@ -1,0 +1,83 @@
+# Horizontally scaled O2 Router profile: several replicas behind one load balancer,
+# sharing Postgres config and logs stores (config.json) and a Valkey event bus,
+# rate limits, quotas, USD budgets and circuit breaker state. Startup fails with
+# one error naming every subsystem that cannot run on several nodes. See ADR-0013.
+#
+# profiles/run.sh boots one node against Postgres and Valkey on localhost; set
+# O2ROUTER_PG_* and O2ROUTER_VALKEY_URL to point elsewhere.
+
+drain_timeout: "30s"
+
+edge:
+  mode: allowlist
+  allowed_groups:
+    - health
+    - inference
+    - anthropic
+  max_body_bytes: 10485760
+  harden_headers: true
+  strip_upstream_headers: true
+  trusted_proxies:
+    - 10.0.0.0/8
+
+cluster:
+  enabled: true
+  backend: valkey
+  valkey_url: "env.O2ROUTER_VALKEY_URL"
+  on_non_scalable: fail
+
+# Each replica serves its admin listener to the dashboard on the admin network.
+admin_api:
+  enabled: true
+  listen: "0.0.0.0:8081"
+  allow_non_loopback: true
+  edge:
+    allowed_cidrs:
+      - 10.20.0.0/16
+
+plugins:
+  scrub:
+    enabled: true
+    scrub_errors: true
+    strip_response_headers: true
+
+  limits:
+    enabled: true
+    backend: valkey
+    valkey_url: "env.O2ROUTER_VALKEY_URL"
+    fail_mode: local_fallback
+    timeout: "500ms"
+    lease: "30s"
+    window: "1m"
+    rules:
+      - scope: vk
+        requests_per_minute: 300
+        tokens_per_minute: 500000
+        max_in_flight: 25
+      - scope: team
+        budgets:
+          - window: monthly
+            limit_usd: 500
+            alert_thresholds: [0.8, 0.95]
+        quotas:
+          - window: 24h
+            max_tokens: 20000000
+      - scope: global
+        max_in_flight: 500
+
+  routing:
+    enabled: true
+    max_chain: 3
+    circuit_breaker:
+      enabled: true
+      failure_threshold: 5
+      cooldown: "30s"
+      valkey_url: "env.O2ROUTER_VALKEY_URL"
+    presets:
+      fast:
+        models:
+          - openai/mock-fast
+          - openai/mock-gpt-4o
+        provider:
+          allow_fallbacks: true
+          sort: latency

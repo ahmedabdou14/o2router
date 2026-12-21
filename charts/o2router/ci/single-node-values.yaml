@@ -1,0 +1,22 @@
+# One node, local stores on a PersistentVolumeClaim, no dashboard.
+gateway:
+  persistence:
+    enabled: true
+    size: 5Gi
+  resources:
+    requests: {cpu: 250m, memory: 256Mi}
+    limits: {memory: 1Gi}
+  envFrom:
+    - secretRef:
+        name: o2router-secrets
+  o2routerYaml:
+    plugins:
+      scrub:
+        enabled: true
+        scrub_errors: true
+      limits:
+        enabled: true
+        backend: memory
+        rules:
+          - scope: vk
+            requests_per_minute: 120

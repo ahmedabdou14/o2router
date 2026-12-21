@@ -1,0 +1,22 @@
+# Context is the repository root as git sees it: what .gitignore keeps out stays out, so local
+# secrets and build output are never scanned or sent to the builder.
+.git
+.tmp
+.task
+.claude/worktrees
+**/node_modules
+**/.DS_Store
+**/data
+!site/src/data
+**/.env
+cmd/o2router-ui/ui/*
+!cmd/o2router-ui/ui/.gitkeep
+site/dist
+site/.astro
+testkit/e2e/test-results
+testkit/e2e/playwright-report
+go.work
+go.work.sum
+*.test
+*.out
+*.coverprofile

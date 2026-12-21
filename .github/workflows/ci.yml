@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  # The security group also fails on advisories published since the last change.
+  schedule:
+    - cron: "17 5 * * 1"
+    - cron: "17 5 * * 0,2-6"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+jobs:
+  # Put independent check groups on separate runners so cold Go builds and lint don't
+  # exhaust one runner's CPU, disk, or job deadline. Together these run `task bake`.
+  # The GitHub Actions cache is left out under act, which has no cache service for BuildKit.
+  bake:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # Monday keeps the full run; on other scheduled days refresh only the security checks.
+        group: ${{ fromJSON(github.event.schedule == '17 5 * * 0,2-6' && '["security"]' || '["check-gateway","check-static","check-delivery"]') }}
+    steps:
+      - name: Free hosted runner disk for container builds
+        if: ${{ !env.ACT }}
+        run: |
+          # The checks run in containers and do not need these host toolchains.
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h /
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: ${{ !env.ACT }}
+        id: buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # Several Go targets compile at once on a small hosted runner.
+          buildkitd-config-inline: |
+            [worker.oci]
+            max-parallelism = 2
+      # Exposes the cache service token to `docker buildx bake` for type=gha.
+      - if: ${{ !env.ACT }}
+        uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0
+      # RUN --mount=type=cache directories are not part of the layer cache; this carries the Go
+      # build caches between runs. Each group owns its archive so jobs cannot race to save it.
+      - if: ${{ !env.ACT }}
+        id: mounts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tmp/cache-mounts
+          key: bake-mounts-${{ matrix.group }}-${{ hashFiles('go.sum') }}
+          restore-keys: bake-mounts-${{ matrix.group }}-
+      - if: ${{ !env.ACT }}
+        uses: reproducible-containers/buildkit-cache-dance@5422eac04292c961a382e0f584ea0f03ad9da723 # v3.4.0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          utility-image: ghcr.io/containerd/busybox:1.36@sha256:7b3ccabffc97de872a30dfd234fd972a66d247c8cfc69b0550f276481852627c
+          skip-extraction: ${{ steps.mounts.outputs.cache-hit }}
+          cache-map: |
+            {
+              ".tmp/cache-mounts/go-api-test": {"target": "/root/.cache/go-build", "id": "o2router-go-api-test"},
+              ".tmp/cache-mounts/go-api-lint": {"target": "/root/.cache/go-build", "id": "o2router-go-api-lint"},
+              ".tmp/cache-mounts/golangci-api": {"target": "/root/.cache/golangci-lint", "id": "o2router-golangci-api"},
+              ".tmp/cache-mounts/go-api-build": {"target": "/root/.cache/go-build", "id": "o2router-go-api-build"},
+              ".tmp/cache-mounts/go-ui-test": {"target": "/root/.cache/go-build", "id": "o2router-go-ui-test"},
+              ".tmp/cache-mounts/go-ui-lint": {"target": "/root/.cache/go-build", "id": "o2router-go-ui-lint"},
+              ".tmp/cache-mounts/golangci-ui": {"target": "/root/.cache/golangci-lint", "id": "o2router-golangci-ui"},
+              ".tmp/cache-mounts/go-ui-build": {"target": "/root/.cache/go-build", "id": "o2router-go-ui-build"},
+              ".tmp/cache-mounts/go-custom-build": {"target": "/root/.cache/go-build", "id": "o2router-go-custom-build"}
+            }
+      - name: Test and lint
+        env:
+          BAKE_GROUP: ${{ matrix.group }}
+        run: |
+          set -- -f docker-bake.hcl
+          if [ -z "${ACT:-}" ]; then set -- "$@" -f .github/bake-gha-cache.hcl; fi
+          docker buildx bake "$@" --progress=plain "$BAKE_GROUP"
+      - name: Save runtime SBOMs
+        if: ${{ !env.ACT && (matrix.group == 'check-delivery' || matrix.group == 'security') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runtime-sboms
+          path: |
+            .tmp/sbom/api.cdx.json
+            .tmp/sbom/ui.cdx.json
+          include-hidden-files: true
+          if-no-files-found: error
+      - name: Build images and export the checked site
+        if: ${{ matrix.group == 'check-delivery' }}
+        run: |
+          set -- -f docker-bake.hcl
+          if [ -z "${ACT:-}" ]; then set -- "$@" -f .github/bake-gha-cache.hcl; fi
+          docker buildx bake "$@" --progress=plain --set '*.output=type=cacheonly' images
+          docker buildx bake "$@" --progress=plain site-build
+
+  ci-success:
+    permissions: {}
+    needs: [bake]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: |
+          if [ "$FAILED" = "true" ]; then
+            echo "::error::One or more CI jobs failed or were cancelled"
+            exit 1
+          fi

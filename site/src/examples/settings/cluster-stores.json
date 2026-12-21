@@ -1,0 +1,27 @@
+{
+  "encryption_key": "env.O2ROUTER_ENCRYPTION_KEY",
+  "config_store": {
+    "enabled": true,
+    "type": "postgres",
+    "config": {
+      "host": "env.O2ROUTER_PG_HOST",
+      "port": "env.O2ROUTER_PG_PORT",
+      "user": "env.O2ROUTER_PG_USER",
+      "password": "env.O2ROUTER_PG_PASSWORD",
+      "db_name": "env.O2ROUTER_PG_DB",
+      "ssl_mode": "verify-full"
+    }
+  },
+  "logs_store": {
+    "enabled": true,
+    "type": "postgres",
+    "config": {
+      "host": "env.O2ROUTER_PG_HOST",
+      "port": "env.O2ROUTER_PG_PORT",
+      "user": "env.O2ROUTER_PG_USER",
+      "password": "env.O2ROUTER_PG_PASSWORD",
+      "db_name": "env.O2ROUTER_PG_DB",
+      "ssl_mode": "verify-full"
+    }
+  }
+}

@@ -1,0 +1,14 @@
+plugins:
+  routing:
+    enabled: true
+    max_chain: 3
+    first_token_timeout: 5s
+    zdr_providers: [anthropic, bedrock]
+    circuit_breaker:
+      failure_threshold: 5
+      cooldown: 30s
+    presets:
+      fast:
+        models: [openai/gpt-4o-mini, anthropic/claude-3-5-haiku]
+        provider:
+          sort: latency

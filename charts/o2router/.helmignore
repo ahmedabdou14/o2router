@@ -1,0 +1,11 @@
+.DS_Store
+.env
+data/
+*.tmp
+*.orig
+*~
+ci/
+tests/*_test.yaml
+tests/__snapshot__/
+Dockerfile
+Dockerfile.dockerignore

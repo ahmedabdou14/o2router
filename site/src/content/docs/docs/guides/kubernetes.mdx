@@ -1,0 +1,199 @@
+---
+title: Deploy on Kubernetes (Helm)
+description: Install the O2 Router gateway and dashboard on Kubernetes with the official Helm chart, on one node or as a cluster, including air-gapped clusters.
+---
+
+The O2 Router Helm chart in `charts/o2router/` runs the gateway, and optionally the dashboard, on Kubernetes 1.25 or later. It has no subcharts and pulls nothing at install time except the two O2 Router images, so it installs the same way in an air-gapped cluster. When you run several replicas, the chart points at a Postgres and a Valkey that you already operate.
+
+## Before you start
+
+1. Build the images at the chart's version and push them to a registry your cluster can pull from:
+
+   ```bash
+   VERSION=0.1.0 task bake:images
+   docker tag o2router:0.1.0 registry.example.internal/o2router/o2router:0.1.0
+   docker tag o2router-ui:0.1.0 registry.example.internal/o2router/o2router-ui:0.1.0
+   docker push registry.example.internal/o2router/o2router:0.1.0
+   docker push registry.example.internal/o2router/o2router-ui:0.1.0
+   ```
+
+2. Put every secret in a Kubernetes Secret. The chart reads them only through `envFrom`, and your configuration refers to them as `env.NAME`:
+
+   ```bash
+   kubectl create namespace o2router
+   kubectl -n o2router create secret generic o2router-secrets \
+     --from-literal=O2ROUTER_SETUP_TOKEN="$(openssl rand -hex 32)" \
+     --from-literal=OPENAI_API_KEY=sk-...
+   ```
+
+## Single node
+
+One replica keeps its local stores in `/app/data`. Turn on `persistence` so they survive restarts. With a volume, the chart updates the pod with the `Recreate` strategy unless you set `gateway.strategy`, so two pods never mount the volume or open its SQLite files at once:
+
+```yaml
+# values-single.yaml
+gateway:
+  image:
+    repository: registry.example.internal/o2router/o2router
+  persistence:
+    enabled: true
+    size: 5Gi
+  envFrom:
+    - secretRef:
+        name: o2router-secrets
+  o2routerYaml:
+    plugins:
+      scrub:
+        enabled: true
+      limits:
+        enabled: true
+        backend: memory
+        rules:
+          - scope: vk
+            requests_per_minute: 120
+```
+
+```bash
+helm install o2router ./charts/o2router -n o2router -f values-single.yaml
+helm test o2router -n o2router
+kubectl -n o2router port-forward svc/o2router 8080:8080
+curl http://127.0.0.1:8080/livez
+curl http://127.0.0.1:8080/readyz
+```
+
+`gateway.o2routerYaml` is your `o2router.yaml` and `gateway.configJson` is your `config.json`, written as YAML. Every key from the [configuration reference](/docs/configuration/) works there. The chart probes startup and liveness on `/livez` and readiness on `/readyz`, so a draining pod or a fail-closed dependency that is down leaves the Service.
+
+## Several replicas
+
+For production, use the autoscaler's maximum replica count when choosing a [paid plan](/pricing/). Non-production and passive disaster recovery clusters have no software fee.
+
+Replicas share state only through cluster mode. Before you raise `replicaCount`:
+
+- set `cluster.enabled: true` with a Valkey `valkey_url` in `gateway.o2routerYaml`;
+- move the config and logs stores to Postgres in `gateway.configJson`;
+- set an `encryption_key` in `gateway.configJson`.
+
+The chart refuses more than one replica, or autoscaling, without `cluster.enabled: true`, and refuses a data volume shared between replicas. A gateway that finds a local store at startup stops and names it in its log. Autoscaling needs `targetCPUUtilizationPercentage`, `targetMemoryUtilizationPercentage` or both.
+
+```yaml
+# values-ha.yaml
+gateway:
+  image:
+    repository: registry.example.internal/o2router/o2router
+  replicaCount: 3
+  envFrom:
+    - secretRef:
+        name: o2router-cluster-secrets
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 10
+  o2routerYaml:
+    cluster:
+      enabled: true
+      backend: valkey
+      valkey_url: env.O2ROUTER_VALKEY_URL
+    plugins:
+      limits:
+        enabled: true
+        backend: valkey
+        valkey_url: env.O2ROUTER_VALKEY_URL
+  configJson:
+    encryption_key: env.O2ROUTER_ENCRYPTION_KEY
+    config_store:
+      enabled: true
+      type: postgres
+      config:
+        host: env.O2ROUTER_PG_HOST
+        port: env.O2ROUTER_PG_PORT
+        user: env.O2ROUTER_PG_USER
+        password: env.O2ROUTER_PG_PASSWORD
+        db_name: env.O2ROUTER_PG_DB
+        ssl_mode: require
+    logs_store:
+      enabled: true
+      type: postgres
+      config:
+        host: env.O2ROUTER_PG_HOST
+        port: env.O2ROUTER_PG_PORT
+        user: env.O2ROUTER_PG_USER
+        password: env.O2ROUTER_PG_PASSWORD
+        db_name: env.O2ROUTER_PG_DB
+        ssl_mode: require
+```
+
+With more than one replica the chart also adds a PodDisruptionBudget and spreads pods across nodes. `charts/o2router/ci/ha-cluster-values.yaml` is a fuller example with the dashboard and a ServiceMonitor.
+
+## Dashboard and admin listener
+
+The gateway serves only inference unless you turn on the admin listener. `dashboard.enabled: true` turns it on, deploys the dashboard and points it at the admin listener's ClusterIP Service. The admin listener is never exposed through the chart's Ingress.
+
+```yaml
+dashboard:
+  enabled: true
+  image:
+    repository: registry.example.internal/o2router/o2router-ui
+  envFrom:
+    - secretRef:
+        name: o2router-dashboard-secrets
+  o2routerUiYaml:
+    auth:
+      enabled: true
+      issuer: https://idp.example.internal
+      client_id: o2router-dashboard
+      client_secret: env.O2ROUTER_OIDC_CLIENT_SECRET
+      redirect_url: https://dashboard.example.internal/auth/callback
+      cookie_secret: env.O2ROUTER_COOKIE_SECRET
+      setup_token: env.O2ROUTER_SETUP_TOKEN
+      role_bindings:
+        - roles: [admin]
+          claim: groups
+          values: [platform-admins]
+```
+
+The admin API stays locked until O2 Router has a setup token (`O2ROUTER_SETUP_TOKEN`) or an admin login in `governance.auth_config`. With `auth` on, the dashboard holds the only upstream credential and refuses to start without it: put the gateway's setup token in its Secret as `setup_token`, or set `admin_username` and `admin_password`. Several dashboard replicas need the same `cookie_secret`.
+
+The chart sets `admin_api.enabled: true`, `listen: 0.0.0.0:<gateway.adminApi.port>` and `allow_non_loopback: true` in the rendered `o2router.yaml`. Other `admin_api` keys, such as `bifrost_mcp` or `edge`, come from `gateway.o2routerYaml`, and the chart refuses an `admin_api` there that turns the listener off, binds another address or keeps it on loopback.
+
+The dashboard reaches the gateway at `http://<release>-admin:8081` by default, with `allow_insecure_upstream: true` for that in-cluster URL only. To use another address, such as an `https://` one, set `dashboard.apiUrl` or `api_url` in `dashboard.o2routerUiYaml`; the chart then adds nothing, and refuses the two when they disagree.
+
+## Air-gapped clusters
+
+- Mirror the two images and pin them with `gateway.image.digest` and `dashboard.image.digest`.
+- `helm test` uses the gateway image, so there is nothing else to mirror.
+- `networkPolicy.enabled: true` limits the admin port to dashboard pods and the peers in `adminFrom`. With `restrictEgress: true`, pods may reach only DNS on ports 53 and 5353, the dashboard may reach the admin port, and each component may reach its own rules: `gatewayEgressRules` for your in-cluster model servers, Postgres and Valkey, and `dashboardEgressRules` for your identity provider.
+
+```yaml
+networkPolicy:
+  enabled: true
+  adminFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+  restrictEgress: true
+  gatewayEgressRules:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: models
+      ports:
+        - port: 8000
+          protocol: TCP
+```
+
+## Monitoring
+
+`gateway.serviceMonitor.enabled: true` adds a Prometheus Operator ServiceMonitor for `/metrics` on the admin listener. It needs the admin listener on, and credentials for the admin API through `gateway.serviceMonitor.endpointConfig` (for example `basicAuth`).
+
+## Security defaults
+
+Every pod runs as UID 1000 with a read-only root filesystem, no privilege escalation, all Linux capabilities dropped and the `RuntimeDefault` seccomp profile. The service account token is not mounted; add annotations under `serviceAccount.annotations` for cloud workload identity. Pods wait 5 seconds after termination starts, then drain in-flight requests for up to `drain_timeout`. The gateway's 50 second grace period also covers the 5 seconds it spends settling requests still open after the drain and 10 seconds to shut down; the dashboard's is 45 seconds. Raise both if you raise `drain_timeout`.
+
+## Your own ConfigMaps
+
+`gateway.existingConfigMap.name` replaces the rendered `o2router.yaml` (and `config.json` when `existingConfigMap.configJson` is true) with a ConfigMap you manage. Helm cannot read it, so it must set what the chart would otherwise set:
+
+- with the admin listener or dashboard on, `admin_api` with `enabled: true`, `listen: 0.0.0.0:8081` (or your `gateway.adminApi.port`) and `allow_non_loopback: true`;
+- with `replicaCount` above 1 or autoscaling, `cluster.enabled: true`.
+
+`dashboard.existingConfigMap` does the same for `o2router-ui.yaml`. Unless you set `dashboard.apiUrl`, it must set `api_url`; for the in-cluster admin Service that is `http://<release>-admin:8081` with `allow_insecure_upstream: true`. The chart cannot see changes to your ConfigMaps, so restart the pods after you edit them.

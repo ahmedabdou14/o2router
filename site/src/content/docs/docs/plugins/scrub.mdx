@@ -1,0 +1,59 @@
+---
+title: Scrub errors and headers
+description: Replace internal transport errors with one fixed message and strip internal x-bifrost-* response headers.
+---
+
+import ConfigExample from '../../../../components/ConfigExample.astro';
+
+Use `plugins.scrub` to remove internal transport errors and response headers before they reach callers. Provider-generated errors retain their own messages.
+
+## Example
+
+Return a fixed failure message while preserving the request ID for troubleshooting. No external service is needed.
+
+<ConfigExample id="plugins/scrub" />
+
+## Options
+
+| Option | Default | Effect |
+|---|---|---|
+| `scrub_errors` | `true` | Replace internal error text with `failure_message`. |
+| `failure_message` | `The gateway could not complete this request.` | The `error.message` callers receive instead. |
+| `strip_response_headers` | `true` | Remove response headers that match `strip_prefixes`. |
+| `strip_prefixes` | `[x-bifrost-]` | Header name prefixes to remove, case-insensitive. |
+| `preserve_headers` | `[x-bifrost-request-id]` | Headers kept even when they match a prefix. Setting it replaces the default. |
+
+## Check it works
+
+Send any request and list the response headers. With the [minimal profile](/docs/quickstart/) running on `127.0.0.1:8888`:
+
+```bash
+curl -sS -D - -o /dev/null "${O2ROUTER_API_URL}/v1/chat/completions" \
+  -H "Authorization: Bearer ${O2ROUTER_API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "openai/mock-gpt-4o", "messages": [{"role": "user", "content": "ping"}]}'
+```
+
+The only `x-bifrost-` header left is `x-bifrost-request-id`.
+
+To see error scrubbing, stop the mock upstream on `127.0.0.1:18090` and send the request again. The response keeps the gateway's error status code and type, and `error.message` in the body is your `failure_message` with no address in it.
+
+With the [admin listener](/docs/configuration/#secret-free-inspection-endpoints) on, read the plugin's status:
+
+```bash
+curl -fsS -H "X-Bifrost-Setup-Token: $O2ROUTER_SETUP_TOKEN" \
+  http://127.0.0.1:8081/api/o2router/status | jq '.modules.scrub'
+```
+
+`scrubbed_errors_total` counts replaced errors and `stripped_headers_total` counts removed headers. If `modules.scrub` is missing, the plugin is not loaded: check that the section sets `enabled: true`.
+
+## When something fails
+
+- **Startup stops with `unknown object member name`**: a key in the section is misspelled. Keys are case-sensitive.
+- **Callers report the fixed message and you need the cause**: the gateway logs `scrubbed internal gateway error from response` with the `request_id`, the status and the error type, but never the provider URL. Match it to the caller's `x-bifrost-request-id`.
+- **A header you rely on disappeared**: add it to `preserve_headers`, together with `x-bifrost-request-id`.
+
+## Related
+
+- [Configuration](/docs/configuration/) for `edge`, which handles inbound header stripping.
+- [Errors and next checks](/docs/guides/using-the-api/#errors-and-next-checks) for what each status code means to a caller.

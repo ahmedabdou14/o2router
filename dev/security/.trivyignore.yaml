@@ -1,0 +1,3 @@
+# Exceptions for the bake "trivy" target. Each entry is scoped to one package version and
+# expires; after expired_at the finding fails the build again.
+vulnerabilities: []

@@ -1,0 +1,89 @@
+---
+title: Set limits and budgets
+description: Per-scope request, token and concurrency limits, windowed quotas and USD budgets, in process or shared through Valkey.
+---
+
+import ConfigExample from '../../../../components/ConfigExample.astro';
+
+Limit requests, tokens and concurrency per caller with `plugins.limits`. Budgets check settled spend: requests already in flight can overshoot.
+
+## Example
+
+Give each virtual key a rate limit and a monthly budget. This example uses local counters.
+
+<ConfigExample id="plugins/limits" />
+
+## Prerequisites
+
+- Rules for `vk`, `team`, `customer` and `user` apply only to requests that carry that identity, from a virtual key, [`plugins.jwtauth`](/docs/configuration/#multi-issuer-jwt-auth-pluginsjwtauth) or [`plugins.apikeys`](/docs/configuration/#o2-router-api-keys-pluginsapikeys). A request without it is not counted by that rule. A `global` rule counts every request.
+- Budgets price responses with the engine's model catalog, including your pricing overrides. A model with no catalog price costs zero and never draws down a budget.
+- `backend: memory` needs nothing else and counts per process. With more than one replica use `backend: valkey` and `valkey_url`, so all replicas share one count.
+
+## Options
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `backend` | `memory` | `memory` or `valkey`. Setting only `valkey_url` selects `valkey`. |
+| `fail_mode` | `fail_open` | What happens while Valkey is unreachable: `fail_open` admits, `fail_closed` answers `503`, `local_fallback` enforces the rules per process. |
+| `rules[]` | none | One entry per `scope` (`vk`, `team`, `customer`, `user`, `global`) with `requests_per_minute`, `tokens_per_minute`, `max_in_flight`, `quotas` and `budgets`. Zero or unset means no limit. |
+| `rules[].quotas[]` | none | `window` plus `max_requests` or `max_tokens`, each up to 2^53. |
+| `rules[].budgets[]` | none | `window`, `limit_usd` (from `0.000001`) and optional `alert_thresholds`, fractions between 0 and 1. |
+| `overrides` | none | `"<scope>:<id>"` to a full replacement rule for that one entity, for example `"team:research"`. The scope needs an entry in `rules`. |
+| `token_counts_per_minute` | `1000` | Separate per-key window for token-count requests. Set `0` to disable it. Calls without a key share an anonymous window. Counting a prompt uses neither inference tokens nor an inference slot. |
+
+Windows are `1h`, `24h` (or `1d`), `7d` and `30d`, aligned to the Unix epoch, and `monthly`, the UTC calendar month. Each window may appear once per list. Backends, Valkey Cluster and alert events are covered in [Configuration](/docs/configuration/#quotas-and-budgets-pluginslimits).
+
+## Budgets settle after the request
+
+The built-in budget checks spend that has already settled. It does not reserve an estimate when a request is admitted, so requests already in flight finish and are charged afterwards. Spend can pass the limit by up to `max_in_flight` times the cost of the costliest request that scope can make.
+
+To tighten that bound, set `max_in_flight` on budgeted scopes and cap output tokens on the provider side (`max_tokens` or `max_completion_tokens`). To reserve estimated cost before a call, a custom binary needs both a cost estimator and a store that implements `limits.BudgetReserver`. Setting `limits.WithCostEstimator` alone does not change the built-in stores. See [Quotas and budgets](/docs/configuration/#quotas-and-budgets-pluginslimits) for the factory options.
+
+A failed, cut off or cancelled request is charged what its provider still billed.
+
+An MCP tool execution uses request and concurrency limits, not token or dollar limits. Concurrent tools hold separate slots. For inference, the input token estimate includes tool history, tool schemas and the response format. Rerank estimates count the query once per document.
+
+## Check the result
+
+On a single test replica, apply the example with `requests_per_minute: 1` and restart the gateway. Use a fresh virtual key.
+
+For the [local mock](/docs/quickstart/), add just the `limits` section under `plugins` in `profiles/minimal/o2router.yaml`. Start the profile with a loopback admin listener if you want to inspect the counters. The mock only echoes input.
+
+```bash
+APP_HOST=127.0.0.1 O2ROUTER_ADMIN_LISTEN=127.0.0.1:8081 ./profiles/run.sh minimal
+```
+
+Set `O2ROUTER_API_URL` to the public origin without `/v1` and `O2ROUTER_API_KEY` to the test key. For the local mock, use `http://127.0.0.1:8888` and the demo virtual key or your own `O2ROUTER_DEMO_VK`. On another gateway, replace `openai/mock-gpt-4o` with an allowed model.
+
+```bash
+for attempt in 1 2; do
+  printf 'Authorization: Bearer %s\n' "$O2ROUTER_API_KEY" |
+    curl -sS -i "$O2ROUTER_API_URL/v1/chat/completions" -H @- \
+      --json '{"model":"openai/mock-gpt-4o","messages":[{"role":"user","content":"Hello"}]}'
+  printf '\n'
+done
+```
+
+Expect `200`, then `429` with `error.code` set to `requests`. If both return `200`, check that the calls reached the same replica in the same minute window and that the key resolved to a `vk` identity. Restore the original test limit when finished.
+
+## Diagnose a refusal
+
+Read `error.message` for the scope and any quota window. Check its rule and any matching override. Several keys can share a team or customer limit. Wait for `Retry-After` (seconds) or `retry-after-ms` (milliseconds) before retrying.
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `429` | `requests` | Requests per minute, or a quota's `max_requests`. |
+| `429` | `tokens` | Tokens per minute, or a quota's `max_tokens`. |
+| `429` | `in_flight` | All slots are busy. Reduce parallel requests and close abandoned streams. |
+| `402` | `budget_exceeded` | The budget for the window is spent. `Retry-After` runs to the end of the window. |
+| `503` | `limiter_unavailable` | Valkey is unreachable under `fail_mode: fail_closed`. |
+
+On the [private admin listener](/docs/configuration/#secret-free-inspection-endpoints), compare `modules.limits` in `GET /api/o2router/status` before and after the test. On an otherwise idle replica, `admitted_total` and `refused_total` each rise by one. These counters belong to the process even when Valkey shares the limits. If `refused_total` stays flat on the replica that returned `429`, check upstream provider limits and other gateway policies.
+
+For `limiter_unavailable`, check `valkey_degraded`, `valkey_errors_total` and connectivity to Valkey. For a budget refusal, check `budget_refused_total` and `cost_micro_usd_settled_total`.
+
+## Related
+
+- [Single settlement](/docs/architecture/#single-settlement) for how a request is counted once across fallbacks, streams and shutdown
+- [Usage metering](/docs/plugins/usage/) for the per-request record of tokens and cost
+- [Troubleshoot rate limits](/docs/operations/zero-data-retention/#troubleshoot-rate-limits-429-and-503-responses)

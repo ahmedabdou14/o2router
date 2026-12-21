@@ -1,0 +1,47 @@
+# Enterprise dashboard profile for cmd/o2router-ui: OIDC single sign-on in front
+# of the gateway admin listener from o2router.yaml, reached over TLS.
+# profiles/run.sh boots a local copy with sign-on off and the admin listener on
+# loopback; this file stays as deployed.
+
+api_url: "https://o2router-admin.internal:8081"
+
+# Trust the private CA that issued the admin listener's certificate.
+egress:
+  ca_file: /etc/ssl/certs/o2router-ca.pem
+
+edge:
+  max_body_bytes: 10485760
+  harden_headers: true
+  trusted_proxies:
+    - 10.0.0.0/8
+
+auth:
+  enabled: true
+  issuer: "https://idp.example.com"
+  client_id: "o2router-dashboard"
+  client_secret: "env.O2ROUTER_OIDC_CLIENT_SECRET"
+  redirect_url: "https://dashboard.example.com/auth/callback"
+  cookie_secret: "env.O2ROUTER_COOKIE_SECRET"
+  # Roles come from the identity provider's groups claim. Anyone without a
+  # matching binding is refused.
+  role_bindings:
+    - roles: [admin]
+      claim: groups
+      values: [platform-admins]
+    - roles: [operator]
+      claim: groups
+      values: [platform-operators]
+    - roles: [auditor]
+      emails: [security-review@example.com]
+    - roles: [viewer, key-reader]
+      emails: [finance@example.com]
+  custom_roles:
+    key-reader: [governance:read, virtual_keys:read_secrets]
+  admin_username: "admin"
+  admin_password: "env.O2ROUTER_ADMIN_PASSWORD"
+
+branding:
+  title: "Acme AI Gateway"
+  docs_url: "https://docs.example.com/ai-gateway"
+  accent_color_light: "#155e47"
+  accent_color_dark: "#75c9a8"

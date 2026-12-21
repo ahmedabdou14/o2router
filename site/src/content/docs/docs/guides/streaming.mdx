@@ -1,0 +1,233 @@
+---
+title: Streaming and Usage
+description: Read SSE streams to completion across OpenAI Chat, OpenAI Responses, and Anthropic Messages, interpret cached token counters, and cancel in-flight streams cleanly.
+---
+
+O2 Router streams responses over Server-Sent Events (SSE) on `POST /v1/chat/completions`, `POST /v1/responses`, and `POST /anthropic/v1/messages`. Always treat streamed deltas as tentative until you observe the route's terminal completion signal.
+
+For an interrupted stream, see [how to capture its request ID and report the failure](/docs/operations/troubleshoot-a-request/).
+
+Set `O2ROUTER_API_URL`, `O2ROUTER_API_KEY`, and `O2ROUTER_MODEL` in your environment before running the examples below.
+
+## OpenAI Chat Completions stream
+
+Request `stream: true` and `stream_options: {"include_usage": true}` on `POST /v1/chat/completions`. Buffer deltas until the choice reports `finish_reason: "stop"` and the iterator closes cleanly.
+
+```python
+import os
+from openai import OpenAI
+
+parts = []
+finish_reason = None
+
+try:
+    with OpenAI(
+        base_url=os.environ["O2ROUTER_API_URL"] + "/v1",
+        api_key=os.environ["O2ROUTER_API_KEY"],
+        max_retries=0,
+        timeout=30.0,
+    ) as client:
+        chunks = client.chat.completions.create(
+            model=os.environ["O2ROUTER_MODEL"],
+            messages=[{"role": "user", "content": "Say hello in one sentence."}],
+            max_completion_tokens=128,
+            n=1,
+            stream=True,
+            stream_options={"include_usage": True},
+        )
+        for chunk in chunks:
+            for choice in chunk.choices:
+                if choice.index != 0:
+                    raise SystemExit("Unexpected Chat choice.")
+                if choice.delta.refusal:
+                    raise SystemExit("Chat request refused.")
+                if choice.delta.content:
+                    parts.append(choice.delta.content)
+                if choice.finish_reason is not None:
+                    finish_reason = choice.finish_reason
+except Exception:
+    raise SystemExit("Chat stream could not be read.") from None
+
+if finish_reason != "stop" or not parts:
+    raise SystemExit("No complete text reply.")
+print("".join(parts))
+```
+
+Key handling rules:
+
+- Role and final usage chunks can arrive with empty `choices` or no text delta. Keep reading until the stream ends so late errors or final usage chunks are not dropped.
+- If the stream ends without a `finish_reason` (or only emits `[DONE]` after a planned stop), treat the reply as incomplete.
+- A `finish_reason` of `length` means generation hit its output token cap.
+- Disable automatic SDK retries for streaming requests unless your app enforces a bounded retry budget, because an interrupted stream may already have recorded token usage.
+
+## OpenAI Responses stream
+
+Send `stream: true` to `POST /v1/responses`:
+
+```json
+{
+  "model": "openai/gpt-4o-mini",
+  "input": "Say hello in one sentence.",
+  "stream": true,
+  "max_output_tokens": 128
+}
+```
+
+HTTP 200 with `Content-Type: text/event-stream` starts the stream. Display `response.output_text.delta` chunks as tentative text only. Wait for `response.completed` with `response.status == "completed"` before accepting the reply. A successful stream can close right after `response.completed` without a legacy `[DONE]` marker.
+
+```python
+def completed_responses_text(events, *, on_delta=None):
+    response = None
+    for event in events:
+        if response is not None:
+            raise ValueError("Unexpected data after Responses completion.")
+        kind = event["type"]
+        if kind in {
+            "error",
+            "response.failed",
+            "response.incomplete",
+            "response.refusal.delta",
+            "response.refusal.done",
+        }:
+            raise ValueError("Responses stream did not complete with text.")
+        if kind == "response.completed":
+            response = event["response"]
+            if response["status"] != "completed":
+                raise ValueError("Responses stream did not complete with text.")
+        elif kind == "response.output_text.delta" and on_delta is not None:
+            on_delta(event["delta"])
+
+    if response is None:
+        raise ValueError("No completed Responses reply.")
+
+    parts = []
+    for item in response["output"]:
+        if item["type"] == "reasoning":
+            continue
+        if item["type"] != "message" or item["role"] != "assistant":
+            raise ValueError("Unexpected Responses output.")
+        for part in item["content"]:
+            if part["type"] == "output_text":
+                parts.append(part["text"])
+            else:
+                raise ValueError("Unexpected Responses content part.")
+    return "".join(parts)
+```
+
+## Anthropic Messages stream
+
+Send `stream: true` to `POST /anthropic/v1/messages`:
+
+```json
+{
+  "model": "anthropic/claude-3-5-haiku",
+  "max_tokens": 256,
+  "stream": true,
+  "messages": [{"role": "user", "content": "Say hello in one short sentence."}]
+}
+```
+
+Track each content block by its `index` across `content_block_start`, `content_block_delta`, and `content_block_stop`. Accept the final answer only after `message_delta` reports `stop_reason: "end_turn"` and `message_stop` closes the message.
+
+```python
+def completed_messages_text(events):
+    blocks = {}
+    open_blocks = set()
+    started = stopped = False
+    reason = None
+
+    for event in events:
+        kind = event["type"]
+        if kind == "ping":
+            continue
+        if stopped or kind == "error":
+            raise ValueError("Messages stream did not finish cleanly.")
+        if kind == "message_start":
+            if started:
+                raise ValueError("Repeated Messages start.")
+            started = True
+            continue
+        if not started:
+            raise ValueError("Missing Messages start.")
+
+        if kind == "content_block_start":
+            index = event["index"]
+            block = event["content_block"]
+            if index in blocks or block["type"] not in ("text", "thinking", "redacted_thinking"):
+                raise ValueError("Unexpected Messages content block.")
+            blocks[index] = [block.get("text", "")] if block["type"] == "text" else None
+            open_blocks.add(index)
+        elif kind == "content_block_delta":
+            index = event["index"]
+            delta = event["delta"]
+            if index not in open_blocks:
+                raise ValueError("Unexpected Messages delta.")
+            if delta["type"] == "text_delta":
+                parts = blocks[index]
+                if parts is None:
+                    raise ValueError("Unexpected Messages text delta.")
+                parts.append(delta["text"])
+        elif kind == "content_block_stop":
+            open_blocks.remove(event["index"])
+        elif kind == "message_delta":
+            reason = event["delta"].get("stop_reason") or reason
+        elif kind == "message_stop":
+            stopped = True
+
+    if not stopped or open_blocks or reason != "end_turn":
+        raise ValueError("No complete Messages text reply.")
+    text = "".join("".join(blocks[i]) for i in sorted(blocks) if blocks[i] is not None)
+    if not text.strip():
+        raise ValueError("No Messages text.")
+    return text
+```
+
+### Reading stream usage counters
+
+Usage reporting differs slightly between OpenAI and Anthropic routes, especially for prompt-cache reads:
+
+| API route | Where usage arrives in SSE | How cached input tokens are counted |
+| --- | --- | --- |
+| OpenAI Chat Completions | Final usage chunk when `stream_options.include_usage` is `true` | `prompt_tokens_details.cached_tokens` is **included inside** `prompt_tokens`. Subtract cached tokens to get uncached input tokens. |
+| OpenAI Responses | `response.usage` inside `response.completed` | `input_tokens_details.cached_tokens` is **included inside** `input_tokens`. Read output separately in `usage.output_tokens`. |
+| Anthropic Messages | `message.usage` on `message_start` and top-level `usage` on `message_delta` (keep latest value of each counter) | `cache_read_input_tokens` and `cache_creation_input_tokens` are **separate from** `input_tokens`. Sum them to get total input tokens. |
+
+When an endpoint omits a cached count field, treat the split as unreported rather than assuming zero.
+
+## Compare two prompt-cache reports
+
+Use the same key and model for two non-streaming requests on a test deployment. Choose a single backend with prefix caching enabled and response caching off: a replayed response would only repeat the first call's usage. Both calls can incur usage. This Bash example needs `curl` and `jq`; it prints counters, not the prompt or reply.
+
+```bash
+(
+  set -euo pipefail
+  body=$(jq -nc --arg model "$O2ROUTER_MODEL" '{
+    model: $model, max_completion_tokens: 32,
+    messages: [{role: "user", content: (("Synthetic cache fixture. " * 512) + "Reply OK.")}]
+  }')
+  for run in 1 2; do
+    curl -q -fsS "$O2ROUTER_API_URL/v1/chat/completions" \
+      -H @- -H 'Content-Type: application/json' --data-binary "$body" \
+      <<< "Authorization: Bearer $O2ROUTER_API_KEY" |
+      jq -e --arg run "$run" 'select(.choices[0].finish_reason == "stop") |
+        {run: $run, model, input: .usage.prompt_tokens,
+         cached: .usage.prompt_tokens_details.cached_tokens}'
+  done
+)
+```
+
+Compare completed replies with the same model and input count. For `input: 2048, cached: 1536`, 512 input tokens were uncached. A repeat can still report zero, for example after eviction or on another replica. A hit does not prove a billing rate or [isolation between tenants](/docs/plugins/cachesalt/).
+
+If `cached` is `null`, check the engine version and launch flags before using the split for billing. For example, vLLM 0.33.0 needs `--enable-prompt-tokens-details` for Chat usage details; SGLang 0.5.23 uses `--enable-cache-report`. These are model-server flags, not `o2router.yaml` settings. A reporting flag does not enable prefix caching.
+
+## Stopping an in-flight stream cleanly
+
+When a user clicks **Stop**, cancel the outbound HTTP request to O2 Router from your backend, not only the browser display. Leaving the upstream connection open keeps the model generating and consumes concurrency leases.
+
+1. Track an abort or cancellation handle per active request and verify the signed-in user owns the request before canceling it.
+2. If **Stop** arrives before sending to O2 Router, skip the call. Otherwise cancel the HTTP request, close the response body, and release the stream reader.
+3. Record a single terminal state (**Stopped** or **Complete**) per request. If **Stopped** wins, discard tentative text and never execute tool calls from the partial stream, even if a tool call's arguments looked syntactically complete.
+
+O2 Router's `plugins.limits` releases concurrency leases automatically on client disconnect, and `plugins.usage` settles each logical request once (including transient tokenization of canceled streams when enabled) without logging prompt text.
+
+If you use `plugins.usage.cancel_tokenizer`, its `/tokenize` endpoint must count text the same way as the model that served the stream. Canary revisions behind one alias should share the tokenizer, chat template, and tool parser. Give incompatible revisions separate routes and matching tokenizer endpoints before comparing their counts.

@@ -1,0 +1,10 @@
+plugins:
+  mcpguard:
+    enabled: true
+    allowed_hosts: [tools.internal.example]
+    tool_timeout: 20s
+    default_tool_policy: deny
+    rules:
+      - scope: global
+        allow_clients: [docs]
+        allow_tools: [docs/search_*]

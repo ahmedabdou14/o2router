@@ -1,0 +1,58 @@
+---
+title: O2 Router Documentation
+description: Developer and operator documentation for the O2 Router self-hosted AI gateway.
+---
+
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+Use an existing gateway, run one locally, or change how it handles a request.
+
+<CardGrid>
+  <LinkCard title="Make your first request" href="/docs/quickstart/" description="Call a local mock model or connect to a gateway your team already runs." />
+  <LinkCard title="Configure a plugin" href="/docs/plugins/" description="Choose a policy, copy its YAML, Helm or Go settings, and verify the result." />
+  <LinkCard title="Use the API" href="/docs/guides/using-the-api/" description="Find the right URL, caller credential, model and response format." />
+  <LinkCard title="Configure your deployment" href="/docs/configuration/" description="Set providers, listeners, shared stores, dashboard sign-in and branding." />
+</CardGrid>
+
+## Getting started
+
+O2 Router runs in your network and embeds unforked Bifrost OSS. You get the provider adapters of the [pinned engine](/docs/architecture/#what-comes-from-bifrost) plus O2 Router's optional policies. Providers and stores are configured in `config.json`, gateway policy in `o2router.yaml`, and the optional dashboard in `o2router-ui.yaml`.
+
+## Developer guides
+
+- [Streaming and Usage](/docs/guides/streaming/): read SSE streams to completion across Chat Completions, Responses, and Anthropic Messages, and handle cached token counters.
+- [Tools and Structured Output](/docs/guides/tools-and-structured-output/): validate and replay client-side function tool calls and strict JSON Schema outputs.
+- [Embeddings and Rerank](/docs/guides/embeddings-and-rerank/): check embedding vector dimensions and rerank candidate shortlists.
+- [Coding Agents (Zero Telemetry)](/docs/guides/coding-agents/): connect Codex, OpenCode, and Claude Code to O2 Router with telemetry and update checks disabled.
+- [Build a Go Plugin (plugin)](/docs/guides/extend-with-go/): compile custom plugins into a gateway binary with `plugin.Factory` and `gateway.Main`.
+
+## Operations
+
+The stock gateway is headless. Without `o2router.yaml`, O2 Router plugins and the private admin listener stay off. Turning on the dashboard does not put its management API on the public port.
+
+- [Configuration](/docs/configuration/): `o2router.yaml` and `o2router-ui.yaml` structure, `env.*` secret references, edge controls, admin listener, and every opt-in plugin.
+- [Architecture](/docs/architecture/): headless gateway and dashboard processes, public vs admin listeners, plugin execution order, single settlement, cluster sync, and known limitations.
+- [Zero Data Retention and Operations](/docs/operations/zero-data-retention/): configure content logging, PII masking, cache salting, air-gap UI mode, `429`/`503` troubleshooting, and approved MCP tool servers.
+- [Deploy on Kubernetes (Helm)](/docs/guides/kubernetes/): install the Helm chart, mirror images built from source, and configure single-node or multi-replica deployments.
+
+## API reference
+
+The [API reference](/docs/api/) describes the documented caller-facing operations. Download the contract as [YAML](/docs/api/openapi.yaml) or [JSON](/docs/api/openapi.json). Management routes are not part of this contract.
+
+- [Inference](/docs/api/operations/tags/inference/): `/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/models`, `/v1/o2router/compact`
+- [Anthropic](/docs/api/operations/tags/anthropic/): `/anthropic/v1/messages`, `/anthropic/v1/messages/count_tokens`, `/anthropic/v1/models`
+- [Audio](/docs/api/operations/tags/audio/) and [Images](/docs/api/operations/tags/images/): opt-in groups when `edge.mode: allowlist` is set
+- [MCP](/docs/api/operations/tags/mcp/): `/mcp` streamable HTTP JSON-RPC
+- [Health](/docs/api/operations/tags/health/): `/livez` and `/health`
+
+## Core capabilities
+
+The [plugin directory](/docs/plugins/) maps tasks to tested configurations. Start with [routing](/docs/plugins/routing/) for fallbacks, [limits](/docs/plugins/limits/) for shared capacity or [PII masking](/docs/plugins/pii/) for sensitive fields.
+
+### Plugin execution order
+
+See the [request path and hook order](/docs/architecture/#plugin-execution-order) to understand which policies run before logging and after identity resolution.
+
+### Current limitations
+
+O2 Router does not host models, provide a managed service, or include native SCIM provisioning. The [architecture limits](/docs/architecture/#known-limitations) explain the boundaries of budget enforcement, request buffering and dashboard roles.

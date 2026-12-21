@@ -1,0 +1,325 @@
+---
+import CostBars from './CostBars.astro';
+import { DEFAULT_PRESET, OPS, OPS_NOT_COUNTED, PRESETS, PRICING_SOURCES, computeTco, presetInputs, usd, type PresetKey } from '../data/gateways';
+
+interface Props {
+  id: string;
+}
+
+const { id } = Astro.props;
+const initial = presetInputs(DEFAULT_PRESET, true);
+const result = computeTco(initial);
+const softwareOnly = computeTco({ ...initial, includeOps: false }).o2router.total;
+const presetKeys = Object.keys(PRESETS) as PresetKey[];
+---
+
+<div class="tco" id={id} data-tco>
+  <div class="tco-controls" data-js-only>
+    <div class="presets" role="group" aria-label="Workload presets">
+      {
+        presetKeys.map((key) => (
+          <button type="button" class="preset" data-preset={key} aria-pressed={key === DEFAULT_PRESET ? 'true' : 'false'}>
+            {PRESETS[key].label}
+            <small>{PRESETS[key].short}</small>
+          </button>
+        ))
+      }
+    </div>
+    <div class="tco-inputs">
+      <label>
+        Monthly model spend ($)
+        <input type="number" inputmode="numeric" data-input="spend" min="0" step="1000" value={initial.spend} />
+      </label>
+      <label>
+        Monthly requests (millions)
+        <input type="number" inputmode="decimal" data-input="requestsM" min="0" step="0.5" value={initial.requestsM} />
+      </label>
+      <label>
+        Distinct models
+        <input type="number" inputmode="numeric" data-input="models" min="1" step="1" value={initial.models} />
+      </label>
+      <label>
+        Team users
+        <input type="number" inputmode="numeric" data-input="users" min="1" step="1" value={initial.users} />
+      </label>
+      <label>
+        Production clusters
+        <input type="number" inputmode="numeric" data-input="clusters" min="1" step="1" value={initial.clusters} />
+      </label>
+      <label>
+        Replicas per cluster
+        <input type="number" inputmode="numeric" data-input="replicasPerCluster" min="1" step="1" value={initial.replicasPerCluster} />
+      </label>
+      <label>
+        OpenRouter credits plan
+        <select data-input="openrouter">
+          <option value="standard" selected>Standard (5.5%)</option>
+          <option value="business">Business (8%)</option>
+        </select>
+      </label>
+    </div>
+    <label class="check">
+      <input type="checkbox" data-input="includeOps" checked />
+      <span>Include what it costs you to run O2 Router, using the assumptions below</span>
+    </label>
+    <fieldset class="ops">
+      <legend>Your cost to run O2 Router (illustrative defaults, replace with yours)</legend>
+      <div class="tco-inputs">
+        <label>
+          Compute per replica per month ($)
+          <input type="number" inputmode="numeric" data-ops-input="replicaMonthly" min="0" step="10" value={OPS.replicaMonthly} />
+        </label>
+        <label>
+          Engineer hours per month
+          <input type="number" inputmode="decimal" data-ops-input="hoursMonthly" min="0" step="1" value={OPS.hoursMonthly} />
+        </label>
+        <label>
+          Engineer hourly rate ($)
+          <input type="number" inputmode="numeric" data-ops-input="hourlyRate" min="0" step="10" value={OPS.hourlyRate} />
+        </label>
+        <label>
+          Database, cache, load balancer, on-call per month ($)
+          <input type="number" inputmode="numeric" data-ops-input="sharedMonthly" min="0" step="50" value={OPS.sharedMonthly} />
+        </label>
+      </div>
+    </fieldset>
+  </div>
+
+  <p class="tco-split" data-tco-split>
+    O2 Router {result.o2router.plan}: <b>{usd(softwareOnly)}/yr</b> software fee, or <b>{usd(result.o2router.total)}/yr</b> with your infra and ops as entered.
+  </p>
+
+  <CostBars id={`${id}-bars`} presets={[DEFAULT_PRESET]} defaultPreset={DEFAULT_PRESET} live includeOps />
+
+  <h3 class="tco-head">A private deployment with team controls</h3>
+  <div class="table-scroll" tabindex="0" role="region" aria-label="Price of a private deployment with team controls">
+    <table class="data">
+      <caption class="sr-only">Annual price of a gateway you run in your own network with team controls</caption>
+      <thead>
+        <tr>
+          <th scope="col">Gateway</th>
+          <th scope="col">Annual price</th>
+          <th scope="col">What it covers</th>
+        </tr>
+      </thead>
+      <tbody data-tco-governed>
+        {
+          result.governed.map((row) => (
+            <tr class={row.o2router ? 'is-o2router' : undefined}>
+              <th scope="row">{row.name}</th>
+              <td>{row.label}</td>
+              <td>
+                {row.note}
+                {row.source && row.checked && (
+                  <small><a href={row.source} rel="noreferrer">Source</a>, read {row.checked}</small>
+                )}
+              </td>
+            </tr>
+          ))
+        }
+      </tbody>
+    </table>
+  </div>
+  <p class="footnote">
+    The O2 Router tier follows your replicas: one production node is $0, two replicas are Starter HA, up to
+    eight are Scale, and more are Enterprise. A second production cluster is always a paid tier.
+    {OPS_NOT_COUNTED}
+  </p>
+
+  <details class="fees" id="fee-arithmetic">
+    <summary>Published fee arithmetic for hosted and hybrid gateways</summary>
+    <p class="footnote">
+      Each row applies one published fee to the inputs above, taking model spend as list-price
+      inference. These are separate mechanisms for a different deployment, not totals and not a
+      price for the private deployment above. Rows are in a fixed order, not ranked.
+      <a href="/compare/#hosted-terms">Full terms</a>.
+    </p>
+    <div class="table-scroll" tabindex="0" role="region" aria-label="Published fee arithmetic">
+      <table class="data">
+        <caption class="sr-only">One published fee mechanism per row, applied to the inputs above</caption>
+        <thead>
+          <tr>
+            <th scope="col">Fee</th>
+            <th scope="col">Mechanism</th>
+            <th scope="col">Arithmetic</th>
+            <th scope="col" class="n">Per year</th>
+          </tr>
+        </thead>
+        <tbody data-tco-fees>
+          {
+            result.fees.map((row) => (
+              <tr>
+                <th scope="row">{row.name}</th>
+                <td>
+                  {row.mechanism}
+                  <small><a href={row.source} rel="noreferrer">Source</a>, read {row.checked}</small>
+                </td>
+                <td>{row.arithmetic}</td>
+                <td class="n">{row.label}</td>
+              </tr>
+            ))
+          }
+        </tbody>
+      </table>
+    </div>
+    <p class="footnote">
+      Pricing pages:{' '}
+      {PRICING_SOURCES.map((s, i) => (
+        <>
+          <a href={s.url} rel="noreferrer">{s.url.replace(/^https:\/\/(www\.)?/, '')}</a>{i < PRICING_SOURCES.length - 1 ? ', ' : '.'}
+        </>
+      ))}
+    </p>
+  </details>
+</div>
+
+<script>
+  import { OPS, PRESETS, computeTco, costChart, usd, type OpenRouterCredits, type OpsAssumptions, type PresetKey, type TcoInputs } from '../data/gateways';
+  import { renderCostBars } from '../scripts/cost-bars';
+
+  const NUMERIC = ['spend', 'requestsM', 'models', 'users', 'clusters', 'replicasPerCluster'] as const;
+  const OPS_KEYS = ['replicaMonthly', 'hoursMonthly', 'hourlyRate', 'sharedMonthly'] as const;
+
+  const cell = (tag: 'td' | 'th', text: string, cls?: string) => {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    if (cls) node.className = cls;
+    if (tag === 'th') node.scope = 'row';
+    return node;
+  };
+
+  const withSource = (text: string, source?: string, checked?: string) => {
+    const td = cell('td', text);
+    if (source && checked) {
+      const small = document.createElement('small');
+      small.append(Object.assign(document.createElement('a'), { href: source, rel: 'noreferrer', textContent: 'Source' }), `, read ${checked}`);
+      td.append(small);
+    }
+    return td;
+  };
+
+  document.querySelectorAll<HTMLElement>('[data-tco]').forEach((root) => {
+    const bars = root.querySelector<HTMLElement>('[data-cost-bars]');
+    const governed = root.querySelector<HTMLTableSectionElement>('[data-tco-governed]');
+    const fees = root.querySelector<HTMLTableSectionElement>('[data-tco-fees]');
+    const split = root.querySelector<HTMLElement>('[data-tco-split]');
+    const presetButtons = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-preset]'));
+    const field = (name: string) => root.querySelector<HTMLInputElement | HTMLSelectElement>(`[data-input="${name}"]`);
+
+    const pressed = presetButtons.find((b) => b.getAttribute('aria-pressed') === 'true');
+    const ops: OpsAssumptions = { ...OPS };
+    const state: TcoInputs = {
+      ...PRESETS[(pressed?.dataset.preset ?? 'scaleup') as PresetKey].inputs,
+      openrouter: 'standard',
+      includeOps: true,
+      ops,
+    };
+
+    const render = () => {
+      const result = computeTco(state);
+      const fee = computeTco({ ...state, includeOps: false }).o2router.total;
+      const withOps = computeTco({ ...state, includeOps: true }).o2router.total;
+      split?.replaceChildren(
+        `O2 Router ${result.o2router.plan}: `,
+        Object.assign(document.createElement('b'), { textContent: `${usd(fee)}/yr` }),
+        ' software fee, or ',
+        Object.assign(document.createElement('b'), { textContent: `${usd(withOps)}/yr` }),
+        ' with your infra and ops as entered.',
+      );
+      if (bars) renderCostBars(bars, costChart(state), state.includeOps);
+      governed?.replaceChildren(
+        ...result.governed.map((row) => {
+          const tr = document.createElement('tr');
+          if (row.o2router) tr.className = 'is-o2router';
+          tr.append(cell('th', row.name), cell('td', row.label), withSource(row.note, row.source, row.checked));
+          return tr;
+        }),
+      );
+      fees?.replaceChildren(
+        ...result.fees.map((row) => {
+          const tr = document.createElement('tr');
+          tr.append(cell('th', row.name), withSource(row.mechanism, row.source, row.checked), cell('td', row.arithmetic), cell('td', row.label, 'n'));
+          return tr;
+        }),
+      );
+    };
+
+    const syncInputs = () => {
+      for (const key of NUMERIC) {
+        const input = field(key);
+        if (input) input.value = String(state[key]);
+      }
+    };
+
+    presetButtons.forEach((button) => {
+      button.addEventListener('click', () => {
+        presetButtons.forEach((b) => b.setAttribute('aria-pressed', String(b === button)));
+        Object.assign(state, PRESETS[button.dataset.preset as PresetKey].inputs);
+        syncInputs();
+        render();
+      });
+    });
+
+    for (const key of NUMERIC) {
+      field(key)?.addEventListener('input', (event) => {
+        state[key] = Number((event.target as HTMLInputElement).value) || 0;
+        presetButtons.forEach((b) => b.setAttribute('aria-pressed', 'false'));
+        render();
+      });
+    }
+    for (const key of OPS_KEYS) {
+      root.querySelector<HTMLInputElement>(`[data-ops-input="${key}"]`)?.addEventListener('input', (event) => {
+        const value = Number((event.target as HTMLInputElement).value);
+        ops[key] = Number.isFinite(value) && value >= 0 ? value : OPS[key];
+        render();
+      });
+    }
+    field('openrouter')?.addEventListener('change', (event) => {
+      state.openrouter = (event.target as HTMLSelectElement).value as OpenRouterCredits;
+      render();
+    });
+    field('includeOps')?.addEventListener('change', (event) => {
+      state.includeOps = (event.target as HTMLInputElement).checked;
+      render();
+    });
+  });
+</script>
+
+<style>
+  .ops {
+    display: grid;
+    gap: 12px;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .tco-head {
+    margin: 24px 0 0;
+    font-size: 1rem;
+    font-weight: 500;
+  }
+
+  .fees summary {
+    display: flex;
+    align-items: center;
+    min-height: 44px;
+    color: var(--ink);
+    font-size: 0.875rem;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .fees {
+    display: grid;
+    gap: 12px;
+  }
+
+  .ops legend {
+    padding: 0;
+    margin-bottom: 12px;
+    color: var(--ink);
+    font-size: 0.875rem;
+    font-weight: 500;
+  }
+</style>

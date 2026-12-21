@@ -1,0 +1,47 @@
+O2 Router Source-Available License
+
+This license applies to the original O2 Router code and documentation. The
+copyright holders grant you permission to read, copy, modify, build and run
+that material for yourself or your organization under the following terms.
+You may embed the gateway in your own Go services. Keep this license and
+copyright notices with your copies. These terms also apply to modified
+copies. You may redistribute the source or binaries, including modified
+versions, under these terms. Identify your changes and include this license
+and the applicable third-party notices. Recipients are responsible for
+their own production use.
+
+Production use
+
+You may run one production gateway process in total at no charge. To run
+more, obtain a paid agreement covering your production clusters and declare
+the replica ceiling for each cluster. A cluster is the set of gateway
+processes serving one production environment. Count processes even when
+cluster mode is off. Two production environments with one gateway each
+require a paid agreement covering both.
+
+Declare the maximum number of gateway processes each cluster can run,
+including autoscaling, and confirm it annually. If a paid cluster exceeds
+its declared ceiling, move to the appropriate tier at renewal without an
+overage penalty. Your agreement sets the price and support terms.
+
+Dashboard processes, development, testing, staging, CI and passive disaster
+recovery do not count. A standby starts counting when it serves production
+traffic. A separate evaluation agreement can authorize additional replicas
+for its stated term.
+
+Compliance relies on your declaration. There is no license key, licensing
+telemetry or software limit on replica count. Payment is required even
+when the software does not check.
+
+Third-party material
+
+Bifrost and other third-party components remain under their own licenses.
+These terms do not restrict rights granted by those licenses. See the
+notices included with the distribution.
+
+Warranty
+
+To the extent permitted by law, the software is provided as is, without
+warranties of any kind. The copyright holders are not liable for damages
+arising from its use. A separate written agreement with the copyright
+holders takes precedence where it conflicts with these terms.

@@ -1,0 +1,197 @@
+version: '3'
+
+# Each subsystem owns a Taskfile (task --list shows them by namespace). The
+# tasks below are repository-wide checks plus short aliases into them.
+includes:
+  gateway:
+    taskfile: ./gateway/Taskfile.yml
+    dir: .
+  dashboard:
+    taskfile: ./dashboard/Taskfile.yml
+    dir: .
+  plugins:
+    taskfile: ./plugins/Taskfile.yml
+    dir: .
+  profile:
+    taskfile: ./profiles/Taskfile.yml
+    dir: .
+  dev:
+    taskfile: ./dev/Taskfile.yml
+    dir: .
+  site:
+    taskfile: ./site/Taskfile.yml
+    dir: ./site
+  chart:
+    taskfile: ./charts/Taskfile.yml
+    dir: .
+
+vars:
+  GOLANGCI_LINT:
+    sh: |
+      gopath_bin="$(go env GOPATH)/bin/golangci-lint"
+      if [ -x "$gopath_bin" ]; then echo "$gopath_bin"; else echo "golangci-lint"; fi
+
+tasks:
+  default:
+    cmds:
+      - task --list
+    silent: true
+
+  test:
+    desc: Run Go tests with -race in random order across the O2 Router module
+    cmds:
+      - go test -race -shuffle=on -count=1 ./...
+
+  e2e:
+    desc: Check the gateway and dashboard runtime images on an isolated Compose network
+    cmds:
+      - bash testkit/e2e/compose/run.sh
+
+  vet:
+    desc: Run go vet across the O2 Router module
+    cmds:
+      - go vet ./...
+
+  bench:
+    desc: Run microbenchmarks for the edge middleware and hot-path plugins
+    cmds:
+      - task: gateway:bench
+      - task: plugins:bench
+
+  bench:load:
+    desc: Compare local gateway profiles and tracing; exercise admission, spool replay and replica loss
+    cmds:
+      - task: dev:bench-load
+
+  lint:
+    desc: Run golangci-lint across the O2 Router module
+    cmds:
+      - '{{.GOLANGCI_LINT}} run ./...'
+
+  fmt:
+    desc: Format Go code with golangci-lint formatters
+    cmds:
+      - '{{.GOLANGCI_LINT}} fmt ./...'
+
+  bifrost:dev:
+    desc: Pin Bifrost modules and dashboard to upstream dev or a reviewed BIFROST_COMMIT (ADR-0030)
+    cmds:
+      - |
+        set -eu
+        sha=${BIFROST_COMMIT:-$(git ls-remote https://github.com/maximhq/bifrost.git refs/heads/dev | cut -f1)}
+        if ! [ "${#sha}" = 40 ] || ! printf '%s\n' "$sha" | grep -Eq '^[0-9a-f]+$'; then
+          echo "expected a full Bifrost commit SHA" >&2
+          exit 1
+        fi
+        mkdir -p .tmp
+        scratch=$(mktemp -d .tmp/bifrost-pin.XXXXXX)
+        trap 'rm -rf "$scratch"' EXIT
+        cp go.mod go.sum "$scratch/"
+        modules=$(go list -modfile="$scratch/go.mod" -m all)
+        for mod in $(printf '%s\n' "$modules" | grep -o '^github.com/maximhq/bifrost/[^ ]*'); do
+          # The module proxy can 404 a commit for a minute or two until it has indexed it.
+          for try in 1 2 3 4 5 6 7 8 9 10; do
+            out=$(go list -modfile="$scratch/go.mod" -m "$mod@$sha" 2>/dev/null) && break
+            [ "$try" -lt 10 ] || { go list -modfile="$scratch/go.mod" -m "$mod@$sha"; exit 1; }
+            sleep 15
+          done
+          go mod edit -modfile="$scratch/go.mod" -require="${out% *}@${out#* }"
+        done
+        go mod tidy -modfile="$scratch/go.mod"
+        go mod verify -modfile="$scratch/go.mod"
+        transport=$(go list -modfile="$scratch/go.mod" -m github.com/maximhq/bifrost/transports/v2)
+        ver=${transport#* }
+        printf '{\n  "repo": "https://github.com/maximhq/bifrost.git",\n  "module": "github.com/maximhq/bifrost/transports/v2",\n  "version": "%s",\n  "commit": "%s"\n}\n' "$ver" "$sha" > "$scratch/upstream.json"
+        mv "$scratch/go.mod" "$scratch/go.sum" .
+        mv "$scratch/upstream.json" dashboard/web/upstream.json
+        echo "Bifrost dev $sha ($ver)"
+
+  ui:
+    desc: Build the dashboard bundle (alias for dashboard:web)
+    cmds:
+      - task: dashboard:web
+
+  build:
+    desc: Build the headless o2router gateway and the o2router-ui dashboard server into .tmp/
+    cmds:
+      - task: gateway:build
+      - task: dashboard:build
+
+  bake:
+    desc: Run every test, lint, workflow and security check build in docker-bake.hcl (the check group)
+    cmds:
+      - docker buildx bake -f docker-bake.hcl check {{.CLI_ARGS}}
+
+  bake:images:
+    desc: Build the api, ui, mock-upstream and site runtime images from docker-bake.hcl
+    cmds:
+      - docker buildx bake -f docker-bake.hcl images {{.CLI_ARGS}}
+
+  bake:prune:
+    desc: Shrink the local BuildKit cache to at most KEEP (default 20gb), oldest entries first
+    vars:
+      KEEP: '{{.KEEP | default "20gb"}}'
+    cmds:
+      - docker buildx prune --force --max-used-space {{.KEEP}}
+
+  workflows:
+    desc: Run actionlint, zizmor, shellcheck, the Markdown link check and the base image pin check
+    cmds:
+      - docker buildx bake -f docker-bake.hcl workflows
+
+  security:
+    desc: Run govulncheck, betterleaks and trivy on the module, the repository and the runtime images
+    cmds:
+      - docker buildx bake -f docker-bake.hcl security {{.CLI_ARGS}}
+
+  dev:
+    desc: Start the dev compose stack with hot-reload watch (alias for dev:up)
+    cmds:
+      - task: dev:up
+
+  down:
+    desc: Stop and clean the dev compose stack (alias for dev:down)
+    cmds:
+      - task: dev:down
+
+  urls:
+    desc: Print local dev endpoints and credentials (alias for dev:urls)
+    cmds:
+      - task: dev:urls
+
+  ci:
+    desc: Run all local CI checks (host test, vet, lint, ui, build, then the bake check group)
+    cmds:
+      - task: test
+      - task: vet
+      - task: lint
+      - task: ui
+      - task: build
+      - task: bake
+
+  act:
+    desc: Run GitHub Actions CI (.github/workflows/ci.yml) locally in Docker via nektos/act
+    vars:
+      WORKFLOW: '{{.WORKFLOW | default ".github/workflows/ci.yml"}}'
+      EVENT: '{{.EVENT | default "pull_request"}}'
+      ACT_ARCH:
+        sh: |
+          case "$(uname -m)" in
+            arm64|aarch64) echo "linux/arm64" ;;
+            *) echo "linux/amd64" ;;
+          esac
+    preconditions:
+      - sh: command -v act >/dev/null 2>&1
+        msg: 'act is required (install with: brew install act)'
+      - sh: docker info >/dev/null 2>&1
+        msg: 'Docker daemon must be running to run `task act`'
+    cmds:
+      - silent: true
+        cmd: |
+          # Never inherit the host's gh auth token into local workflow containers.
+          # Supply GITHUB_TOKEN explicitly only when running trusted workflows that need it.
+          if [ -n "${GITHUB_TOKEN:-}" ]; then
+            act "{{.EVENT}}" -W "{{.WORKFLOW}}" --container-architecture "{{.ACT_ARCH}}" -s GITHUB_TOKEN {{.CLI_ARGS}}
+          else
+            act "{{.EVENT}}" -W "{{.WORKFLOW}}" --container-architecture "{{.ACT_ARCH}}" {{.CLI_ARGS}}
+          fi

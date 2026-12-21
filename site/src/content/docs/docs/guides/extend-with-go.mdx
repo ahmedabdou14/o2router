@@ -1,0 +1,178 @@
+---
+title: Add public routes and Go plugins
+description: Compile your own plugin into a custom O2 Router gateway binary with plugin.Factory and gateway.Main.
+---
+
+For a [separate Go module](/docs/guides/configure-with-go/#set-up-a-separate-go-module), import `github.com/ahmedabdou14/o2router`. Pass a compiled plugin instance to `o2router.WithPlugin` or register a `plugin.Factory` with `gateway.Main` to enable and configure the plugin in `o2router.yaml`.
+
+This guide follows `examples/custom-image/main.go`, which wires selected built-in factories plus a custom `custom_tagger` plugin. If you only need to configure a built-in control, use its [recipe](/docs/plugins/) or [set its policy in Go](/docs/guides/configure-with-go/).
+
+## Add or replace a public endpoint
+
+Pass a handler to `o2router.New`. Use `WithRoute` to claim an unused public method and literal path. Use `WithRouteOverride` only for an existing native HTTP inference route, such as `GET /v1/models` or `POST /v1/chat/completions`.
+
+The method and path must match exactly. Bootstrap rejects the WebSocket upgrade at `GET /v1/responses`, MCP and endpoints with dedicated authentication. Replacing those handlers would lose their protocol or sign-in checks.
+
+```go
+package main
+
+import (
+    "context"
+    "log"
+
+    "github.com/ahmedabdou14/o2router"
+    "github.com/valyala/fasthttp"
+)
+
+func main() {
+    ctx := context.Background()
+    gw, err := o2router.New(ctx,
+        o2router.WithRoute("GET", "/build", func(c *fasthttp.RequestCtx) {
+            c.SetBodyString("development")
+        }),
+    )
+    if err != nil {
+        log.Fatal(err)
+    }
+    if err := gw.Run(ctx); err != nil {
+        log.Fatal(err)
+    }
+}
+```
+
+In allowlist mode, include `GET /build` under `edge.extra_routes`. The admin port never serves this route. A replacement takes over the entire handler. Request checks still apply, but a handler that makes model calls must use Bifrost's client with the request context for model authorization, limits and usage. A direct provider call skips those hooks.
+
+For streaming handlers, keep the request context alive until the stream ends. When embedding the gateway, [drain open streams before closing it](/docs/guides/configure-with-go/#choose-who-owns-shutdown).
+
+## Why compile-time plugins
+
+- **No `.so` loading.** Go plugins loaded as shared objects must match the host's Go version, module versions, and build flags exactly, and fail at runtime when they drift. A compiled-in plugin fails at build time instead.
+- **One artifact.** The binary you test with `go test -race` is the binary you ship, with no plugin directory to mount.
+- **Typed configuration.** `deps.DecodeSection` decodes your section strictly, so a typo in `o2router.yaml` fails startup.
+
+## The contract
+
+`plugin` is the only O2 Router package a plugin imports.
+
+| Type | Purpose |
+| --- | --- |
+| `plugin.Factory` | `Name` (the key under `plugins:`), `Placement` and `Order` (where the plugin runs), and `New`, which builds the plugin from its raw config section |
+| `plugin.Deps` | Runtime dependencies passed to `New`: `Logger` (`*slog.Logger`), `Meter` (OpenTelemetry), `Status` (`*StatusRegistry`), and `Egress` (the process outbound HTTP policy) |
+| `Deps.DecodeSection` | Strictly decodes the raw section into your config struct after resolving whole-value `env.VAR` references, each exactly once. Keys are case-sensitive, and a `time.Duration` field takes `"30s"` style strings or integer nanoseconds |
+| `plugin.StatusRegistry` | `Register(name, fn)` adds a secret-free snapshot to `GET /api/o2router/status` |
+| `plugin.Drainer` | Optional `EndRequests(ctx) (int, error)` so the gateway can settle open requests if `drain_timeout` expires. Drainers run in parallel and share one settle deadline |
+
+`New` returns a Bifrost `schemas.BasePlugin`. Implement the hook interfaces you need, such as `schemas.LLMPlugin` for `PreLLMHook` and `PostLLMHook`.
+
+## 1. Write the plugin
+
+```go
+type taggerConfig struct {
+	Enabled     bool   `json:"enabled,omitempty"`
+	Environment string `json:"environment,omitempty"`
+}
+
+type taggerPlugin struct {
+	env string
+	log *slog.Logger
+}
+
+var _ schemas.LLMPlugin = (*taggerPlugin)(nil)
+
+func (p *taggerPlugin) GetName() string { return "custom.tagger" }
+func (p *taggerPlugin) Cleanup() error  { return nil }
+
+func (p *taggerPlugin) PreRequestHook(_ *schemas.BifrostContext, _ *schemas.BifrostRequest) error {
+	return nil
+}
+
+func (p *taggerPlugin) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	if req != nil {
+		provider, model, _ := req.GetRequestFields()
+		p.log.Debug("custom tagger observed request", "environment", p.env, "provider", provider, "model", model)
+	}
+	return req, nil, nil
+}
+
+func (p *taggerPlugin) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	return resp, bifrostErr, nil
+}
+```
+
+Never log prompts, PII, tokens, or key secrets from a plugin.
+
+## 2. Register a factory
+
+```go
+func taggerFactory() plugin.Factory {
+	return plugin.Factory{
+		Name:      "custom_tagger",
+		Placement: schemas.PluginPlacementPostBuiltin,
+		Order:     100,
+		New: func(_ context.Context, raw any, deps plugin.Deps) (schemas.BasePlugin, error) {
+			var cfg taggerConfig
+			if err := deps.DecodeSection(raw, &cfg); err != nil {
+				return nil, fmt.Errorf("custom_tagger config: %w", err)
+			}
+			if cfg.Environment == "" {
+				cfg.Environment = "production"
+			}
+			p := &taggerPlugin{env: cfg.Environment, log: deps.Logger}
+			deps.Status.Register("custom_tagger", func() any {
+				return map[string]any{"enabled": true, "environment": p.env}
+			})
+			return p, nil
+		},
+	}
+}
+```
+
+Pick `Placement` and `Order` against the [plugin execution order](/docs/architecture/#plugin-execution-order). `PostBuiltin` at `100` runs after governance and `cachesalt`, and before `usage`.
+
+## 3. Build the binary with `gateway.Main`
+
+```go
+func main() {
+	err := gateway.Main(
+		context.Background(),
+		scrub.Factory(),
+		jwtauth.Factory(),
+		limits.Factory(),
+		routing.Factory(),
+		pii.Factory(),
+		usage.Factory(),
+		taggerFactory(),
+	)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
+		_, _ = fmt.Fprintf(os.Stderr, "custom-o2router: %v\n", err)
+		os.Exit(1)
+	}
+}
+```
+
+`gateway.Main` accepts the same flags and environment variables as `cmd/o2router` (see [Quickstart](/docs/quickstart/#cli-flags-and-environment-variables)) and instantiates only the factories whose section is enabled.
+
+## 4. Enable it in `o2router.yaml`
+
+```yaml
+plugins:
+  custom_tagger:
+    enabled: true
+    environment: staging
+```
+
+Then build and run it:
+
+```bash
+go build -o custom-o2router ./examples/custom-image
+./custom-o2router -app-dir ./data -o2router-config ./o2router.yaml
+```
+
+`examples/custom-image/Dockerfile` builds the same program into a container image.
+
+## Testing
+
+Unit test the plugin directly with a fake `plugin.Deps` (a discard logger and `plugin.NewStatusRegistry()`). Hold any clock, HTTP client, or store as a constructor argument so tests stay deterministic, and run `go test -race`.

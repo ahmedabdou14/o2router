@@ -1,0 +1,3 @@
+{{- if and .Values.dashboard.enabled .Values.dashboard.ingress.enabled }}
+{{- include "o2router.ingress" (dict "ctx" . "ingress" .Values.dashboard.ingress "name" (include "o2router.dashboard.fullname" .) "component" "dashboard") }}
+{{- end }}

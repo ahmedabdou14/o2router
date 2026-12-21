@@ -1,0 +1,6 @@
+{
+  "client": {
+    "enable_logging": true,
+    "disable_content_logging": true
+  }
+}

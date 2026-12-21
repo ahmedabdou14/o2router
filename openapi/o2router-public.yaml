@@ -1,0 +1,1832 @@
+openapi: "3.1.0"
+info:
+  title: O2 Router API
+  version: "2.0.0"
+  summary: Public inference, MCP, and health HTTP contract.
+  description: |
+    Caller-facing HTTP contract for OpenAI-compatible inference, Anthropic
+    Messages, optional speech and image routes, MCP JSON-RPC, and health
+    probes on the public gateway listener. Management routes live on the
+    separate opt-in admin listener and are not part of this contract.
+
+    New to the API? Read the [API Guide](/docs/guides/using-the-api/) for SDK
+    base URLs, authentication and scopes, model selection, streaming, error
+    checks, and spec downloads, or follow the [Quickstart](/docs/quickstart/)
+    to send a first request.
+
+    Inference, Anthropic, audio, image, and MCP routes accept a credential in
+    the Authorization header as Bearer, or in the x-api-key header. The
+    liveness and health probes do not require a credential.
+servers:
+  - url: /
+    description: Gateway origin that serves this contract. The curl samples read it from O2ROUTER_API_URL and the API key from O2ROUTER_API_KEY.
+tags:
+  - name: Inference
+    description: Token inference routes in the inference group.
+  - name: Anthropic
+    description: Anthropic-compatible routes in the anthropic group.
+  - name: Audio
+    description: Opt-in audio group. Not served by the inference group alone.
+  - name: Images
+    description: Opt-in images group. Not served by the inference group alone.
+  - name: MCP
+    description: MCP JSON-RPC over streamable HTTP.
+  - name: Health
+    description: Process probes.
+security:
+  - bearerAuth: []
+  - apiKeyAuth: []
+paths:
+  /v1/chat/completions:
+    post:
+      operationId: createChatCompletion
+      x-codeSamples:
+        - lang: shell
+          label: curl
+          source: |
+            curl -sS -X POST "${O2ROUTER_API_URL}/v1/chat/completions" \
+              -H "Authorization: Bearer ${O2ROUTER_API_KEY}" \
+              -H "Content-Type: application/json" \
+              -d '{
+                "model": "openai/gpt-4o-mini",
+                "messages": [
+                  {"role": "user", "content": "Summarize the deployment status in one sentence."}
+                ],
+                "max_completion_tokens": 128
+              }'
+      tags: [Inference]
+      x-o2router-route-group: inference
+      summary: Create a chat completion.
+      description: |
+        OpenAI-compatible chat completion. Set stream to true for a
+        text/event-stream of chunk objects. Each event data field is a JSON
+        object. The stream ends when an event data field is [DONE].
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChatCompletionRequest"
+      responses:
+        "200":
+          description: Chat completion object, or a stream of chunk objects.
+          headers:
+            x-o2router-pii-masked:
+              $ref: "#/components/headers/PIIMasked"
+            x-o2router-guardrail-flag:
+              $ref: "#/components/headers/GuardrailFlag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChatCompletion"
+            text/event-stream:
+              schema:
+                type: string
+                description: Server-sent events whose data fields are ChatCompletionChunk JSON objects, ending with [DONE].
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          $ref: "#/components/responses/ReadableHistoryRequired"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /v1/o2router/compact:
+    post:
+      operationId: compactReadableHistory
+      x-codeSamples:
+        - lang: shell
+          label: curl
+          source: |
+            curl -sS -X POST "${O2ROUTER_API_URL}/v1/o2router/compact" \
+              -H "Authorization: Bearer ${O2ROUTER_API_KEY}" \
+              -H "Content-Type: application/json" \
+              -d '{
+                "model": "openai/gpt-4o-mini",
+                "messages": [
+                  {"role": "user", "content": "Record the project constraints."},
+                  {"role": "assistant", "content": "The project has two dependencies."},
+                  {"role": "user", "content": "Continue from those constraints."}
+                ]
+              }'
+      tags: [Inference]
+      x-o2router-route-group: inference
+      summary: Compact readable chat history into portable model context.
+      description: |
+        Available when the compaction plugin is enabled. Returns replacement
+        Chat Completions messages without storing a conversation. Use the
+        returned messages in place of the old history. Native provider
+        checkpoints and stored-response handles are not supported here.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [model, messages]
+              properties:
+                model:
+                  type: string
+                  description: Configured destination in provider/model form.
+                messages:
+                  type: array
+                  minItems: 1
+                  maxItems: 2048
+                  items:
+                    $ref: "#/components/schemas/ChatMessage"
+                  description: Text messages with complete tool exchanges except at the live end. Media and provider-specific items are not accepted.
+                tools:
+                  type: array
+                  items:
+                    type: object
+                  description: Tool definitions on the next inference request, counted for the budget only.
+                response_format:
+                  type: object
+                  description: Response format on the next inference request, counted for the budget only.
+      responses:
+        "200":
+          description: The original or shortened model context, ready to replay.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [model, messages, input_bytes, compacted]
+                properties:
+                  model:
+                    type: string
+                  messages:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ChatMessage"
+                  input_bytes:
+                    type: integer
+                    description: JSON byte size including the supplied options. Not a token count.
+                  compacted:
+                    type: boolean
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "402":
+          description: The caller has exhausted their spend budget for the summarizer.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "502":
+          description: The summarizer failed to produce a usable shorter history.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /v1/completions:
+    post:
+      operationId: createCompletion
+      x-codeSamples:
+        - lang: shell
+          label: curl
+          source: |
+            curl -sS -X POST "${O2ROUTER_API_URL}/v1/completions" \
+              -H "Authorization: Bearer ${O2ROUTER_API_KEY}" \
+              -H "Content-Type: application/json" \
+              -d '{
+                "model": "openai/gpt-4o-mini",
+                "prompt": "O2 Router gateway status:",
+                "max_tokens": 64
+              }'
+      tags: [Inference]
+      x-o2router-route-group: inference
+      summary: Create a text completion.
+      description: |
+        OpenAI-compatible text completion. Set stream to true for a
+        text/event-stream of chunk objects ending with [DONE].
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CompletionRequest"
+      responses:
+        "200":
+          description: Text completion object, or a stream of chunk objects.
+          headers:
+            x-o2router-pii-masked:
+              $ref: "#/components/headers/PIIMasked"
+            x-o2router-guardrail-flag:
+              $ref: "#/components/headers/GuardrailFlag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Completion"
+            text/event-stream:
+              schema:
+                type: string
+                description: Server-sent events whose data fields are CompletionChunk JSON objects, ending with [DONE].
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /v1/responses:
+    post:
+      operationId: createResponse
+      x-codeSamples:
+        - lang: shell
+          label: curl
+          source: |
+            curl -sS -X POST "${O2ROUTER_API_URL}/v1/responses" \
+              -H "Authorization: Bearer ${O2ROUTER_API_KEY}" \
+              -H "Content-Type: application/json" \
+              -d '{
+                "model": "openai/gpt-4o-mini",
+                "input": "List three checks for a zero-data-retention rollout.",
+                "max_output_tokens": 128
+              }'
+      tags: [Inference]
+      x-o2router-route-group: inference
+      summary: Create a model response.
+      description: |
+        OpenAI-compatible responses call. Set stream to true for a
+        text/event-stream of response events.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResponsesRequest"
+      responses:
+        "200":
+          description: Response object, or a stream of response events.
+          headers:
+            x-o2router-pii-masked:
+              $ref: "#/components/headers/PIIMasked"
+            x-o2router-guardrail-flag:
+              $ref: "#/components/headers/GuardrailFlag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResponsesResult"
+            text/event-stream:
+              schema:
+                type: string
+                description: Server-sent events whose data fields are JSON response events.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          $ref: "#/components/responses/ReadableHistoryRequired"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /v1/embeddings:
+    post:
+      operationId: createEmbedding
+      x-codeSamples:
+        - lang: shell
+          label: curl
+          source: |
+            curl -sS -X POST "${O2ROUTER_API_URL}/v1/embeddings" \
+              -H "Authorization: Bearer ${O2ROUTER_API_KEY}" \
+              -H "Content-Type: application/json" \
+              -d '{
+                "model": "openai/text-embedding-3-small",
+                "input": "Self-hosted AI gateway for regulated workloads."
+              }'
+      tags: [Inference]
+      x-o2router-route-group: inference
+      summary: Create embeddings.
+      description: Embeds text or token arrays for one model.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EmbeddingRequest"
+      responses:
+        "200":
+          description: Embedding vectors for the input.
+          headers:
+            x-o2router-pii-masked:
+              $ref: "#/components/headers/PIIMasked"
+            x-o2router-guardrail-flag:
+              $ref: "#/components/headers/GuardrailFlag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EmbeddingList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /v1/rerank:
+    post:
+      operationId: createRerank
+      x-codeSamples:
+        - lang: shell
+          label: curl
+          source: |
+            curl -sS -X POST "${O2ROUTER_API_URL}/v1/rerank" \
+              -H "Authorization: Bearer ${O2ROUTER_API_KEY}" \
+              -H "Content-Type: application/json" \
+              -d '{
+                "model": "cohere/rerank-v3.5",
+                "query": "How do I check gateway liveness?",
+                "documents": [
+                  "GET /livez returns plain text ok without credentials.",
+                  "POST /v1/embeddings creates vector embeddings."
+                ],
+                "top_n": 2
+              }'
+      tags: [Inference]
+      x-o2router-route-group: inference
+      summary: Rerank documents.
+      description: Orders documents by relevance to a query for one model.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RerankRequest"
+      responses:
+        "200":
+          description: Documents ordered by relevance score.
+          headers:
+            x-o2router-pii-masked:
+              $ref: "#/components/headers/PIIMasked"
+            x-o2router-guardrail-flag:
+              $ref: "#/components/headers/GuardrailFlag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RerankResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /v1/models:
+    get:
+      operationId: listModels
+      x-codeSamples:
+        - lang: shell
+          label: curl
+          source: |
+            curl -sS "${O2ROUTER_API_URL}/v1/models" \
+              -H "Authorization: Bearer ${O2ROUTER_API_KEY}"
+      tags: [Inference]
+      x-o2router-route-group: inference
+      summary: List models.
+      description: Lists model ids the caller can use.
+      responses:
+        "200":
+          description: Model list.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ModelList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /anthropic/v1/messages:
+    post:
+      operationId: createAnthropicMessage
+      x-codeSamples:
+        - lang: shell
+          label: curl
+          source: |
+            curl -sS -X POST "${O2ROUTER_API_URL}/anthropic/v1/messages" \
+              -H "x-api-key: ${O2ROUTER_API_KEY}" \
+              -H "Content-Type: application/json" \
+              -d '{
+                "model": "anthropic/claude-3-5-haiku",
+                "max_tokens": 256,
+                "messages": [
+                  {"role": "user", "content": "Say hello in one sentence."}
+                ]
+              }'
+      tags: [Anthropic]
+      x-o2router-route-group: anthropic
+      summary: Create a message.
+      description: |
+        Anthropic-compatible messages call. Set stream to true for
+        server-sent events.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AnthropicMessageRequest"
+      responses:
+        "200":
+          description: Assistant message, or a stream of message events.
+          headers:
+            x-o2router-pii-masked:
+              $ref: "#/components/headers/PIIMasked"
+            x-o2router-guardrail-flag:
+              $ref: "#/components/headers/GuardrailFlag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnthropicMessage"
+            text/event-stream:
+              schema:
+                type: string
+                description: Server-sent events for an Anthropic-compatible message stream.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /anthropic/v1/messages/count_tokens:
+    post:
+      operationId: countAnthropicTokens
+      x-codeSamples:
+        - lang: shell
+          label: curl
+          source: |
+            curl -sS -X POST "${O2ROUTER_API_URL}/anthropic/v1/messages/count_tokens" \
+              -H "x-api-key: ${O2ROUTER_API_KEY}" \
+              -H "Content-Type: application/json" \
+              -d '{
+                "model": "anthropic/claude-3-5-haiku",
+                "messages": [
+                  {"role": "user", "content": "Count the input tokens in this message."}
+                ]
+              }'
+      tags: [Anthropic]
+      x-o2router-route-group: anthropic
+      summary: Count input tokens.
+      description: Counts input tokens for an Anthropic-compatible messages payload.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AnthropicCountRequest"
+      responses:
+        "200":
+          description: Input token count.
+          headers:
+            x-o2router-pii-masked:
+              $ref: "#/components/headers/PIIMasked"
+            x-o2router-guardrail-flag:
+              $ref: "#/components/headers/GuardrailFlag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnthropicCountResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /anthropic/v1/models:
+    get:
+      operationId: listAnthropicModels
+      x-codeSamples:
+        - lang: shell
+          label: curl
+          source: |
+            curl -sS "${O2ROUTER_API_URL}/anthropic/v1/models" \
+              -H "x-api-key: ${O2ROUTER_API_KEY}"
+      tags: [Anthropic]
+      x-o2router-route-group: anthropic
+      summary: List Anthropic-compatible models.
+      description: Lists model ids for the Anthropic-compatible API.
+      responses:
+        "200":
+          description: Model list.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnthropicModelList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /v1/audio/speech:
+    post:
+      operationId: createSpeech
+      x-codeSamples:
+        - lang: shell
+          label: curl
+          source: |
+            curl -sS -X POST "${O2ROUTER_API_URL}/v1/audio/speech" \
+              -H "Authorization: Bearer ${O2ROUTER_API_KEY}" \
+              -H "Content-Type: application/json" \
+              -o speech.mp3 \
+              -d '{
+                "model": "openai/tts-1",
+                "input": "Gateway health check passed.",
+                "voice": "alloy",
+                "response_format": "mp3"
+              }'
+      tags: [Audio]
+      x-o2router-route-group: audio
+      summary: Synthesize speech.
+      description: |
+        Synthesizes speech audio for the given text. Opt-in audio group.
+        A deployment that enables only the inference group does not serve this route.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SpeechRequest"
+      responses:
+        "200":
+          description: Encoded audio bytes in the requested format.
+          content:
+            audio/mpeg:
+              schema:
+                type: string
+                format: binary
+            audio/wav:
+              schema:
+                type: string
+                format: binary
+            audio/flac:
+              schema:
+                type: string
+                format: binary
+            audio/opus:
+              schema:
+                type: string
+                format: binary
+            audio/aac:
+              schema:
+                type: string
+                format: binary
+            audio/pcm:
+              schema:
+                type: string
+                format: binary
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /v1/audio/transcriptions:
+    post:
+      operationId: createTranscription
+      x-codeSamples:
+        - lang: shell
+          label: curl
+          source: |
+            curl -sS -X POST "${O2ROUTER_API_URL}/v1/audio/transcriptions" \
+              -H "Authorization: Bearer ${O2ROUTER_API_KEY}" \
+              -F "model=openai/whisper-1" \
+              -F "file=@./sample.wav" \
+              -F "response_format=json"
+      tags: [Audio]
+      x-o2router-route-group: audio
+      summary: Transcribe audio.
+      description: |
+        Transcribes an audio file. Opt-in audio group. The request is
+        multipart form data. A deployment that enables only the inference
+        group does not serve this route.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: "#/components/schemas/TranscriptionRequest"
+      responses:
+        "200":
+          description: Transcript as JSON or plain text.
+          headers:
+            x-o2router-pii-masked:
+              $ref: "#/components/headers/PIIMasked"
+            x-o2router-guardrail-flag:
+              $ref: "#/components/headers/GuardrailFlag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TranscriptionResult"
+            text/plain:
+              schema:
+                type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /v1/images/generations:
+    post:
+      operationId: createImage
+      x-codeSamples:
+        - lang: shell
+          label: curl
+          source: |
+            curl -sS -X POST "${O2ROUTER_API_URL}/v1/images/generations" \
+              -H "Authorization: Bearer ${O2ROUTER_API_KEY}" \
+              -H "Content-Type: application/json" \
+              -d '{
+                "model": "openai/gpt-image-1",
+                "prompt": "Minimalist geometric server rack icon on a neutral background",
+                "size": "1024x1024",
+                "response_format": "b64_json"
+              }'
+      tags: [Images]
+      x-o2router-route-group: images
+      summary: Generate images.
+      description: |
+        Generates images from a text prompt. Opt-in images group.
+        A deployment that enables only the inference group does not serve this route.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ImageRequest"
+      responses:
+        "200":
+          description: Generated image URLs or base64 payloads.
+          headers:
+            x-o2router-pii-masked:
+              $ref: "#/components/headers/PIIMasked"
+            x-o2router-guardrail-flag:
+              $ref: "#/components/headers/GuardrailFlag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImageResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /mcp:
+    post:
+      operationId: callMcp
+      x-codeSamples:
+        - lang: shell
+          label: curl
+          source: |
+            curl -sS -X POST "${O2ROUTER_API_URL}/mcp" \
+              -H "Authorization: Bearer ${O2ROUTER_API_KEY}" \
+              -H "Content-Type: application/json" \
+              -d '{
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {}
+              }'
+      tags: [MCP]
+      x-o2router-route-group: mcp
+      summary: Call MCP over streamable HTTP.
+      description: |
+        Streamable HTTP endpoint for MCP JSON-RPC 2.0. Send one JSON-RPC
+        request object, or a batch array. A successful response is either a
+        JSON-RPC object or a text/event-stream of JSON-RPC messages.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/JsonRpcBatchOrRequest"
+      responses:
+        "200":
+          description: JSON-RPC result, or a stream of JSON-RPC messages.
+          headers:
+            x-o2router-pii-masked:
+              $ref: "#/components/headers/PIIMasked"
+            x-o2router-guardrail-flag:
+              $ref: "#/components/headers/GuardrailFlag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JsonRpcBatchOrResponse"
+            text/event-stream:
+              schema:
+                type: string
+                description: Server-sent events whose data fields are JSON-RPC messages.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /livez:
+    get:
+      operationId: getLivez
+      x-codeSamples:
+        - lang: shell
+          label: curl
+          source: |
+            curl -sS "${O2ROUTER_API_URL}/livez"
+      tags: [Health]
+      x-o2router-route-group: health
+      security: []
+      summary: Liveness probe.
+      description: |
+        Returns the plain text ok when the process is up. No caller
+        credential is required, and the probe does not run inference.
+      responses:
+        "200":
+          description: Process is up.
+          content:
+            text/plain:
+              schema:
+                type: string
+                const: ok
+  /health:
+    get:
+      operationId: getHealth
+      x-codeSamples:
+        - lang: shell
+          label: curl
+          source: |
+            curl -sS "${O2ROUTER_API_URL}/health"
+      tags: [Health]
+      x-o2router-route-group: health
+      security: []
+      summary: Health probe.
+      description: |
+        Readiness probe. Returns JSON when the process can accept work.
+        No caller credential is required.
+      responses:
+        "200":
+          description: Process can accept work.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthStatus"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: API key in the Authorization header, sent as Bearer followed by the key.
+    apiKeyAuth:
+      type: apiKey
+      in: header
+      name: x-api-key
+      description: API key in the x-api-key header.
+  headers:
+    PIIMasked:
+      description: |
+        Present when personal data in the call was masked. The value lists
+        entity counts only, for example EMAIL_ADDRESS=1, and never raw values.
+      schema:
+        type: string
+    GuardrailFlag:
+      description: |
+        Present when a prompt-injection check flagged the call and the
+        gateway continued. The value is prompt_injection.
+      schema:
+        type: string
+        examples: [prompt_injection]
+    RetryAfter:
+      description: Whole seconds the caller should wait before trying the call again.
+      schema:
+        type: integer
+        minimum: 0
+  responses:
+    BadRequest:
+      description: The request is malformed, or a request policy rejected it.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Unauthorized:
+      description: The caller credential is missing or was not accepted.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Forbidden:
+      description: The caller credential was accepted, but this call is not allowed.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    NotFound:
+      description: The route or the named model is not exposed on this gateway.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    PayloadTooLarge:
+      description: The body or history is larger than the configured byte cap.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ReadableHistoryRequired:
+      description: The eligible portable fallback requires readable history instead of provider-bound state.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    TooManyRequests:
+      description: |
+        A request or token quota was exhausted, or too many calls are already
+        running. Gateway refusals use requests, tokens or in_flight as the
+        error code. An upstream provider may use a different code. When
+        present, Retry-After is the number of whole seconds to wait.
+      headers:
+        Retry-After:
+          $ref: "#/components/headers/RetryAfter"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ServiceUnavailable:
+      description: |
+        The gateway cannot complete the call right now. When Retry-After is
+        present, its value is the number of whole seconds to wait.
+      headers:
+        Retry-After:
+          $ref: "#/components/headers/RetryAfter"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+  schemas:
+    ErrorBody:
+      type: object
+      additionalProperties: true
+      required: [message]
+      properties:
+        message:
+          type: string
+          description: Caller-safe explanation.
+        type:
+          type: string
+          description: Stable error class.
+        code:
+          type: string
+          description: Stable machine-readable code.
+        param:
+          description: Request field this error refers to, when a field applies.
+          oneOf:
+            - type: string
+            - type: "null"
+    ErrorResponse:
+      type: object
+      additionalProperties: true
+      required: [error]
+      description: Standard error envelope.
+      properties:
+        error:
+          $ref: "#/components/schemas/ErrorBody"
+    ChatMessage:
+      type: object
+      additionalProperties: true
+      required: [role]
+      properties:
+        role:
+          type: string
+          enum: [system, user, assistant, tool, developer]
+        content:
+          description: Text, content parts, or null when the assistant only returns tool calls.
+          oneOf:
+            - type: string
+            - type: "null"
+            - type: array
+              items:
+                $ref: "#/components/schemas/ChatContentPart"
+        name:
+          type: string
+        tool_call_id:
+          type: string
+        tool_calls:
+          type: array
+          items:
+            $ref: "#/components/schemas/ToolCall"
+    ChatContentPart:
+      type: object
+      additionalProperties: true
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [text, image_url]
+        text:
+          type: string
+        image_url:
+          type: object
+          additionalProperties: true
+          properties:
+            url:
+              type: string
+            detail:
+              type: string
+              enum: [auto, low, high]
+    ToolCall:
+      type: object
+      additionalProperties: true
+      required: [id, type, function]
+      properties:
+        id:
+          type: string
+        type:
+          const: function
+        function:
+          type: object
+          additionalProperties: true
+          required: [name, arguments]
+          properties:
+            name:
+              type: string
+            arguments:
+              type: string
+              description: JSON object encoded as text.
+    Tool:
+      type: object
+      additionalProperties: true
+      required: [type, function]
+      properties:
+        type:
+          const: function
+        function:
+          type: object
+          additionalProperties: true
+          required: [name]
+          properties:
+            name:
+              type: string
+            description:
+              type: string
+            parameters:
+              type: object
+              additionalProperties: true
+              description: JSON Schema for the function arguments.
+    Usage:
+      type: object
+      additionalProperties: true
+      properties:
+        prompt_tokens:
+          type: integer
+        completion_tokens:
+          type: integer
+        total_tokens:
+          type: integer
+    ChatCompletionRequest:
+      type: object
+      additionalProperties: true
+      required: [model, messages]
+      properties:
+        model:
+          type: string
+          description: Model id to run.
+        messages:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/ChatMessage"
+          description: Conversation so far.
+        temperature:
+          type: number
+          description: Sampling temperature.
+        top_p:
+          type: number
+          description: Nucleus sampling cutoff.
+        max_tokens:
+          type: integer
+          minimum: 0
+          description: Upper bound on generated tokens.
+        max_completion_tokens:
+          type: integer
+          minimum: 0
+          description: Upper bound on generated tokens, including reasoning tokens when the model uses them.
+        stream:
+          type: boolean
+          default: false
+          description: When true, the response is a text/event-stream.
+        stream_options:
+          type: object
+          additionalProperties: true
+          description: Stream extras. Set include_usage to true to send a final usage object.
+        stop:
+          description: Stop sequences.
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: string
+        n:
+          type: integer
+          minimum: 1
+          description: How many choices to return.
+        user:
+          type: string
+          description: Stable caller-supplied end-user id.
+        tools:
+          type: array
+          items:
+            $ref: "#/components/schemas/Tool"
+          description: Functions the model may call.
+        tool_choice:
+          description: How the model may use tools.
+        seed:
+          type: integer
+          description: Sampling seed.
+        presence_penalty:
+          type: number
+          description: Penalty for tokens already in the prompt.
+        frequency_penalty:
+          type: number
+          description: Penalty for tokens that repeat.
+        response_format:
+          description: Requested output shape.
+    ChatCompletion:
+      type: object
+      additionalProperties: true
+      required: [id, object, created, model, choices]
+      properties:
+        id:
+          type: string
+        object:
+          const: chat.completion
+        created:
+          type: integer
+          description: Unix time in seconds.
+        model:
+          type: string
+        choices:
+          type: array
+          items:
+            $ref: "#/components/schemas/ChatChoice"
+        usage:
+          $ref: "#/components/schemas/Usage"
+    ChatChoice:
+      type: object
+      additionalProperties: true
+      required: [index, message]
+      properties:
+        index:
+          type: integer
+        message:
+          $ref: "#/components/schemas/ChatMessage"
+        finish_reason:
+          oneOf:
+            - type: string
+              enum: [stop, length, tool_calls, content_filter]
+            - type: "null"
+    ChatCompletionChunk:
+      type: object
+      additionalProperties: true
+      required: [id, object, created, model, choices]
+      properties:
+        id:
+          type: string
+        object:
+          const: chat.completion.chunk
+        created:
+          type: integer
+        model:
+          type: string
+        choices:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+            required: [index, delta]
+            properties:
+              index:
+                type: integer
+              delta:
+                $ref: "#/components/schemas/ChatMessage"
+              finish_reason:
+                oneOf:
+                  - type: string
+                  - type: "null"
+        usage:
+          $ref: "#/components/schemas/Usage"
+    CompletionRequest:
+      type: object
+      additionalProperties: true
+      required: [model, prompt]
+      properties:
+        model:
+          type: string
+        prompt:
+          description: Text or token ids to complete.
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                oneOf:
+                  - type: string
+                  - type: integer
+                  - type: array
+                    items:
+                      type: integer
+        max_tokens:
+          type: integer
+          minimum: 0
+        temperature:
+          type: number
+        stream:
+          type: boolean
+          default: false
+        stop:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: string
+        suffix:
+          type: string
+        n:
+          type: integer
+          minimum: 1
+        user:
+          type: string
+    Completion:
+      type: object
+      additionalProperties: true
+      required: [id, object, created, model, choices]
+      properties:
+        id:
+          type: string
+        object:
+          const: text_completion
+        created:
+          type: integer
+        model:
+          type: string
+        choices:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+            required: [index, text]
+            properties:
+              index:
+                type: integer
+              text:
+                type: string
+              finish_reason:
+                oneOf:
+                  - type: string
+                  - type: "null"
+        usage:
+          $ref: "#/components/schemas/Usage"
+    CompletionChunk:
+      type: object
+      additionalProperties: true
+      required: [id, object, created, model, choices]
+      properties:
+        id:
+          type: string
+        object:
+          const: text_completion
+        created:
+          type: integer
+        model:
+          type: string
+        choices:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+            properties:
+              index:
+                type: integer
+              text:
+                type: string
+              finish_reason:
+                oneOf:
+                  - type: string
+                  - type: "null"
+    ResponsesRequest:
+      type: object
+      additionalProperties: true
+      required: [model]
+      properties:
+        model:
+          type: string
+        input:
+          description: Text or a list of input items.
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: object
+                additionalProperties: true
+        instructions:
+          type: string
+        stream:
+          type: boolean
+          default: false
+        temperature:
+          type: number
+        max_output_tokens:
+          type: integer
+          minimum: 0
+        tools:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+    ResponsesResult:
+      type: object
+      additionalProperties: true
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+        status:
+          type: string
+        model:
+          type: string
+        output:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        usage:
+          type: object
+          additionalProperties: true
+    EmbeddingRequest:
+      type: object
+      additionalProperties: true
+      required: [model, input]
+      properties:
+        model:
+          type: string
+        input:
+          description: Text, a list of texts, or token id arrays.
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                oneOf:
+                  - type: string
+                  - type: integer
+                  - type: array
+                    items:
+                      type: integer
+        encoding_format:
+          type: string
+          enum: [float, base64]
+        dimensions:
+          type: integer
+          minimum: 1
+        user:
+          type: string
+    EmbeddingList:
+      type: object
+      additionalProperties: true
+      required: [object, data, model]
+      properties:
+        object:
+          const: list
+        data:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+            required: [object, index, embedding]
+            properties:
+              object:
+                const: embedding
+              index:
+                type: integer
+              embedding:
+                oneOf:
+                  - type: array
+                    items:
+                      type: number
+                  - type: string
+        model:
+          type: string
+        usage:
+          $ref: "#/components/schemas/Usage"
+    RerankRequest:
+      type: object
+      additionalProperties: true
+      required: [model, query, documents]
+      properties:
+        model:
+          type: string
+        query:
+          type: string
+        documents:
+          type: array
+          minItems: 1
+          items:
+            oneOf:
+              - type: string
+              - type: object
+                additionalProperties: true
+        top_n:
+          type: integer
+          minimum: 1
+    RerankResult:
+      type: object
+      additionalProperties: true
+      properties:
+        model:
+          type: string
+        results:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+            required: [index, relevance_score]
+            properties:
+              index:
+                type: integer
+              relevance_score:
+                type: number
+              document:
+                description: Echo of the matching document when the request asks for it.
+        usage:
+          type: object
+          additionalProperties: true
+    ModelCard:
+      type: object
+      additionalProperties: true
+      required: [id]
+      properties:
+        id:
+          type: string
+        object:
+          const: model
+        created:
+          type: integer
+        owned_by:
+          type: string
+    ModelList:
+      type: object
+      additionalProperties: true
+      description: The data array contains provider-qualified model IDs. The object discriminator is optional.
+      required: [data]
+      properties:
+        object:
+          const: list
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/ModelCard"
+    AnthropicContentBlock:
+      type: object
+      additionalProperties: true
+      required: [type]
+      properties:
+        type:
+          type: string
+        text:
+          type: string
+        id:
+          type: string
+        name:
+          type: string
+        input:
+          type: object
+          additionalProperties: true
+        thinking:
+          type: string
+    AnthropicMessageRequest:
+      type: object
+      additionalProperties: true
+      required: [model, max_tokens, messages]
+      properties:
+        model:
+          type: string
+        max_tokens:
+          type: integer
+          minimum: 1
+        messages:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            additionalProperties: true
+            required: [role, content]
+            properties:
+              role:
+                type: string
+                enum: [user, assistant]
+              content:
+                oneOf:
+                  - type: string
+                  - type: array
+                    items:
+                      $ref: "#/components/schemas/AnthropicContentBlock"
+        system:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                $ref: "#/components/schemas/AnthropicContentBlock"
+        stream:
+          type: boolean
+          default: false
+        temperature:
+          type: number
+        top_p:
+          type: number
+        top_k:
+          type: integer
+        stop_sequences:
+          type: array
+          items:
+            type: string
+        metadata:
+          type: object
+          additionalProperties: true
+        tools:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+    AnthropicUsage:
+      type: object
+      additionalProperties: true
+      properties:
+        input_tokens:
+          type: integer
+        output_tokens:
+          type: integer
+    AnthropicMessage:
+      type: object
+      additionalProperties: true
+      required: [id, type, role, content, model]
+      properties:
+        id:
+          type: string
+        type:
+          const: message
+        role:
+          const: assistant
+        content:
+          type: array
+          items:
+            $ref: "#/components/schemas/AnthropicContentBlock"
+        model:
+          type: string
+        stop_reason:
+          oneOf:
+            - type: string
+            - type: "null"
+        stop_sequence:
+          oneOf:
+            - type: string
+            - type: "null"
+        usage:
+          $ref: "#/components/schemas/AnthropicUsage"
+    AnthropicCountRequest:
+      type: object
+      additionalProperties: true
+      required: [model, messages]
+      properties:
+        model:
+          type: string
+        messages:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        system:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: object
+                additionalProperties: true
+        tools:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+    AnthropicCountResult:
+      type: object
+      additionalProperties: true
+      required: [input_tokens]
+      properties:
+        input_tokens:
+          type: integer
+    AnthropicModelList:
+      type: object
+      additionalProperties: true
+      properties:
+        data:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+            properties:
+              id:
+                type: string
+              display_name:
+                type: string
+              type:
+                type: string
+        has_more:
+          type: boolean
+        first_id:
+          type: string
+        last_id:
+          type: string
+    SpeechRequest:
+      type: object
+      additionalProperties: true
+      required: [model, input, voice]
+      properties:
+        model:
+          type: string
+        input:
+          type: string
+          description: Text to speak.
+        voice:
+          type: string
+        response_format:
+          type: string
+          enum: [mp3, opus, aac, flac, wav, pcm]
+          default: mp3
+        speed:
+          type: number
+    TranscriptionRequest:
+      type: object
+      additionalProperties: true
+      required: [file, model]
+      properties:
+        file:
+          type: string
+          format: binary
+          description: Audio file to transcribe.
+        model:
+          type: string
+        language:
+          type: string
+          description: Language of the audio, as a short code.
+        prompt:
+          type: string
+        response_format:
+          type: string
+          enum: [json, text, srt, verbose_json, vtt]
+        temperature:
+          type: number
+    TranscriptionResult:
+      type: object
+      additionalProperties: true
+      properties:
+        text:
+          type: string
+        language:
+          type: string
+        duration:
+          type: number
+        segments:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+    ImageRequest:
+      type: object
+      additionalProperties: true
+      required: [prompt]
+      properties:
+        model:
+          type: string
+        prompt:
+          type: string
+        n:
+          type: integer
+          minimum: 1
+        size:
+          type: string
+          description: Pixel size as width x height, for example 1024x1024.
+          examples: ["1024x1024"]
+        quality:
+          type: string
+        style:
+          type: string
+        response_format:
+          type: string
+          enum: [url, b64_json]
+        user:
+          type: string
+    ImageResult:
+      type: object
+      additionalProperties: true
+      required: [data]
+      properties:
+        created:
+          type: integer
+        data:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+            properties:
+              url:
+                type: string
+              b64_json:
+                type: string
+              revised_prompt:
+                type: string
+    JsonRpcRequest:
+      type: object
+      additionalProperties: true
+      required: [jsonrpc, method]
+      properties:
+        jsonrpc:
+          const: "2.0"
+        id:
+          description: Absent for a notification.
+          oneOf:
+            - type: string
+            - type: integer
+            - type: "null"
+        method:
+          type: string
+          description: MCP method name, such as initialize, tools/list, or tools/call.
+        params:
+          description: Method arguments. Object or array, per JSON-RPC.
+          oneOf:
+            - type: object
+              additionalProperties: true
+            - type: array
+              items: {}
+    JsonRpcError:
+      type: object
+      additionalProperties: true
+      required: [code, message]
+      properties:
+        code:
+          type: integer
+        message:
+          type: string
+        data: {}
+    JsonRpcResponse:
+      type: object
+      additionalProperties: true
+      required: [jsonrpc]
+      properties:
+        jsonrpc:
+          const: "2.0"
+        id:
+          oneOf:
+            - type: string
+            - type: integer
+            - type: "null"
+        result: {}
+        error:
+          $ref: "#/components/schemas/JsonRpcError"
+    JsonRpcBatchOrRequest:
+      description: One JSON-RPC request or a batch of requests.
+      oneOf:
+        - $ref: "#/components/schemas/JsonRpcRequest"
+        - type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/JsonRpcRequest"
+    JsonRpcBatchOrResponse:
+      description: One JSON-RPC response or a batch of responses.
+      oneOf:
+        - $ref: "#/components/schemas/JsonRpcResponse"
+        - type: array
+          items:
+            $ref: "#/components/schemas/JsonRpcResponse"
+    HealthStatus:
+      type: object
+      additionalProperties: true
+      required: [status]
+      properties:
+        status:
+          type: string
+          description: ok when the process can accept work.
+          examples: ["ok"]
+        components:
+          type: object
+          additionalProperties:
+            type: string
+          description: Optional probe results. Values are status words.

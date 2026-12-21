@@ -1,0 +1,20 @@
+{{- with .Values.gateway.persistence }}
+{{- if and .enabled (not .existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ printf "%s-data" (include "o2router.gateway.fullname" $) | quote }}
+  labels:
+    {{- include "o2router.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: gateway
+spec:
+  accessModes:
+    {{- toYaml .accessModes | nindent 4 }}
+  {{- if .storageClass }}
+  storageClassName: {{ .storageClass | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .size | quote }}
+{{- end }}
+{{- end }}

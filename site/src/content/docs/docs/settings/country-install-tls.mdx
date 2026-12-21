@@ -1,0 +1,16 @@
+---
+title: Verify TLS on a country install
+description: Check which process trusts each private CA and what a network inspection appliance can read.
+---
+
+An install has two separate trust decisions: what callers trust when they connect to O2 Router, and what O2 Router trusts when it connects to other services.
+
+| Connection | Where to configure trust | What to verify |
+| --- | --- | --- |
+| Caller to gateway or browser to dashboard | Terminate HTTPS at the ingress or reverse proxy. Give callers the CA for the external hostname. | From a caller network, use the public hostname for inference and the dashboard hostname for sign-in. Do not publish the gateway admin listener. |
+| `o2router-ui` to the private admin listener | Set `api_url` to the private HTTPS origin if TLS terminates at the admin proxy. Mount the admin proxy's CA in the dashboard process. | Sign in and check `api_reachable: true` at `/api/o2router/status` through the dashboard. |
+| `o2router` to an internal service | Set `egress.ca_file` or `TLS_CA_FILE` for O2 Router clients such as Presidio or the MCP relay. A model provider can have its own `network_config.ca_cert_pem` in `config.json`. | Make a synthetic request that uses that destination. A public `/livez` check tests neither the upstream certificate nor inference. |
+
+**Before trusting a TLS-inspection root:** The appliance can read prompts, outputs, and inter-service credentials on the connections it intercepts. Ask the network operator which paths it inspects and what it stores. If the appliance must not see the traffic, exclude that path from inspection and trust the destination's CA instead.
+
+Use the [CA bundle and Helm mount example](/docs/settings/process-and-egress/#trust-a-private-ca-and-route-outbound-http) for each process that needs the CA. Roll the affected replicas after replacing the bundle. Verify the hostname and chain without disabling certificate validation; then repeat the application-level checks above.

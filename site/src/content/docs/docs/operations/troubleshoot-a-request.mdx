@@ -1,0 +1,38 @@
+---
+title: Troubleshoot a Request
+description: Capture an O2 Router request ID and give your operator enough information to investigate without sharing request content or credentials.
+---
+
+## Capture the request ID
+
+Read `x-bifrost-request-id` from the original HTTP **response** headers. For a stream, capture it when the headers arrive, before reading any events. If it is missing, for example after an early gateway rejection, report the ID as unavailable. Do not substitute `x-request-id`, which can come from the upstream provider.
+
+For a synthetic test, set `O2ROUTER_API_URL` to your HTTPS inference base URL without `/v1` (HTTP is fine on loopback) and `O2ROUTER_API_KEY` to your inference key. Use the [minimal profile](/docs/quickstart/) model below or substitute one you can call.
+
+Run this in Bash with curl 7.84 or later. It reads the key from standard input, discards the response body and prints only the HTTP status and gateway ID. Report this as a separate test, not as the original failure.
+
+```bash
+curl -q --silent --output /dev/null \
+  --write-out 'HTTP %{response_code}\nx-bifrost-request-id: %header{x-bifrost-request-id}\n' \
+  "${O2ROUTER_API_URL:?}/v1/chat/completions" \
+  -H @- \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "openai/mock-gpt-4o",
+    "messages": [{"role":"user","content":"Reply with OK."}]
+  }' <<HEADERS
+Authorization: Bearer ${O2ROUTER_API_KEY:?}
+HEADERS
+```
+
+## Send a secret-safe incident report
+
+Include the UTC time window, HTTP method and route (omit the query string and replace private path values with placeholders), HTTP status or connection error category, and `x-bifrost-request-id` if present. Curl's `000` means it received no HTTP status. For a stream, include only the last event type or finish reason and any known error code, not the message or event payload. HTTP `200` and `[DONE]` are not proof that generation completed. Check the [route-specific completion signals](/docs/guides/streaming/).
+
+Send this metadata through your deployment's support channel. Leave out keys, authorization and cookie headers, prompts, completions, tool data, and raw dumps. For a `429` or `503`, see the [operations checks](/docs/operations/zero-data-retention/#troubleshoot-rate-limits-429-and-503-responses).
+
+## Look up the request as an operator
+
+1. If inference logging is enabled, use the authenticated dashboard or `GET /api/logs/{id}` on the private admin listener with the returned ID. Do not expose the admin listener or attach its log response to the report. It may contain request and response data, depending on your logging settings.
+2. If [usage export](/docs/plugins/usage/) is enabled, match the returned ID to `request_id` (`data.request_id` in CloudEvents), not the usage event's `id`. With per-attempt export, several events can share that request ID.
+3. If there is no record, check whether the request reached the engine, whether logging or usage export was enabled at the time, and whether the store still retains that window. Usage delivery is asynchronous. You do not need to [log prompt or response content](/docs/settings/engine/#keep-request-metadata-without-logging-content) to correlate a request.

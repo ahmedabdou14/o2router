@@ -1,0 +1,56 @@
+services:
+  presidio-en:
+    profiles: ["presidio"]
+    image: ghcr.io/data-privacy-stack/presidio-analyzer:2.2.366-distroless@sha256:84cb78c12a26d7ff4d2f5b980452dd9983c0a5c8c56ee410226bb6bb3f19f7d8
+    environment:
+      # Some Presidio errors include request text.
+      LOG_LEVEL: CRITICAL
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      GUNICORN_CMD_ARGS: >-
+        --workers=1 --bind=0.0.0.0:3000 --timeout=30 --preload
+        --max-requests=10000 --max-requests-jitter=1000 --no-control-socket
+    mem_limit: 2g
+    pids_limit: 128
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:size=64m,mode=1777,noexec,nosuid,nodev"]
+    networks: [presidio]
+    healthcheck:
+      test:
+        - CMD
+        - /usr/bin/python3
+        - -I
+        - -c
+        - |
+          import json
+          from urllib.request import ProxyHandler, Request, build_opener
+
+          expected = ("PERSON", "LOCATION")
+          request = Request(
+              "http://127.0.0.1:3000/analyze",
+              data=json.dumps({
+                  "text": ["Please call David Johnson tomorrow.", "Send the parcel to New York."],
+                  "language": "en",
+                  "entities": expected,
+              }).encode(),
+              headers={"Content-Type": "application/json"},
+          )
+          with build_opener(ProxyHandler({})).open(request, timeout=8) as response:
+              results = json.load(response)
+          if len(results) != len(expected) or not all(
+              any(span["entity_type"] == entity for span in spans)
+              for spans, entity in zip(results, expected)
+          ):
+              raise SystemExit("Presidio batch probe did not detect a person and location")
+      interval: 15s
+      start_period: 90s
+      start_interval: 2s
+      # A single worker handles the probe after any request already in progress.
+      timeout: 10s
+      retries: 5
+
+networks:
+  presidio:
+    internal: true

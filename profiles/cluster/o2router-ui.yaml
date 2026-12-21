@@ -1,0 +1,17 @@
+# Dashboard profile for a clustered gateway. Point api_url at one replica's
+# admin listener, or at a load balancer in front of every replica's admin
+# listener; all replicas share the same Postgres config store. Several
+# dashboard servers can sit behind one load balancer without sticky sessions
+# when their auth sections share cookie_secret (and, for tickets that open /ws
+# once across all of them, ws_ticket_valkey_url).
+
+api_url: "http://127.0.0.1:8081"
+
+edge:
+  max_body_bytes: 10485760
+  harden_headers: true
+  trusted_proxies:
+    - 10.0.0.0/8
+
+branding:
+  title: "O2 Router Cluster"

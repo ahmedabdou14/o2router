@@ -1,0 +1,129 @@
+version: "2"
+
+run:
+  # Cold package loading on a standard hosted runner can exceed 15 minutes.
+  timeout: 30m
+  tests: true
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 50
+
+linters:
+  enable:
+    # correctness
+    - govet
+    - staticcheck
+    - unused
+    - errcheck
+    - errorlint
+    - nilerr
+    - forcetypeassert
+    - copyloopvar
+    - durationcheck
+    - reassign
+    # style
+    - gocritic
+    - revive
+    - whitespace
+    - godot
+    - misspell
+    - dupword
+    - predeclared
+    - errname
+    - asciicheck
+    # complexity
+    - gocyclo
+    - nestif
+    - funlen
+    - dupl
+    # performance
+    - perfsprint
+    - unconvert
+    - ineffassign
+    - goconst
+    # security and resources
+    - gosec
+    - bidichk
+    - bodyclose
+    - noctx
+    - containedctx
+    - fatcontext
+    - rowserrcheck
+    - sqlclosecheck
+    # logging
+    - sloglint
+    - loggercheck
+    # testing
+    - thelper
+    - usetesting
+    - tparallel
+    # modernization and meta
+    - modernize
+    - exptostd
+    - intrange
+    - usestdlibvars
+    - exhaustive
+    - nolintlint
+    - forbidigo
+
+  exclusions:
+    presets:
+      - comments
+    rules:
+      - path: _test\.go
+        linters: [gosec, errcheck, noctx, forcetypeassert, dupl, goconst, funlen, gocyclo, nestif, sloglint, forbidigo]
+      # Each copyable Go recipe spells out the same public field names as its YAML tab.
+      - path: ^site/src/examples/plugins/
+        linters: [goconst]
+        source: '"(enabled|name)"\s*:'
+
+  settings:
+    dupl:
+      threshold: 100
+    errcheck:
+      check-type-assertions: true
+    exhaustive:
+      default-signifies-exhaustive: true
+    funlen:
+      lines: 120
+      statements: 80
+    goconst:
+      min-len: 3
+      min-occurrences: 4
+    gocyclo:
+      min-complexity: 15
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    sloglint:
+      forbidden-keys: [err]
+    revive:
+      enable-default-rules: true
+      rules:
+        - name: exported
+          disabled: true
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: http\.DefaultClient$
+          msg: use internal/egress.NewClient
+        - pattern: http\.DefaultTransport$
+          msg: use internal/egress.NewTransport or NewClient
+
+formatters:
+  enable:
+    - gci
+    - gofmt
+    - gofumpt
+  settings:
+    gci:
+      sections:
+        - standard
+        - default
+        - prefix(github.com/ahmedabdou14/o2router)
+    gofumpt:
+      extra:
+        group-params: true
+  exclusions:
+    generated: lax

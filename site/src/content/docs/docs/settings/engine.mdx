@@ -1,0 +1,50 @@
+---
+title: Engine Client and Providers
+description: Configure a model endpoint and engine request logging in config.json, then inspect or update the running engine through the private API.
+---
+
+import ConfigExample from '../../../../components/ConfigExample.astro';
+
+O2 Router's embedded engine reads `config.json` from the application directory (`-app-dir` or `APP_DIR`). Use it for providers, keys, and engine client settings. Public routes and other O2 Router settings are separate and belong in `o2router.yaml`. If you already have a `config.json`, merge the relevant objects into it.
+
+## Point a provider at your endpoint
+
+This example points the engine's `openai` provider at an OpenAI-compatible HTTPS server. Replace the host and model, and supply `O2ROUTER_PROVIDER_KEY` to the gateway process. It is the credential sent upstream, not the credential your client sends to O2 Router.
+
+<ConfigExample id="settings/engine-provider" surface="engine" />
+
+For the `openai` provider, supply a base URL without `/v1`: the engine appends `/v1/chat/completions` for a chat request. The key's model list uses the upstream name (`your-chat-model`); clients call O2 Router with `openai/your-chat-model`. If the operator-owned endpoint resolves to a private address, the provider needs `network_config.allow_private_network: true`. For a private CA, see [provider endpoint TLS](/docs/settings/process-and-egress/#trust-a-private-ca-and-route-outbound-http).
+
+## Keep request metadata without logging content
+
+Set `client.disable_content_logging: true` to omit prompt and response content from the engine's request logs by default. Set `client.enable_logging: false` if you do not want the engine to collect request logs at all. These controls are separate from the process log level and the [admin audit feed](/docs/settings/admin-and-audit/).
+
+<ConfigExample id="settings/engine-logging" surface="engine" />
+
+Check for project or virtual-key overrides and `client.retain_content_in_object_storage` on existing deployments. A log row without text does not prove that no content was stored. This setting also does not delete old rows, turn off caches, or control upstream retention. See [Zero Data Retention](/docs/operations/zero-data-retention/).
+
+## Apply the file
+
+Start or restart `o2router -app-dir ./data` with `./data/config.json` in place. In Helm, use the `gateway.configJson` examples and load any referenced environment variables through `gateway.envFrom`. For a Go embedder, use `gateway.WithAppDir("./data")` with `gateway.New` to load the same file. There are no O2 Router flags, standalone environment switches, or typed Go options for the provider and logging fields; `env.NAME` fills supported values inside the file.
+
+## Update a running gateway
+
+With the writable config store enabled, use the authenticated [private admin listener](/docs/settings/admin-and-audit/) for live engine changes:
+
+| Change | Admin API |
+| --- | --- |
+| Inspect or update existing provider settings | `GET` or `PUT /api/providers/{provider}` |
+| Add or update a provider key | `POST /api/providers/{provider}/keys` or `PUT /api/providers/{provider}/keys/{key_id}` |
+| Inspect or update engine client settings | `GET` or `PUT /api/config` |
+
+For an existing `openai` provider, send `{"network_config": {...}}` to `PUT /api/providers/openai`, without the `providers.openai` wrapper or `keys`. Fill in the current network options you want to keep and change `base_url` to the new origin. Use the dedicated key endpoint for the key.
+
+For logging, read `GET /api/config`, change the relevant fields in its `client_config` object, and send the writable client settings back under `client_config` in `PUT /api/config`. Preserve the other client settings; this is not a one-field patch. `disable_content_logging` takes effect live. Changing `enable_logging` on an existing gateway requires a restart.
+
+Admin writes go to the engine's store and do not edit `config.json`. Under the default `source_of_truth: "split"` mode, an unchanged file section normally preserves saved API changes on restart; a changed file section can take precedence. With `source_of_truth: "config_json"`, declared file sections take precedence at startup.
+
+## Check inference and request logs
+
+Call [a chat completion](/docs/quickstart/#send-your-first-request) with `openai/your-chat-model` and your O2 Router inference credential. A `200` with the expected model output confirms that the public route, provider endpoint, and upstream key work together.
+
+If logging is enabled, send a harmless test prompt and inspect its new row in the dashboard's Logs view or authenticated `GET /api/logs`. Expect metadata such as model and token counts without the new prompt or response text. Check the effective logging switches with `GET /api/config` on the admin listener.

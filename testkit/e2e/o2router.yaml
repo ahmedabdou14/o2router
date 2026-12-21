@@ -1,0 +1,27 @@
+# Gateway for the dashboard end-to-end test: the admin listener on loopback and
+# the plugins whose status O2 Router's dashboard views render. The admin login is
+# set in config.json.
+
+edge:
+  mode: allowlist
+  allowed_groups:
+    - health
+    - inference
+
+admin_api:
+  enabled: true
+  listen: "127.0.0.1:18081"
+
+plugins:
+  scrub:
+    enabled: true
+
+  pii:
+    enabled: true
+    mode: mask_restore
+    backend: regex
+
+  routing:
+    enabled: true
+    circuit_breaker:
+      enabled: true

@@ -1,0 +1,20 @@
+version: '3'
+
+tasks:
+  check:
+    desc: Run helm-unittest, helm lint, kubeconform, trivy config and schema/injection checks (pinned images)
+    cmds:
+      - docker buildx bake -f docker-bake.hcl chart-test {{.CLI_ARGS}}
+
+  lint:
+    desc: Run helm lint --strict on the chart and every ci/ values fixture with the local helm
+    cmds:
+      - helm lint --strict charts/o2router
+      - for f in charts/o2router/ci/*.yaml; do helm lint --strict charts/o2router -f "$f" || exit 1; done
+
+  render:
+    desc: 'Render the chart with one values fixture (VALUES=charts/o2router/ci/ha-cluster-values.yaml)'
+    vars:
+      VALUES: '{{.VALUES | default "charts/o2router/ci/single-node-values.yaml"}}'
+    cmds:
+      - helm template o2router charts/o2router -f {{.VALUES}}

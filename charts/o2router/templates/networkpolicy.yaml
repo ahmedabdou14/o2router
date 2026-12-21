@@ -1,0 +1,92 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $np := .Values.networkPolicy -}}
+{{- $admin := include "o2router.adminEnabled" . -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "o2router.gateway.fullname" . | quote }}
+  labels:
+    {{- include "o2router.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "o2router.selectorLabels" (dict "ctx" . "component" "gateway") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    {{- if $np.restrictEgress }}
+    - Egress
+    {{- end }}
+  ingress:
+    - ports:
+        - port: http
+          protocol: TCP
+      {{- with $np.inferenceFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+        - podSelector:
+            matchLabels:
+              {{- include "o2router.selectorLabels" (dict "ctx" $ "component" "test") | nindent 14 }}
+      {{- end }}
+    {{- if $admin }}
+    # The admin listener answers only the dashboard and the peers in adminFrom.
+    - ports:
+        - port: admin
+          protocol: TCP
+      from:
+        - podSelector:
+            matchLabels:
+              {{- include "o2router.selectorLabels" (dict "ctx" . "component" "dashboard") | nindent 14 }}
+        {{- with $np.adminFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    {{- end }}
+  {{- if $np.restrictEgress }}
+  egress:
+    {{- include "o2router.dnsEgress" . | nindent 4 }}
+    {{- with $np.gatewayEgressRules }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+{{- if .Values.dashboard.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "o2router.dashboard.fullname" . | quote }}
+  labels:
+    {{- include "o2router.labels" . | nindent 4 }}
+    app.kubernetes.io/component: dashboard
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "o2router.selectorLabels" (dict "ctx" . "component" "dashboard") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    {{- if $np.restrictEgress }}
+    - Egress
+    {{- end }}
+  ingress:
+    - ports:
+        - port: http
+          protocol: TCP
+      {{- with $np.dashboardFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  {{- if $np.restrictEgress }}
+  egress:
+    {{- include "o2router.dnsEgress" . | nindent 4 }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "o2router.selectorLabels" (dict "ctx" . "component" "gateway") | nindent 14 }}
+      ports:
+        - port: {{ include "o2router.int" .Values.gateway.adminApi.port }}
+          protocol: TCP
+    {{- with $np.dashboardEgressRules }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+{{- end }}

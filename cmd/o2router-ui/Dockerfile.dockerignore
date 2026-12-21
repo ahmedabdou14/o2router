@@ -1,0 +1,25 @@
+# Context is the repository root. The site contributes only the lockfile that pins the fonts.
+.git
+.github
+.tmp
+.task
+**/.DS_Store
+**/node_modules
+docs
+site/*
+!site/package-lock.json
+cmd/o2router-ui/ui/*
+!cmd/o2router-ui/ui/.gitkeep
+**/Dockerfile
+**/*.dockerignore
+docker-bake.hcl
+compose.yaml
+**/Taskfile.yml
+*.test
+*.out
+*.coverprofile
+.claude/worktrees
+**/.env
+**/data
+go.work
+go.work.sum

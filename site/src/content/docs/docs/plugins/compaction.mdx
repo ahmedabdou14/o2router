@@ -1,0 +1,182 @@
+---
+title: Compact chat history
+description: Shorten readable chat history on request so it fits a smaller model, and skip fallbacks whose input budget the request exceeds.
+---
+
+import ConfigExample from '../../../../components/ConfigExample.astro';
+
+`plugins.compaction` adds `POST /v1/o2router/compact`. Send readable chat messages to fit a destination's configured byte budget. The client owns the conversation. It keeps the visible transcript separate from the history it sends to the model.
+
+## Native or portable compaction
+
+| | Native compaction | Portable compaction (this plugin) |
+| --- | --- | --- |
+| Call | `POST /v1/responses/compact` | `POST /v1/o2router/compact` |
+| Result | A compacted context window in `output`, which can contain retained items and provider-specific state | Readable Chat Completions history in `messages` |
+| Next call | Reuse the entire returned window on the issuing deployment | Replace the model history after success and resend the inference options |
+
+Native Responses compaction uses Bifrost's route without this plugin. For [OpenAI](https://developers.openai.com/api/docs/guides/compaction) and [Azure OpenAI](https://learn.microsoft.com/azure/ai-services/openai/how-to/responses), pass the returned `output` items intact and in order as the next Responses input, followed by the new turn. Keep any opaque compaction item together with the retained items. A different provider may be unable to read it.
+
+Use portable compaction when a conversation may move between models or providers. Call it explicitly. A provider's `context_management` settings do not trigger this plugin.
+
+## What is sent where
+
+1. The client sends `model`, `messages` and, if the next call uses them, `tools` and `response_format` to `/v1/o2router/compact`, with the same credentials as an inference call.
+2. If the history already fits the model's budget, no model is called. The gateway checks that the caller may use the model and returns the history unchanged.
+3. Otherwise the gateway keeps the leading system and developer messages and recent turns. It sends the summary instruction and selected older turns to the summarizer in a chat completion. Those turns can include **tool call IDs, arguments and results**. A remote summarizer receives that history. If it must stay local, use a local summarizer and verify where the model runs. By default, the destination model summarizes.
+4. The gateway returns the leading messages, one user message with the summary, and the recent turns unchanged.
+5. On success, the client replaces the history it sends to the model. On failure, it keeps the previous history. The visible transcript stays unchanged in both cases.
+
+The summary call passes through [PII masking](/docs/plugins/pii/), [limits](/docs/plugins/limits/) and [usage](/docs/plugins/usage/) when enabled. The gateway disables content logging for this call.
+
+## Try it locally
+
+This uses the mock provider from the [Quickstart](/docs/quickstart/). Keep `./profiles/run.sh minimal` running in Terminal 1 with the default demo credentials. It serves the mock upstream and builds `.tmp/o2router`.
+
+Start a second gateway with compaction on port `8889`:
+
+```bash title="Terminal 2"
+mkdir -p .tmp/compaction-demo
+cp .tmp/profile-minimal/config.json .tmp/compaction-demo/
+cat > .tmp/compaction-demo/o2router.yaml <<'EOF'
+plugins:
+  compaction:
+    enabled: true
+    input_budgets_bytes:
+      openai/mock-gpt-4o: 1000
+EOF
+O2ROUTER_ADMIN_PASSWORD="$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(24))')" \
+O2ROUTER_DEMO_VK=sk-bf-o2router-minimal-demo \
+O2ROUTER_MOCK_PROVIDER_KEY=sk-o2router-mock-upstream \
+  .tmp/o2router -app-dir .tmp/compaction-demo -host 127.0.0.1 -port 8889
+```
+
+Send a history:
+
+```bash title="Terminal 3 · curl 7.82 or newer" wrap
+O2ROUTER_DEMO_VK=sk-bf-o2router-minimal-demo
+curl http://127.0.0.1:8889/v1/o2router/compact \
+  -H "Authorization: Bearer $O2ROUTER_DEMO_VK" \
+  --json '{
+    "model": "openai/mock-gpt-4o",
+    "messages": [
+      {"role": "system", "content": "You are a support assistant."},
+      {"role": "user", "content": "My order has not arrived."},
+      {"role": "assistant", "content": "What is the order number?"},
+      {"role": "user", "content": "It is 48213."}
+    ]}'
+```
+
+**Expected: 200 OK** with the same four messages, `"input_bytes"` and `"compacted": false`. The history fits 1000 bytes, so no model ran. Change `model` to `openai/mock-fast` and the gateway answers `400` with `compact_model_not_configured`. The mock model only echoes its input, so use a real model to see a summary.
+
+## Enable it
+
+Set each destination's byte budget and, optionally, a model to write the summary.
+
+<ConfigExample id="plugins/compaction" />
+
+- Each key of `input_budgets_bytes` and the `summarizer_model` must be a concrete `provider/model` that the engine already serves. The names in the example are placeholders. Presets and bare model names fail startup.
+- Turn off semantic caching and hidden content retention.
+- Choose a summarizer without injected tools. If the selected provider injects tools, the gateway rejects the summary with `400` before calling it. This check skips history that already fits and ignores other providers.
+- Check enabled routing rules that use `complexity_tier` and enabled model routers. If either uses a model to classify requests, portable compaction returns `503` across the gateway. Even history that fits would otherwise pass through classification before the gateway could return it unchanged.
+- The destination model must accept two user messages in a row, because the summary is a user message placed right before the first retained turn.
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `input_budgets_bytes` | required | Destination model to input budget in bytes, at most 2 MiB each. Budgets count the JSON of model, messages, tools and response format, not sampling options. They are your estimate, not a tokenizer limit, so leave room for provider formatting and output. |
+| `summarizer_model` | the destination model | Model that writes the summary. Pick one with a larger context than the destination. Setting it requires `summarizer_input_bytes`. |
+| `summarizer_input_bytes` | the destination budget | Byte budget of the summary request. |
+| `max_summary_tokens` | `512` | Output cap for the summary, from 1 to 8192. |
+| `keep_recent_turns` | `2` | Most recent turns that are never summarized. |
+
+`prompt` and `summary_prefix` replace the built-in summary instruction and the text that starts the summary message. Together they may not exceed 16 KiB. See [Configuration](/docs/configuration/#portable-context-compaction-pluginscompaction).
+
+Before changing provider, classifier or tool settings, pause new portable compaction requests and let active ones finish on every replica. Bifrost [updates the live configuration](https://github.com/maximhq/bifrost/blob/0908e823d40ed864b13ae7c869301353cbe5f7ac/transports/bifrost-http/lib/config.go#L10030-L10041) before it replaces the provider worker. A failed reload can [leave the old worker serving](https://github.com/maximhq/bifrost/blob/0908e823d40ed864b13ae7c869301353cbe5f7ac/core/bifrost.go#L4326-L4331). If a reload fails, correct the saved settings and restart affected replicas. Verify the active settings before resuming compaction.
+
+## Replace the history in your client
+
+The response has `model`, `messages`, `input_bytes` (counted the same way as the budget) and `compacted` (`true` when a summary replaced older turns).
+
+- Replace the history you send to the model with `messages`. Do not append them to the old history or show the summary as a new chat message. Keep the full transcript separately if users need to scroll back.
+- Compact before a call that would exceed the destination's budget, or after a `fallback_input_too_large` error. That error names the `model` and its `input_budget_bytes`. Compact for that model, then retry the original call with the new messages.
+- Compacting again later is fine. The earlier summary is an ordinary user message and is summarized with the other old turns.
+- On failure nothing is replaced. Keep the old history.
+
+This Python example uses the official OpenAI SDK against the local demo. `client.post` sends the compact request with the same base URL and key:
+
+```python
+import os
+
+from openai import OpenAI
+
+model = "openai/mock-gpt-4o"
+client = OpenAI(
+    base_url=f"{os.environ['O2ROUTER_API_URL']}/v1",
+    api_key=os.environ["O2ROUTER_API_KEY"],
+)
+
+
+def compact(history):
+    result = client.post(
+        "/o2router/compact",
+        body={"model": model, "messages": history},
+        cast_to=object,
+    )
+    return result["messages"]
+
+
+history = [
+    {"role": "system", "content": "You are a support assistant."},
+    {"role": "user", "content": "My order has not arrived."},
+    {"role": "assistant", "content": "What is the order number?"},
+    {"role": "user", "content": "It is 48213."},
+]
+
+history = compact(history)  # replace the model context, never append
+reply = client.chat.completions.create(model=model, messages=history)
+text = reply.choices[0].message.content
+history.append({"role": "assistant", "content": text})
+print(text)
+```
+
+With `O2ROUTER_API_URL=http://127.0.0.1:8889` and `O2ROUTER_API_KEY=sk-bf-o2router-minimal-demo`, it prints `Mock response from mock-gpt-4o echoing: It is 48213.`
+
+### What the history may contain
+
+- Messages with `role`, `content`, and only `name`, `tool_calls` or `tool_call_id`. Copy `role`, `content` and `tool_calls` from a reply, not the whole reply object: extra fields such as `refusal` or `annotations` are rejected with `nonportable_history`.
+- Text content: a string or a list of `text` parts. Images, audio and files are rejected.
+- Tool calls: each `tool_calls` entry needs a unique `id`, `type: "function"` and a function name. Every result must follow its call as a `tool` message with the matching `tool_call_id`, before the next user or assistant message. An unanswered call at the end is allowed and is never summarized.
+- The top-level `tools` and `response_format` fields count against the destination budget. The plugin omits them from the summary request. Tool exchanges already in the selected messages still travel with the history.
+- Native provider state cannot be compacted here: encrypted reasoning, thinking signatures, `previous_response_id` or native `compaction` items. Resume those on the provider that issued them.
+
+## Errors
+
+| Status | Code | What to do |
+| --- | --- | --- |
+| `400` | `compact_model_not_configured` | Use a model listed in `input_budgets_bytes`, or ask your operator to add it. |
+| `400` | `invalid_compact_input` | Send only `model`, `messages` and optional `tools` (an array) and `response_format` (an object), with no query parameters. |
+| `400` | `nonportable_history` | Fix the history as described above. |
+| `400` | `compact_routing_override` | Remove `x-bf-*` routing or storage headers. `x-bf-vk` is allowed. |
+| `413` | `protected_context_too_large` | The system messages and recent turns alone leave no room for a summary. Shorten them or lower `keep_recent_turns`. |
+| `413` | `summarizer_context_too_large` | The old turns do not fit the summarizer budget. Use a larger summarizer. |
+| `502` | `invalid_compact_summary`, `compact_summary_too_large` | The summarizer returned no usable summary or one too long for the budget. Lower `max_summary_tokens` or retry. |
+| `503` | `compaction_retention_policy` | Turn off semantic caching and hidden content retention. |
+| `503` | `compaction_routing_policy` | Disable the affected routing rule or model router, or switch to classification that makes no model calls. |
+
+A failed summary keeps the HTTP status and returns `compact_summary_failed`. For a `400`, check the summarizer's tool settings and confirm that routing still selects the configured model.
+
+On inference calls, the fallback guard below adds two codes:
+
+| Status | Code | What to do |
+| --- | --- | --- |
+| `413` | `fallback_input_too_large` | The input exceeds the named target's budget. Compact for that model and retry. |
+| `422` | `fallback_requires_readable_history` | The fallback cannot read provider state. Resume on the issuing provider or resend the readable history. |
+
+## Fallback guard
+
+The guard applies only to **buffered HTTP Chat Completions and Responses inference requests**. It skips a configured fallback if the input exceeds that target's budget or carries native provider state. It does not compact the history automatically. An explicit primary, targets without a budget, native compaction requests, WebSockets and raw passthrough calls are outside the guard. See [Routing](/docs/plugins/routing/) for fallback chains.
+
+## Related
+
+- [`POST /v1/o2router/compact` in the API reference](/docs/api/operations/compactreadablehistory/)
+- [Plugin execution order](/docs/architecture/#plugin-execution-order)

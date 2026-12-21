@@ -1,0 +1,114 @@
+---
+title: Dashboard Listener and Sign-In
+description: Run the optional dashboard, connect its admin proxy, and grant roles through OIDC or a trusted identity proxy.
+---
+
+import ConfigExample from '../../../../components/ConfigExample.astro';
+
+## Run the optional dashboard
+
+The headless gateway does not need a dashboard for inference. If you want a UI, [enable the private admin listener](/docs/settings/admin-and-audit/) and run `o2router-ui` separately. The dashboard serves the browser bundle and proxies its `/api` and `/ws` requests to the admin listener. For a dashboard on the same host as the gateway:
+
+<ConfigExample id="settings/dashboard-listener" surface="dashboard" helm={false} />
+
+Start with `o2router-ui -config ./o2router-ui.yaml` or `O2ROUTER_UI_CONFIG=./o2router-ui.yaml o2router-ui`. The bind address and admin URL also have direct overrides:
+
+```bash
+o2router-ui -listen 127.0.0.1:8082 -api-url http://127.0.0.1:8081
+O2ROUTER_UI_LISTEN=127.0.0.1:8082 O2ROUTER_API_URL=http://127.0.0.1:8081 o2router-ui
+```
+
+Nonempty flags or environment settings override the file for these addresses. Set `api_url` to the admin origin, without `/api` or a path prefix. For an admin service on another host, use `https://` and configure [outbound CA trust](/docs/settings/process-and-egress/#trust-a-private-ca-and-route-outbound-http) if needed. Non-loopback HTTP requires `allow_insecure_upstream: true`. See the [dashboard flag list](/docs/quickstart/#run-the-dashboard-optional) for the UI bundle and log-level overrides.
+
+On Kubernetes, enable the dashboard and let the chart connect it to the private admin Service:
+
+```yaml
+dashboard:
+  enabled: true
+```
+
+Helm binds the dashboard container on `0.0.0.0:8082` and sets `api_url` and `allow_insecure_upstream` for the private admin Service by default. Omit the loopback example from your values. To use a different admin origin, set `dashboard.apiUrl` or `dashboard.o2routerUiYaml.api_url`; if you set both they must agree. See the [Helm deployment guide](/docs/guides/kubernetes/#dashboard-and-admin-listener).
+
+Check `GET /livez` on `127.0.0.1:8082` for `200`. Open the dashboard and, once authenticated, check `GET /api/o2router/status` through the dashboard. `api_reachable: true` confirms that the admin proxy works; the dashboard probe alone cannot tell you that.
+
+## Sign in with OIDC
+
+Use OIDC when the dashboard should handle browser sign-in. Register an OIDC client with your identity provider, using the dashboard's external HTTPS URL and `/auth/callback` as the callback. Route the hostname to the dashboard, preserving the original `Host` and WebSocket upgrades at the reverse proxy. Add this `auth` block to `o2router-ui.yaml`:
+
+<ConfigExample id="settings/dashboard-oidc" surface="dashboard" />
+
+Load the OIDC client secret and a random cookie secret of at least 16 characters into the dashboard process. Configure the provider to include the `groups` claim in the ID token for the group binding, or use a binding by verified email or subject. Keep the cookie secret the same across dashboard replicas.
+
+Both sign-in methods here use `setup_token` when the gateway's setup lock is active. Load the same `O2ROUTER_SETUP_TOKEN` on both processes. For a gateway with admin login enabled, use `auth.admin_username` and `auth.admin_password` instead, with the password supplied as an `env.NAME` reference. Only the dashboard holds this upstream credential; the browser signs in as the end user.
+
+The Helm tab enables the dashboard and puts auth under `dashboard.o2routerUiYaml`. Supply the secrets with `dashboard.envFrom`. If using the setup token, also load it on the gateway through `gateway.envFrom`. Open `/login` at the configured dashboard hostname: it should redirect to your identity provider and return you to the dashboard after a permitted sign-in.
+
+### If the identity provider is down
+
+From the gateway host, use the [loopback admin listener](/docs/settings/admin-and-audit/#enable-a-private-admin-listener) and your deployment's emergency Bifrost admin login. `POST /api/session/login` establishes the admin session; use its cookie for a read-only `GET /api/o2router/status` to verify access. `X-Bifrost-Setup-Token` is for an active setup lock, not a standing service credential or a recovery password for an existing account.
+
+Keep the listener private and dashboard sign-in enabled during recovery. Direct access uses the gateway's admin privileges, not the dashboard user's roles. After restoring the IdP, verify `/login` and `/api/o2router/me` as a normal dashboard user and end the emergency session.
+
+## Sign in through a trusted proxy
+
+Use `trusted_headers` when a forward-auth proxy already authenticates users. The `oauth2_proxy` preset reads `X-Auth-Request-User`, `X-Auth-Request-Email`, and `X-Auth-Request-Groups`. Configure your proxy to discard client-supplied identity headers and set them from its authenticated result:
+
+<ConfigExample id="settings/dashboard-trusted-headers" surface="dashboard" />
+
+Set this block instead of the OIDC block. Set `O2ROUTER_AUTH_PROXY_CIDR` to the proxy's connecting address range, such as `127.0.0.1/32` for a proxy on the same host dialing over IPv4 loopback. Only the TCP peer address counts; forwarding headers do not affect that check. Keep the dashboard reachable only through the trusted proxy. For Helm, set the actual in-cluster proxy CIDR in `dashboard.env`, and use `networkPolicy.dashboardFrom` if restricting access with the chart's NetworkPolicy.
+
+Visit the dashboard through the proxy as a bound user. Direct requests from outside the configured proxy CIDRs get `403` on protected paths. For presets that do not send groups, use email or subject bindings. See the [sign-in reference](/docs/configuration/#dashboard-sign-in-and-roles) for the other presets, including Cloudflare Access, which also requires a signed assertion.
+
+## Check roles and permissions
+
+Go to `/api/o2router/me` in the same authenticated browser. A user matched only to `viewer` should see that role and be able to read aggregate logs, but get `403` from `/api/o2router/audit`. A user with no binding is refused.
+
+In **Dashboard → App Rankings**, a viewer can see the uploaded logo beside a matching app in the rankings table. Apps without a logo still show their names. The image comes from the gateway's app icon inventory, so the browser does not need an external image host. Viewers cannot edit user-agent mappings or read individual requests.
+
+To let one viewer read audit history, add this custom role under `auth.custom_roles` and append the binding to the existing `auth.role_bindings`:
+
+```yaml
+auth:
+  custom_roles:
+    audit-reader: [audit:read]
+  role_bindings:
+    - roles: [viewer, audit-reader]
+      emails: [reviewer@example.com]
+```
+
+Restart or roll the dashboard after editing the file. With OIDC, sign out and back in to pick up the binding; trusted-header bindings are checked on each request. The new reviewer should then get `200` from `/api/o2router/audit`. See the [role and permission reference](/docs/configuration/#dashboard-sign-in-and-roles) for other choices.
+
+For Go embedding, construct `dashboard.New` with a `dashboard.FileConfig` and the dashboard bundle (an `fs.FS`). To load the same auth and TLS settings from the file:
+
+```go
+loaded, err := dashboard.LoadFileConfig("./o2router-ui.yaml", os.Getenv("TLS_CA_FILE"))
+if err != nil {
+	return err
+}
+srv, err := dashboard.New(loaded.File, dashboard.Options{UI: ui, Egress: loaded.Egress})
+```
+
+Sign-in mode and role bindings have no dedicated CLI flag or management endpoint. They apply at the dashboard, not to callers presenting admin credentials directly to the gateway.
+
+## Interactive MCP OAuth consent
+
+To let MCP clients authorize with a Bifrost virtual key, configure the three origins below. The private admin listener is reachable from `o2router-ui`, not from the browser.
+
+1. In `config.json`, enable the config store and native dashboard authentication. Under `client`, set `mcp_server_auth_mode: "oauth"` (or `"both"`), `mcp_enable_temp_token_auth: true`, and `oauth2_server_config` with `issuer_url` set to the external inference origin and `browser_base_url` set to the external dashboard origin. Use HTTPS for both. For registered clients without remote client metadata document lookups, set `mcp_server_max_protocol_version: "2025-06-18"`.
+2. In `o2router.yaml`, enable the private admin listener and set `admin_api.mcp_oauth_consent: true`. Public passthrough needs no change. In public allowlist mode enable the `mcp` group and include the following native routes in `edge.extra_routes`. The browser authorization endpoint does not need to be on the public allowlist.
+
+   ```yaml
+   - GET /.well-known/oauth-protected-resource
+   - GET /.well-known/oauth-protected-resource/{path:*}
+   - GET /.well-known/oauth-authorization-server
+   - GET /.well-known/oauth-authorization-server/{path:*}
+   - GET /.well-known/jwks.json
+   - POST /oauth2/register
+   - POST /oauth2/token
+   ```
+
+3. In `o2router-ui.yaml`, set `mcp_oauth_consent: true` and point `api_url` at the private admin listener. With dashboard SSO, use the native admin login bridge for ordinary management requests. Consent reads and submissions instead use Bifrost's short-lived flow token. The signed-in role still needs `mcp:read` to read the flow and `mcp:write` to approve it.
+
+Check `GET /.well-known/oauth-authorization-server` on the inference origin. Its `authorization_endpoint` should start with the dashboard origin; its `issuer` and `token_endpoint` should use the inference origin. After approval, the browser goes back to the MCP client's registered redirect URI.
+
+`/api/oauth/callback` is for the opposite direction: an upstream provider returning to Bifrost. For an already permitted upstream OAuth integration, set `client.mcp_external_client_url` to the dashboard origin and register that origin's `/api/oauth/callback` with the provider. This does not enable upstream OAuth in `mcpguard` or change the issuer/token egress policy.

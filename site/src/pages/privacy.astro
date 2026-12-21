@@ -1,0 +1,70 @@
+---
+import MarketingLayout from '../layouts/MarketingLayout.astro';
+---
+
+<MarketingLayout
+  title="Privacy | O2 Router"
+  description="Privacy statement for the O2 Router website: no cookies, no analytics, no third-party scripts, and local documentation search."
+  activePath="/privacy/"
+>
+  <section class="section pad-page">
+    <div class="wrap stack-24">
+      <h1>Website privacy statement.</h1>
+      <p class="lead">
+        This website is served as static files with no cookies, no analytics and no third-party
+        requests. You can read every page and guide without being tracked.
+      </p>
+    </div>
+  </section>
+
+  <section class="section sheet pad-std">
+    <div class="wrap"><div class="prose">
+      <h2>What this website does not do</h2>
+      <ul class="plain">
+        <li>
+          It sets no advertising, analytics, session or tracking cookies. The docs remember your
+          theme and configuration example format in your browser's <code>localStorage</code> when you change them.
+        </li>
+        <li>It loads no analytics beacons, session replay, tag managers, A/B testing scripts or pixels.</li>
+        <li>
+          Every font, stylesheet, script, icon and search file is served from this origin. Nothing is
+          requested from font CDNs, script hosts or search vendors.
+        </li>
+        <li>
+          Search inside <a href="/docs/">/docs/</a> runs in your browser against static files from
+          this origin. Your queries are never sent anywhere.
+        </li>
+      </ul>
+
+      <h3>Email</h3>
+      <p>
+        If you email the address on <a href="/contact/">the contact page</a>, we use your message and
+        contact details only to reply and to arrange any evaluation or review you ask for. Do not send
+        API keys, secrets or confidential prompts by email.
+      </p>
+
+      <h3>Server logs</h3>
+      <p>
+        The proxy or load balancer in front of this site may record standard access data, such as
+        time, path and status code, for availability and abuse prevention.
+      </p>
+
+      <h3>Check it in your browser</h3>
+      <p>
+        Open the network inspector and reload any page. Every asset loads from this origin, and the
+        response headers carry <code>Referrer-Policy: no-referrer</code> and a strict content security
+        policy (<code>default-src 'none'</code>, <code>connect-src 'self'</code>).
+      </p>
+    </div></div>
+  </section>
+
+  <section class="section pad-close">
+    <div class="wrap close">
+      <h2>Questions about this statement?</h2>
+      <div class="acts">
+        <a class="btn" href="/contact/">Contact us</a>
+        <a class="link" href="/security/">Product security</a>
+      </div>
+    </div>
+  </section>
+</MarketingLayout>

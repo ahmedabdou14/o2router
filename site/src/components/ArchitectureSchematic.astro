@@ -1,0 +1,108 @@
+---
+// Two deployment shapes drawn as square, single-weight schematics. Strokes and text colors come
+// from marketing.css classes so the drawing has no inline styles.
+const pad = (x: number, y: number) => ({ x: x - 2, y: y - 2 });
+const pods = [
+  { y: 48, label: 'O2 Router replica 1' },
+  { y: 84, label: 'O2 Router replica 2' },
+  { y: 120, label: 'O2 Router replica N' },
+];
+---
+
+<div class="arch">
+  <figure class="arch-bay">
+    <div class="arch-head">
+      <p class="arch-title">Single node</p>
+      <p class="arch-spec">1 gateway · local state · optional dashboard</p>
+    </div>
+    <div class="arch-scroll" tabindex="0" role="region" aria-label="Single node diagram">
+      <svg class="arch-svg" viewBox="0 0 520 264" aria-hidden="true" shape-rendering="crispEdges">
+        <rect class="s-perim" x="128.5" y="16.5" width="263" height="231" />
+        <text class="t-tag" x="138" y="33">Your network or air-gapped enclave</text>
+
+        <rect class="s-box" x="8.5" y="76.5" width="95" height="63" />
+        <text class="t-name" x="16" y="100">SDKs, agents</text>
+        <text class="t-mono" x="16" y="118">/v1 /anthropic</text>
+
+        <path class="s-line" d="M104 108.5H152" />
+        <path class="s-chev" d="M137 105.5L140 108.5L137 111.5" />
+        <rect class="f-pad" {...pad(104, 108.5)} width="4" height="4" />
+
+        <rect class="s-node" x="152.5" y="52.5" width="215" height="107" />
+        <text class="t-name" x="164" y="74">O2 Router gateway</text>
+        <text class="t-mono" x="164" y="90">compiled Go · port 8080</text>
+        <path class="s-rule" d="M164 99.5H356" />
+        <text class="t-small" x="164" y="117">Edge, identity, PII, routing</text>
+        <text class="t-small" x="164" y="134">Limits, MCP relay, metering</text>
+        <text class="t-mono" x="164" y="151">local files for config and logs</text>
+
+        <path class="s-line" d="M260.5 160V184" />
+        <text class="t-mono" x="268" y="176">admin port, private</text>
+
+        <rect class="s-box" x="152.5" y="184.5" width="215" height="47" />
+        <text class="t-name" x="164" y="204">Dashboard server</text>
+        <text class="t-mono" x="164" y="221">SSO, roles, audit, air-gap UI</text>
+
+        <path class="s-line" d="M368 108.5H416" />
+        <path class="s-chev" d="M401 105.5L404 108.5L401 111.5" />
+        <rect class="f-pad" {...pad(416, 108.5)} width="4" height="4" />
+
+        <rect class="s-box" x="416.5" y="76.5" width="95" height="63" />
+        <text class="t-name" x="424" y="96">Providers,</text>
+        <text class="t-name" x="424" y="112">MCP</text>
+        <text class="t-mono" x="424" y="128">your keys</text>
+      </svg>
+    </div>
+    <p class="arch-hint" aria-hidden="true">Scroll sideways to see the whole diagram.</p>
+    <figcaption class="arch-caption">
+      Applications call one gateway process inside your network. It reaches your model providers with
+      your own keys. If you run the dashboard, it talks to the gateway over a private admin port.
+    </figcaption>
+  </figure>
+
+  <figure class="arch-bay">
+    <div class="arch-head">
+      <p class="arch-title">Multi-replica</p>
+      <p class="arch-spec">2+ gateway processes · shared limits and config</p>
+    </div>
+    <div class="arch-scroll" tabindex="0" role="region" aria-label="Multi-replica diagram">
+      <svg class="arch-svg" viewBox="0 0 520 264" aria-hidden="true" shape-rendering="crispEdges">
+        <rect class="s-perim" x="112.5" y="16.5" width="295" height="231" />
+        <text class="t-tag" x="122" y="33">Your network, one or more zones</text>
+
+        <rect class="s-box" x="8.5" y="64.5" width="83" height="55" />
+        <text class="t-name" x="16" y="88">Load</text>
+        <text class="t-name" x="16" y="104">balancer</text>
+
+        <path class="s-line" d="M92 92.5H126.5M126.5 62.5V134.5M126.5 62.5H144M126.5 98.5H144M126.5 134.5H144" />
+        {
+          pods.map((p) => (
+            <>
+              <rect class="s-node" x="144.5" y={p.y + 0.5} width="151" height="27" />
+              <text class="t-name" x="154" y={p.y + 18}>{p.label}</text>
+            </>
+          ))
+        }
+        <path class="s-line" d="M296 62.5H312.5M296 98.5H312.5M296 134.5H312.5M312.5 62.5V134.5M312.5 98.5H424" />
+        <path class="s-chev" d="M409 95.5L412 98.5L409 101.5" />
+        <rect class="f-pad" {...pad(424, 98.5)} width="4" height="4" />
+
+        <rect class="s-box" x="424.5" y="64.5" width="87" height="67" />
+        <text class="t-name" x="432" y="90">Providers,</text>
+        <text class="t-name" x="432" y="106">MCP</text>
+        <text class="t-mono" x="432" y="122">your keys</text>
+
+        <path class="s-line" d="M220.5 148V176" />
+        <rect class="s-box" x="124.5" y="176.5" width="271" height="55" />
+        <text class="t-mono" x="136" y="198">Postgres: configuration and logs</text>
+        <text class="t-mono" x="136" y="216">Redis-compatible store: events and limits</text>
+      </svg>
+    </div>
+    <p class="arch-hint" aria-hidden="true">Scroll sideways to see the whole diagram.</p>
+    <figcaption class="arch-caption">
+      The cluster profile runs identical gateways behind a load balancer, with a shared encryption key,
+      Postgres for configuration and logs, and a Redis-compatible store for events, limits and circuit state.
+      You operate those services. See the <a href="/docs/guides/kubernetes/">cluster deployment guide</a>.
+    </figcaption>
+  </figure>
+</div>

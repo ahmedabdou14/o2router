@@ -1,0 +1,13 @@
+endpoints:
+  - name: gateway
+    url: "http://o2router:${GATEWAY_PORT}/livez"
+    interval: 30s
+    conditions: ["[STATUS] == 200"]
+  - name: dashboard
+    url: "http://o2router-ui:8082/livez"
+    interval: 30s
+    conditions: ["[STATUS] == 200"]
+  - name: openobserve
+    url: "http://openobserve:5080/healthz"
+    interval: 30s
+    conditions: ["[STATUS] == 200"]

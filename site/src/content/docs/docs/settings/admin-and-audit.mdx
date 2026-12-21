@@ -1,0 +1,83 @@
+---
+title: Private Admin API and Audit
+description: Enable the separate admin listener, verify access, and export an audit trail to a file or webhook.
+---
+
+import ConfigExample from '../../../../components/ConfigExample.astro';
+
+## Enable a private admin listener
+
+The admin listener is off by default. Enable it for dashboard access or management automation. It serves `/api/*`, `/ws`, and `/metrics` on a different port from inference. This example binds to loopback:
+
+<ConfigExample id="settings/admin-listener" surface="gateway" helm={false} />
+
+For a private address beyond loopback, set `admin_api.allow_non_loopback: true` and restrict which peers can reach it. Use `admin_api.edge` for per-listener checks such as `allowed_cidrs`. Server-wide limits such as the header buffer belong under the gateway's [top-level `edge`](/docs/settings/public-edge/).
+
+On the CLI, either of these enables the listener at the same address. It overrides `admin_api.enabled` and `admin_api.listen` but keeps the rest of the section:
+
+```bash
+o2router -admin-listen 127.0.0.1:8081
+O2ROUTER_ADMIN_LISTEN=127.0.0.1:8081 o2router
+```
+
+In Helm, set `gateway.adminApi.enabled: true` and use `gateway.adminApi.port` to change the port. `dashboard.enabled` also turns on the admin listener. The chart sets the pod's bind address and creates a private ClusterIP Service. Do not copy the loopback `listen` value into Helm. See [Dashboard and admin listener](/docs/guides/kubernetes/#dashboard-and-admin-listener) for network and credential setup.
+
+On a new deployment with the setup lock active, supply `O2ROUTER_SETUP_TOKEN` to the gateway process from your secret store. Use the same token from your operator shell to check access. If the gateway already uses an admin login, use an authenticated admin session instead.
+
+```bash
+ADMIN_URL=http://127.0.0.1:8081
+curl -i "$ADMIN_URL/livez"
+curl -fsS -H "X-Bifrost-Setup-Token: $O2ROUTER_SETUP_TOKEN" \
+  "$ADMIN_URL/api/o2router/status"
+```
+
+The probe returns `200` with `ok`. The authenticated status call returns a secret-free JSON snapshot. Calling the same status path on the inference port returns `404`.
+
+## Store or forward audit records
+
+Without a sink, O2 Router writes audit entries to the gateway log and keeps a bounded in-memory feed. Add a writable `file_path` for JSON Lines, a `webhook_url` for async HTTP delivery, or both. The example uses an HTTPS receiver and a persistent path for deferred deliveries. Replace the URL and load `O2ROUTER_AUDIT_TOKEN` before starting. For file-only export, omit all three `webhook_*` keys in the example.
+
+<ConfigExample id="settings/admin-audit" surface="gateway" helm={false} />
+
+Use the following values for a single gateway replica in Helm. `gateway.persistence` makes `/app/data` survive pod replacement. Keep the token and setup credential in the referenced Secret.
+
+```yaml
+gateway:
+  adminApi:
+    enabled: true
+    port: 8081
+  envFrom:
+    - secretRef:
+        name: o2router-admin-secrets
+  persistence:
+    enabled: true
+  o2routerYaml:
+    admin_api:
+      audit:
+        file_path: /app/data/admin-audit.jsonl
+        webhook_url: https://audit.example.com/events
+        webhook_token: env.O2ROUTER_AUDIT_TOKEN
+        webhook_spool_path: /app/data/admin-audit-spool.db
+```
+
+Built-in file and webhook sinks omit before/after snapshots by default. The webhook spool is bounded and local to the replica. See the [audit options](/docs/configuration/#top-level-o2routeryaml-sections) for retention and delivery settings.
+
+Set `admin_api.audit.audit_reads: true` to also record `GET` and `HEAD` calls to `/api/*` when Bifrost leaves a verified credential on the request, including reads of the audit feed itself. Use a setup token or admin session for audited reads. Bifrost OSS does not leave an authentication marker for plain HTTP Basic; O2 Router does not infer a verified caller from the Authorization header. Read records contain the path and status, not query strings or response bodies. Unattributed reads and `OPTIONS` requests are skipped.
+
+`credential` names the credential Bifrost accepted (sessions are fingerprinted). `principal` identifies the upstream account when known. A shared setup token identifies `setup`, not an individual operator. Dashboard actor headers are separate, claimed attribution. When a team or virtual key changes parent, `old_owner` and `new_owner` retain the parent IDs even with snapshots disabled; `{}` means unowned.
+
+In Go, `gateway.WithAdminAPI` enables the listener and takes the built-in sink settings through `gateway.AdminAPIConfig.Audit`. To attach your own sink, implement `gateway.AuditSink` or adapt a function:
+
+```go
+gw, err := gateway.New(
+	gateway.WithAdminAPI(gateway.AdminAPIConfig{Enabled: true, Listen: "127.0.0.1:8081"}),
+	gateway.WithAuditSink(gateway.AuditSinkFunc(func(_ context.Context, entry gateway.AuditEntry) error {
+		slog.Info("admin change", "event", entry.EventName, "target_type", entry.TargetType)
+		return nil
+	})),
+)
+```
+
+A custom Go sink receives the full record, including snapshots when present. There is no separate CLI flag or management write to change audit sinks at runtime. Admin MCP (`admin_api.bifrost_mcp`) is off by default; changes through it bypass this audit feed.
+
+On a test deployment, make one approved change through the admin HTTP API, such as [updating an engine setting](/docs/settings/engine/#update-a-running-gateway). Look for its `event_name` in authenticated `GET /api/o2router/audit`, then confirm the same event appears in the JSONL file or reaches the receiver.

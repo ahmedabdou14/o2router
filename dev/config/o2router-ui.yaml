@@ -1,0 +1,9 @@
+# Local development dashboard server profile used by `task dev`.
+# api_url names the o2router container on the compose network, which is plain
+# http to a non-loopback host, so it has to be allowed explicitly.
+
+api_url: "http://o2router:8081"
+allow_insecure_upstream: true
+
+branding:
+  title: "O2 Router Dev"

@@ -1,0 +1,73 @@
+---
+title: Configure a built-in plugin in Go
+description: Use the settings from a plugin recipe in an embedded gateway, or let a custom CLI read o2router.yaml.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import embedExample from '../../../../examples/plugins/embed.go?raw';
+
+For the stock `o2router` binary, use the YAML tab in a [plugin recipe](/docs/plugins/). Use the Go tab when your application constructs the gateway itself. Both paths pass the plugin's own section to the same factory. Omit the outer `plugins` and `limits` keys in Go.
+
+## Set up a separate Go module
+
+[Go ignores replacements declared by dependencies](https://go.dev/ref/mod#go-mod-file-replace). The pinned Bifrost client requires the `maximhq/mcp-go` replacement for request capabilities and header isolation, so copy the `replace` directive from O2 Router's `go.mod` into your own module.
+
+From a remote GitHub module:
+
+```bash
+export GOWORK=off
+go mod edit \
+  -replace=github.com/mark3labs/mcp-go=github.com/maximhq/mcp-go@v0.0.0-20261201222051-03f9d89f8289
+go get github.com/ahmedabdou14/o2router@main
+go mod tidy
+```
+
+Or from a local checkout:
+
+```bash
+router=../o2router
+go mod edit -require=github.com/ahmedabdou14/o2router@v0.0.0 \
+  -replace=github.com/ahmedabdou14/o2router="$router"
+sed -n 's/^replace //p' "$router/go.mod" | while read -r from _ to version; do
+  go mod edit -replace="$from=$to@$version"
+done
+```
+
+Add the import below to your program, then run `go mod tidy`. Refresh the replacement when you update O2 Router.
+
+## Use the CLI settings in a Go program
+
+```go
+import "github.com/ahmedabdou14/o2router"
+
+// Inside your startup function:
+gw, err := o2router.New(ctx)
+if err != nil {
+    return err
+}
+return gw.Run(ctx)
+```
+
+The SDK reads [the same environment and YAML](/docs/settings/process-and-egress/) as the gateway command. It leaves your process arguments alone. The constructor loads all enabled built-in sections. For example, `APP_PORT=9000` overrides `port: 8080` in the file. Use `gateway.New` instead to supply all options in code.
+
+## Set policy in code
+
+Take `LimitsSettings` from the [limits recipe](/docs/plugins/limits/) and put it in the same Go package as this example. The factory checks the fields, resolves `env.NAME` references, and constructs the plugin. Use the factory's own placement and order so the plugin sees the same request lifecycle as it does in the stock gateway.
+
+<Code code={embedExample.trimEnd()} lang="go" title="embed.go" />
+
+`appDir` holds the engine's `config.json` with your configured providers. The example constructs a gateway without starting a listener.
+
+For another recipe, replace both `limits.Factory()` and `LimitsSettings()` with the matching pair. Supply your application's logger, meter and outbound policy where needed. If you embed API keys with client CIDR rules, the edge must pass the resolved client IP to the API keys plugin. The stock CLI wires this automatically. A custom embedder sets `edge.Config.EmitClientIPHeader` only when that plugin is present to consume it.
+
+## Choose who owns shutdown
+
+Use `gw.Run(ctx)` only in a standalone command. It owns process signals, can send `SIGTERM` to the process on cancellation and calls `Close` before returning.
+
+In an existing server, call `gw.Bootstrap(ctx)` once and serve `gw.Handler()`. Keep the gateway for the lifetime of the process. On shutdown, stop accepting requests and drain your HTTP server, including open streams, before calling `gw.Close()`. The embedded server does not expose a shutdown hook for every background worker.
+
+Make `Cleanup` idempotent for a plugin that implements both LLM and MCP hooks. Bifrost shuts down each registration separately, so the same instance can receive more than one cleanup call. Release shared resources only once.
+
+## Keep policy in a file with a custom binary
+
+If you want the normal CLI, config loading, client-IP wiring and shutdown behavior, pass the factories you want to `gateway.Main`. For example, `gateway.Main(ctx, limits.Factory(), usage.Factory())` makes those two plugins available; it does **not** enable either one. Enable them in `o2router.yaml`, or in `gateway.o2routerYaml` in the Helm chart. To write a new plugin instead, follow [Build a Go plugin](/docs/guides/extend-with-go/).

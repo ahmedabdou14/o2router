@@ -1,0 +1,9 @@
+/* Without JavaScript every tab panel shows and controls that need scripts are hidden. */
+[data-tabpanel][hidden] {
+  display: block;
+}
+
+[role='tablist'],
+[data-js-only] {
+  display: none;
+}

@@ -1,0 +1,39 @@
+# A logs-only Collector Contrib pipeline. Mount the gateway's JSONL directory
+# read-only and the collector's checkpoint/queue directory read-write.
+extensions:
+  file_storage/audit:
+    directory: /var/lib/otelcol/audit
+    create_directory: true
+
+receivers:
+  filelog/audit:
+    include: [/var/log/o2router/admin-audit.jsonl]
+    start_at: beginning
+    storage: file_storage/audit
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 0s
+    operators:
+      - type: json_parser
+        parse_to: body
+        timestamp:
+          parse_from: body.timestamp
+          layout_type: gotime
+          layout: '2006-01-02T15:04:05.999999999Z07:00'
+
+exporters:
+  otlp_http/audit:
+    logs_endpoint: ${env:O2ROUTER_AUDIT_OTLP_LOGS_URL}
+    headers:
+      Authorization: ${env:O2ROUTER_AUDIT_OTLP_AUTHORIZATION}
+    sending_queue:
+      storage: file_storage/audit
+    retry_on_failure:
+      max_elapsed_time: 0s
+
+service:
+  extensions: [file_storage/audit]
+  pipelines:
+    logs/audit:
+      receivers: [filelog/audit]
+      exporters: [otlp_http/audit]

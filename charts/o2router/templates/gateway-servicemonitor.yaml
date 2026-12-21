@@ -1,0 +1,24 @@
+{{- with .Values.gateway.serviceMonitor }}
+{{- if .enabled }}
+{{- if not (include "o2router.adminEnabled" $) }}
+{{- fail "gateway.serviceMonitor scrapes /metrics on the admin listener: set gateway.adminApi.enabled or dashboard.enabled" }}
+{{- end }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "o2router.gateway.fullname" $ | quote }}
+  labels:
+    {{- include "o2router.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: gateway
+    {{- with .labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "o2router.selectorLabels" (dict "ctx" $ "component" "gateway") | nindent 6 }}
+      o2router.dev/listener: admin
+  endpoints:
+    {{- list (merge (dict "port" "admin" "path" "/metrics" "interval" .interval "scrapeTimeout" .scrapeTimeout) .endpointConfig) | toYaml | nindent 4 }}
+{{- end }}
+{{- end }}

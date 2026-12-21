@@ -1,0 +1,26 @@
+name: Feature request
+description: Propose a capability, plugin enhancement, or operational improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What operational or gateway requirement are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the configuration, API, or operational behavior you expect.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Existing Bifrost OSS capabilities, workarounds, or trade-offs you evaluated.
+    validations:
+      required: false

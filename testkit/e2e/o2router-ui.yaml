@@ -1,0 +1,6 @@
+api_url: "http://127.0.0.1:18081"
+# The setting under test. It is the default, and stays explicit here.
+air_gap_ui: true
+
+branding:
+  title: "O2 Router E2E"

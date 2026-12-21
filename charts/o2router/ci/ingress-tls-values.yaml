@@ -1,0 +1,29 @@
+# Inference and dashboard behind an Ingress controller with TLS.
+gateway:
+  ingress:
+    enabled: true
+    className: nginx
+    annotations:
+      nginx.ingress.kubernetes.io/proxy-body-size: 10m
+      nginx.ingress.kubernetes.io/proxy-read-timeout: "600"
+    hosts:
+      - host: ai.example.internal
+        paths:
+          - path: /
+            pathType: Prefix
+    tls:
+      - secretName: o2router-tls
+        hosts: [ai.example.internal]
+dashboard:
+  enabled: true
+  ingress:
+    enabled: true
+    className: nginx
+    hosts:
+      - host: dashboard.example.internal
+        paths:
+          - path: /
+            pathType: Prefix
+    tls:
+      - secretName: o2router-dashboard-tls
+        hosts: [dashboard.example.internal]

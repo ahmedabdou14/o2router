@@ -1,0 +1,45 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "o2router.gateway.fullname" . | quote }}
+  labels:
+    {{- include "o2router.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+  {{- with .Values.gateway.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.gateway.service.type | quote }}
+  selector:
+    {{- include "o2router.selectorLabels" (dict "ctx" . "component" "gateway") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ include "o2router.int" .Values.gateway.service.port }}
+      targetPort: http
+      protocol: TCP
+{{- if include "o2router.adminEnabled" . }}
+---
+# Admin listener: ClusterIP only, never exposed by the chart's Ingress.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "o2router.admin.fullname" . | quote }}
+  labels:
+    {{- include "o2router.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+    o2router.dev/listener: admin
+  {{- with .Values.gateway.adminApi.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "o2router.selectorLabels" (dict "ctx" . "component" "gateway") | nindent 4 }}
+  ports:
+    - name: admin
+      port: {{ include "o2router.int" .Values.gateway.adminApi.port }}
+      targetPort: admin
+      protocol: TCP
+{{- end }}

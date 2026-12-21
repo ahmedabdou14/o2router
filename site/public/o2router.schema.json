@@ -1,0 +1,1797 @@
+{
+  "type": "object",
+  "properties": {
+    "host": {
+      "type": "string"
+    },
+    "port": {
+      "type": [
+        "null",
+        "integer"
+      ]
+    },
+    "log_level": {
+      "type": "string"
+    },
+    "drain_timeout": {
+      "type": [
+        "string",
+        "integer"
+      ],
+      "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+    },
+    "edge": {
+      "type": [
+        "null",
+        "object"
+      ],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "passthrough",
+            "allowlist"
+          ]
+        },
+        "allowed_groups": {
+          "type": [
+            "null",
+            "array"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "extra_routes": {
+          "type": [
+            "null",
+            "array"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "max_body_bytes": {
+          "type": "integer"
+        },
+        "body_budget_bytes": {
+          "type": "integer"
+        },
+        "header_timeout": {
+          "type": [
+            "string",
+            "integer"
+          ],
+          "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+        },
+        "body_timeout": {
+          "type": [
+            "string",
+            "integer"
+          ],
+          "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+        },
+        "idle_timeout": {
+          "type": [
+            "string",
+            "integer"
+          ],
+          "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+        },
+        "send_timeout": {
+          "type": [
+            "string",
+            "integer"
+          ],
+          "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+        },
+        "max_connections": {
+          "type": "integer"
+        },
+        "max_headers": {
+          "type": "integer"
+        },
+        "max_header_bytes": {
+          "type": "integer"
+        },
+        "harden_headers": {
+          "type": "boolean"
+        },
+        "reject_transfer_encoding": {
+          "type": "boolean"
+        },
+        "strip_headers": {
+          "type": [
+            "null",
+            "array"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "strip_upstream_headers": {
+          "type": "boolean"
+        },
+        "preserve_upstream_headers": {
+          "type": [
+            "null",
+            "array"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "trusted_proxies": {
+          "type": [
+            "null",
+            "array"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "trusted_proxy_hops": {
+          "type": "integer"
+        },
+        "allowed_cidrs": {
+          "type": [
+            "null",
+            "array"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "restrict_cors": {
+          "type": "boolean"
+        },
+        "allowed_origins": {
+          "type": [
+            "null",
+            "array"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "admin_api": {
+      "type": [
+        "null",
+        "object"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "listen": {
+          "type": "string"
+        },
+        "allow_non_loopback": {
+          "type": "boolean"
+        },
+        "bifrost_mcp": {
+          "type": "boolean"
+        },
+        "mcp_oauth_consent": {
+          "type": "boolean"
+        },
+        "edge": {
+          "type": [
+            "null",
+            "object"
+          ],
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "passthrough",
+                "allowlist"
+              ]
+            },
+            "allowed_groups": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "string"
+              }
+            },
+            "extra_routes": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "string"
+              }
+            },
+            "max_body_bytes": {
+              "type": "integer"
+            },
+            "body_budget_bytes": {
+              "type": "integer"
+            },
+            "header_timeout": {
+              "type": [
+                "string",
+                "integer"
+              ],
+              "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+            },
+            "body_timeout": {
+              "type": [
+                "string",
+                "integer"
+              ],
+              "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+            },
+            "idle_timeout": {
+              "type": [
+                "string",
+                "integer"
+              ],
+              "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+            },
+            "send_timeout": {
+              "type": [
+                "string",
+                "integer"
+              ],
+              "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+            },
+            "max_connections": {
+              "type": "integer"
+            },
+            "max_headers": {
+              "type": "integer"
+            },
+            "max_header_bytes": {
+              "type": "integer"
+            },
+            "harden_headers": {
+              "type": "boolean"
+            },
+            "reject_transfer_encoding": {
+              "type": "boolean"
+            },
+            "strip_headers": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "string"
+              }
+            },
+            "strip_upstream_headers": {
+              "type": "boolean"
+            },
+            "preserve_upstream_headers": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "string"
+              }
+            },
+            "trusted_proxies": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "string"
+              }
+            },
+            "trusted_proxy_hops": {
+              "type": "integer"
+            },
+            "allowed_cidrs": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "string"
+              }
+            },
+            "restrict_cors": {
+              "type": "boolean"
+            },
+            "allowed_origins": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "audit": {
+          "type": [
+            "null",
+            "object"
+          ],
+          "properties": {
+            "audit_reads": {
+              "type": "boolean"
+            },
+            "file_path": {
+              "type": "string"
+            },
+            "webhook_url": {
+              "type": "string"
+            },
+            "webhook_token": {
+              "type": "string"
+            },
+            "allow_http": {
+              "type": "boolean"
+            },
+            "webhook_timeout": {
+              "type": [
+                "string",
+                "integer"
+              ],
+              "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+            },
+            "include_snapshots": {
+              "type": "boolean"
+            },
+            "webhook_spool_path": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "egress": {
+      "type": [
+        "null",
+        "object"
+      ],
+      "properties": {
+        "ca_file": {
+          "type": "string"
+        },
+        "proxy_url": {
+          "type": "string"
+        },
+        "proxy_bypass": {
+          "type": [
+            "null",
+            "array"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "cluster": {
+      "type": [
+        "null",
+        "object"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "backend": {
+          "type": "string",
+          "enum": [
+            "valkey",
+            "noop"
+          ]
+        },
+        "node_id": {
+          "type": "string"
+        },
+        "valkey_url": {
+          "type": "string"
+        },
+        "key_prefix": {
+          "type": "string"
+        },
+        "max_stream_len": {
+          "type": "integer"
+        },
+        "read_block": {
+          "type": [
+            "string",
+            "integer"
+          ],
+          "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+        },
+        "reconcile_interval": {
+          "type": [
+            "string",
+            "integer"
+          ],
+          "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+        },
+        "on_non_scalable": {
+          "type": "string",
+          "enum": [
+            "fail",
+            "warn"
+          ]
+        },
+        "block_single_node_governance": {
+          "type": [
+            "null",
+            "boolean"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "plugins": {
+      "type": [
+        "null",
+        "object"
+      ],
+      "properties": {
+        "scrub": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "scrub_errors": {
+              "type": [
+                "null",
+                "boolean"
+              ]
+            },
+            "failure_message": {
+              "type": "string"
+            },
+            "strip_response_headers": {
+              "type": [
+                "null",
+                "boolean"
+              ]
+            },
+            "strip_prefixes": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "string"
+              }
+            },
+            "preserve_headers": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "jwtauth": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "issuers": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "object",
+                "properties": {
+                  "issuer": {
+                    "type": "string"
+                  },
+                  "audience": {
+                    "type": "string"
+                  },
+                  "client_id": {
+                    "type": "string"
+                  },
+                  "skip_client_check": {
+                    "type": "boolean"
+                  },
+                  "allowed_algs": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "vk_claim": {
+                    "type": "string"
+                  },
+                  "static_vk": {
+                    "type": "string"
+                  },
+                  "claim_to_vk_claim": {
+                    "type": "string"
+                  },
+                  "claim_to_vk": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    }
+                  },
+                  "subject_claim": {
+                    "type": "string"
+                  },
+                  "subjects": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    }
+                  },
+                  "user_claim": {
+                    "type": "string"
+                  },
+                  "user_id_prefix": {
+                    "type": "string"
+                  },
+                  "email_claim": {
+                    "type": "string"
+                  },
+                  "admit_users_without_vk": {
+                    "type": "boolean"
+                  },
+                  "jwks_refresh_interval": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ],
+                    "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+                  },
+                  "unknown_kid_cooldown": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ],
+                    "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+                  },
+                  "static_jwks_path": {
+                    "type": "string"
+                  },
+                  "jwks_cache_path": {
+                    "type": "string"
+                  },
+                  "max_token_lifetime": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ],
+                    "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "require_auth": {
+              "type": "boolean"
+            },
+            "passthrough_non_jwt": {
+              "type": "boolean"
+            },
+            "strip_bearer": {
+              "type": [
+                "null",
+                "boolean"
+              ]
+            },
+            "verify_timeout": {
+              "type": [
+                "string",
+                "integer"
+              ],
+              "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+            }
+          },
+          "additionalProperties": false
+        },
+        "apikeys": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "backend": {
+              "type": "string"
+            },
+            "mode": {
+              "type": "string"
+            },
+            "db_path": {
+              "type": "string"
+            },
+            "providers": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "string"
+              }
+            },
+            "keys": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "hash": {
+                    "type": "string"
+                  },
+                  "user": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "email": {
+                        "type": "string"
+                      },
+                      "cidrs": {
+                        "type": [
+                          "null",
+                          "array"
+                        ],
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "team": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "email": {
+                        "type": "string"
+                      },
+                      "cidrs": {
+                        "type": [
+                          "null",
+                          "array"
+                        ],
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "customer": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "email": {
+                        "type": "string"
+                      },
+                      "cidrs": {
+                        "type": [
+                          "null",
+                          "array"
+                        ],
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "cidrs": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "allowed_models": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "allowed_mcp_tools": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "dedicated_models": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "default_fallbacks": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "expires_at": {
+                    "type": [
+                      "null",
+                      "string"
+                    ]
+                  },
+                  "revoked_at": {
+                    "type": [
+                      "null",
+                      "string"
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "dsn": {
+              "type": "string"
+            },
+            "table": {
+              "type": "string"
+            },
+            "listen_channel": {
+              "type": "string"
+            },
+            "sync_interval": {
+              "type": [
+                "string",
+                "integer"
+              ],
+              "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+            },
+            "full_reconcile_interval": {
+              "type": [
+                "string",
+                "integer"
+              ],
+              "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+            },
+            "stale_after": {
+              "type": [
+                "string",
+                "integer"
+              ],
+              "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+            },
+            "max_stale": {
+              "type": [
+                "string",
+                "integer"
+              ],
+              "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+            },
+            "connect_timeout": {
+              "type": [
+                "string",
+                "integer"
+              ],
+              "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+            }
+          },
+          "additionalProperties": false
+        },
+        "routing": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "max_chain": {
+              "type": "integer"
+            },
+            "first_token_timeout": {
+              "type": [
+                "string",
+                "integer"
+              ],
+              "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+            },
+            "presets": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "models": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "weights": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "number"
+                    }
+                  },
+                  "sticky_by": {
+                    "type": "string"
+                  },
+                  "canary_guard": {
+                    "type": [
+                      "null",
+                      "object"
+                    ],
+                    "properties": {
+                      "enabled": {
+                        "type": "boolean"
+                      },
+                      "min_samples": {
+                        "type": "integer"
+                      },
+                      "max_error_rate": {
+                        "type": "number"
+                      },
+                      "max_latency": {
+                        "type": [
+                          "string",
+                          "integer"
+                        ],
+                        "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+                      },
+                      "cooldown": {
+                        "type": [
+                          "string",
+                          "integer"
+                        ],
+                        "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+                      },
+                      "auto_demote_only": {
+                        "type": "boolean"
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "shadow": {
+                    "type": [
+                      "null",
+                      "object"
+                    ],
+                    "properties": {
+                      "enabled": {
+                        "type": "boolean"
+                      },
+                      "allow_privacy_mirroring": {
+                        "type": "boolean"
+                      },
+                      "target_url": {
+                        "type": "string"
+                      },
+                      "model": {
+                        "type": "string"
+                      },
+                      "sample_rate": {
+                        "type": "number"
+                      },
+                      "timeout": {
+                        "type": [
+                          "string",
+                          "integer"
+                        ],
+                        "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+                      },
+                      "max_concurrent": {
+                        "type": "integer"
+                      },
+                      "allow_http": {
+                        "type": "boolean"
+                      },
+                      "headers": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "provider": {
+                    "type": [
+                      "null",
+                      "object"
+                    ],
+                    "properties": {
+                      "order": {
+                        "type": [
+                          "null",
+                          "array"
+                        ],
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "only": {
+                        "type": [
+                          "null",
+                          "array"
+                        ],
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "ignore": {
+                        "type": [
+                          "null",
+                          "array"
+                        ],
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "allow_fallbacks": {
+                        "type": [
+                          "null",
+                          "boolean"
+                        ]
+                      },
+                      "data_collection": {
+                        "type": "string"
+                      },
+                      "sort": {
+                        "type": "string"
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "first_token_timeout": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ],
+                    "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "shadow": {
+              "type": [
+                "null",
+                "object"
+              ],
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "allow_privacy_mirroring": {
+                  "type": "boolean"
+                },
+                "target_url": {
+                  "type": "string"
+                },
+                "model": {
+                  "type": "string"
+                },
+                "sample_rate": {
+                  "type": "number"
+                },
+                "timeout": {
+                  "type": [
+                    "string",
+                    "integer"
+                  ],
+                  "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+                },
+                "max_concurrent": {
+                  "type": "integer"
+                },
+                "allow_http": {
+                  "type": "boolean"
+                },
+                "headers": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  }
+                }
+              },
+              "additionalProperties": false
+            },
+            "zdr_providers": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "string"
+              }
+            },
+            "circuit_breaker": {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "type": [
+                    "null",
+                    "boolean"
+                  ]
+                },
+                "failure_threshold": {
+                  "type": "integer"
+                },
+                "cooldown": {
+                  "type": [
+                    "string",
+                    "integer"
+                  ],
+                  "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+                },
+                "half_open_max_probes": {
+                  "type": "integer"
+                },
+                "ewma_alpha": {
+                  "type": "number"
+                },
+                "max_endpoints": {
+                  "type": "integer"
+                },
+                "valkey_url": {
+                  "type": "string"
+                },
+                "valkey_prefix": {
+                  "type": "string"
+                },
+                "sync_interval": {
+                  "type": [
+                    "string",
+                    "integer"
+                  ],
+                  "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+                },
+                "valkey_timeout": {
+                  "type": [
+                    "string",
+                    "integer"
+                  ],
+                  "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        "pii": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "mode": {
+              "type": "string"
+            },
+            "backend": {
+              "type": "string"
+            },
+            "entities": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "string"
+              }
+            },
+            "overrides": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "mode": {
+                    "type": "string"
+                  },
+                  "entities": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "secret_scanner": {
+              "type": "boolean"
+            },
+            "prompt_injection": {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "mode": {
+                  "type": "string"
+                },
+                "threshold": {
+                  "type": "number"
+                },
+                "max_chars": {
+                  "type": "integer"
+                },
+                "custom_patterns": {
+                  "type": [
+                    "null",
+                    "array"
+                  ],
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "classifier_url": {
+                  "type": "string"
+                },
+                "classifier_timeout": {
+                  "type": [
+                    "string",
+                    "integer"
+                  ],
+                  "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+                },
+                "allow_http": {
+                  "type": "boolean"
+                }
+              },
+              "additionalProperties": false
+            },
+            "max_chars": {
+              "type": "integer"
+            },
+            "fail_closed": {
+              "type": [
+                "null",
+                "boolean"
+              ]
+            },
+            "allow_non_text": {
+              "type": "boolean"
+            },
+            "emit_header": {
+              "type": [
+                "null",
+                "boolean"
+              ]
+            },
+            "presidio_endpoints": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "default_language": {
+              "type": "string"
+            },
+            "timeout": {
+              "type": [
+                "string",
+                "integer"
+              ],
+              "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+            },
+            "concurrency": {
+              "type": "integer"
+            },
+            "max_in_flight": {
+              "type": "integer"
+            },
+            "part_chars": {
+              "type": "integer"
+            }
+          },
+          "additionalProperties": false
+        },
+        "compaction": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "input_budgets_bytes": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer"
+              }
+            },
+            "summarizer_model": {
+              "type": "string"
+            },
+            "summarizer_input_bytes": {
+              "type": "integer"
+            },
+            "max_summary_tokens": {
+              "type": "integer"
+            },
+            "keep_recent_turns": {
+              "type": "integer"
+            },
+            "prompt": {
+              "type": "string"
+            },
+            "summary_prefix": {
+              "type": [
+                "null",
+                "string"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        "limits": {
+          "type": "object",
+          "properties": {
+            "token_counts_per_minute": {
+              "type": [
+                "null",
+                "integer"
+              ]
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "backend": {
+              "type": "string"
+            },
+            "valkey_url": {
+              "type": "string"
+            },
+            "fail_mode": {
+              "type": "string"
+            },
+            "timeout": {
+              "type": [
+                "string",
+                "integer"
+              ],
+              "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+            },
+            "lease": {
+              "type": [
+                "string",
+                "integer"
+              ],
+              "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+            },
+            "window": {
+              "type": [
+                "string",
+                "integer"
+              ],
+              "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+            },
+            "max_hold": {
+              "type": [
+                "string",
+                "integer"
+              ],
+              "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+            },
+            "rules": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "object",
+                "properties": {
+                  "scope": {
+                    "type": "string"
+                  },
+                  "requests_per_minute": {
+                    "type": "integer"
+                  },
+                  "tokens_per_minute": {
+                    "type": "integer"
+                  },
+                  "max_in_flight": {
+                    "type": "integer"
+                  },
+                  "budgets": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "window": {
+                          "type": "string"
+                        },
+                        "limit_usd": {
+                          "type": "number"
+                        },
+                        "alert_thresholds": {
+                          "type": [
+                            "null",
+                            "array"
+                          ],
+                          "items": {
+                            "type": "number"
+                          }
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  },
+                  "quotas": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "window": {
+                          "type": "string"
+                        },
+                        "max_requests": {
+                          "type": "integer"
+                        },
+                        "max_tokens": {
+                          "type": "integer"
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "overrides": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "scope": {
+                    "type": "string"
+                  },
+                  "requests_per_minute": {
+                    "type": "integer"
+                  },
+                  "tokens_per_minute": {
+                    "type": "integer"
+                  },
+                  "max_in_flight": {
+                    "type": "integer"
+                  },
+                  "budgets": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "window": {
+                          "type": "string"
+                        },
+                        "limit_usd": {
+                          "type": "number"
+                        },
+                        "alert_thresholds": {
+                          "type": [
+                            "null",
+                            "array"
+                          ],
+                          "items": {
+                            "type": "number"
+                          }
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  },
+                  "quotas": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "window": {
+                          "type": "string"
+                        },
+                        "max_requests": {
+                          "type": "integer"
+                        },
+                        "max_tokens": {
+                          "type": "integer"
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "cachesalt": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "scope": {
+              "type": "string"
+            },
+            "hmac_secret": {
+              "type": "string"
+            },
+            "salt_param": {
+              "type": "string"
+            },
+            "anonymous_policy": {
+              "type": "string"
+            },
+            "providers": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "string"
+              }
+            },
+            "strict_extra_params": {
+              "type": "boolean"
+            },
+            "allowed_extra_params": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "string"
+              }
+            },
+            "blocked_extra_params": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "string"
+              }
+            },
+            "on_disallowed": {
+              "type": "string"
+            },
+            "block_async": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
+        "mcpguard": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "block_stdio": {
+              "type": [
+                "null",
+                "boolean"
+              ]
+            },
+            "allow_openapi": {
+              "type": "boolean"
+            },
+            "allow_http": {
+              "type": "boolean"
+            },
+            "allowed_cidrs": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "string"
+              }
+            },
+            "allowed_hosts": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "string"
+              }
+            },
+            "denied_cidrs": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "string"
+              }
+            },
+            "dial_timeout": {
+              "type": [
+                "string",
+                "integer"
+              ],
+              "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+            },
+            "tool_timeout": {
+              "type": [
+                "string",
+                "integer"
+              ],
+              "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+            },
+            "max_redirects": {
+              "type": "integer"
+            },
+            "default_tool_policy": {
+              "type": "string"
+            },
+            "rules": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "object",
+                "properties": {
+                  "scope": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "allow_clients": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "deny_clients": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "allow_tools": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "deny_tools": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "usage": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "spool_dir": {
+              "type": "string"
+            },
+            "write_ahead": {
+              "type": "boolean"
+            },
+            "flush_every": {
+              "type": [
+                "string",
+                "integer"
+              ],
+              "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+            },
+            "batch_size": {
+              "type": "integer"
+            },
+            "send_timeout": {
+              "type": [
+                "string",
+                "integer"
+              ],
+              "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+            },
+            "drain_timeout": {
+              "type": [
+                "string",
+                "integer"
+              ],
+              "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+            },
+            "per_attempt": {
+              "type": "boolean"
+            },
+            "cancel_tokenizer": {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "endpoint": {
+                  "type": "string"
+                },
+                "endpoints": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  }
+                },
+                "timeout": {
+                  "type": [
+                    "string",
+                    "integer"
+                  ],
+                  "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+                },
+                "max_text_bytes": {
+                  "type": "integer"
+                },
+                "allow_http": {
+                  "type": "boolean"
+                },
+                "headers": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  }
+                }
+              },
+              "additionalProperties": false
+            },
+            "sinks": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "object",
+                "properties": {
+                  "fields": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "type": "string"
+                  },
+                  "url": {
+                    "type": "string"
+                  },
+                  "token": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "single_event": {
+                    "type": "boolean"
+                  },
+                  "allow_http": {
+                    "type": "boolean"
+                  },
+                  "headers": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    }
+                  },
+                  "spool_path": {
+                    "type": "string"
+                  },
+                  "only_tokens": {
+                    "type": "boolean"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "o2router.yaml",
+  "additionalProperties": false
+}

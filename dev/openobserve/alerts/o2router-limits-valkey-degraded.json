@@ -1,0 +1,28 @@
+{
+  "name": "o2router-limits-valkey-degraded",
+  "stream_type": "metrics",
+  "stream_name": "o2router_limits_valkey_degraded",
+  "is_real_time": false,
+  "query_condition": {
+    "type": "promql",
+    "promql": "max by (service_name, service_instance_id) (max_over_time(o2router_limits_valkey_degraded[2m]))",
+    "promql_condition": {
+      "column": "value",
+      "operator": ">",
+      "value": 0
+    }
+  },
+  "trigger_condition": {
+    "period": 2,
+    "operator": ">=",
+    "threshold": 1,
+    "frequency": 1,
+    "frequency_type": "minutes",
+    "silence": 10
+  },
+  "destinations": [
+    "o2router-alerts"
+  ],
+  "enabled": true,
+  "pending_period_sec": 180
+}

@@ -1,0 +1,38 @@
+O2 Router {{ .Chart.AppVersion }} is installed as release {{ .Release.Name }} in namespace {{ .Release.Namespace }}.
+
+Inference API (OpenAI and Anthropic compatible):
+{{- if .Values.gateway.ingress.enabled }}
+{{- range .Values.gateway.ingress.hosts }}
+  http{{ if $.Values.gateway.ingress.tls }}s{{ end }}://{{ .host }}/v1/chat/completions
+{{- end }}
+{{- else }}
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "o2router.gateway.fullname" . }} 8080:{{ .Values.gateway.service.port }}
+  curl http://127.0.0.1:8080/livez
+  curl http://127.0.0.1:8080/readyz
+{{- end }}
+{{- if include "o2router.adminEnabled" . }}
+
+Admin listener (ClusterIP only, /api, /ws and /metrics):
+  http://{{ include "o2router.admin.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.gateway.adminApi.port }}
+{{- end }}
+{{- if .Values.dashboard.enabled }}
+
+Dashboard:
+{{- if .Values.dashboard.ingress.enabled }}
+{{- range .Values.dashboard.ingress.hosts }}
+  http{{ if $.Values.dashboard.ingress.tls }}s{{ end }}://{{ .host }}/
+{{- end }}
+{{- else }}
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "o2router.dashboard.fullname" . }} 8082:{{ .Values.dashboard.service.port }}
+  open http://127.0.0.1:8082/
+{{- end }}
+{{- end }}
+{{- if include "o2router.gateway.multiReplica" . }}
+
+Several gateway replicas share state through the Postgres stores in config.json and
+the Valkey event bus in o2router.yaml. If a store is still local, the pods stop at
+startup and their logs name every subsystem that cannot run on several nodes.
+{{- end }}
+
+Check the release with:
+  helm test {{ .Release.Name }} -n {{ .Release.Namespace }}

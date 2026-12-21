@@ -1,0 +1,12 @@
+{{- if and .Values.dashboard.enabled (not .Values.dashboard.existingConfigMap) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "o2router.dashboard.fullname" . | quote }}
+  labels:
+    {{- include "o2router.labels" . | nindent 4 }}
+    app.kubernetes.io/component: dashboard
+data:
+  o2router-ui.yaml: |
+    {{- include "o2router.dashboard.o2routerUiYaml" . | nindent 4 }}
+{{- end }}

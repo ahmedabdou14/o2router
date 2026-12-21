@@ -1,0 +1,39 @@
+meta {
+  name: Stream text completion
+  type: http
+  seq: 4
+}
+
+post {
+  url: {{baseUrl}}/v1/completions
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "model": "{{model}}",
+    "prompt": "Say hello.",
+    "max_tokens": 32,
+    "stream": true
+  }
+}
+
+assert {
+  res.status: eq 200
+}
+
+tests {
+  test("returns text completion events and a terminal marker", function () {
+    expect(res.getHeader("content-type")).to.include("text/event-stream");
+    const data = String(res.body).split(/\r?\n/).filter(line => line.startsWith("data:"))
+      .map(line => line.slice(5).trim());
+    expect(data.pop()).to.equal("[DONE]");
+    const chunks = data.map(line => JSON.parse(line));
+    expect(chunks.length).to.be.greaterThan(0);
+    expect(chunks.every(chunk => chunk.object === "text_completion")).to.equal(true);
+    const choices = chunks.flatMap(chunk => chunk.choices);
+    expect(choices.some(choice => choice.text?.length > 0)).to.equal(true);
+    expect(choices[choices.length - 1].finish_reason).to.be.oneOf(["stop", "length"]);
+  });
+}

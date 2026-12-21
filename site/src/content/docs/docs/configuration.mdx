@@ -1,0 +1,492 @@
+---
+title: Configuration
+description: Declarative o2router.yaml and o2router-ui.yaml schemas, secret references, and opt-in module configuration.
+---
+
+Choose the setting you want to change. Each recipe shows where the setting goes and how to check it after rollout.
+
+| What you want to change | Recipe |
+|---|---|
+| An inference or tool policy | [Plugin directory: YAML, Helm and Go](/docs/plugins/) |
+| Providers, model credentials and request logging | [Configure the engine](/docs/settings/engine/) |
+| The public API surface and readiness probes | [Routes and the edge](/docs/settings/public-edge/) |
+| Private management access or audit delivery | [Admin listener and audit](/docs/settings/admin-and-audit/) |
+| Listen addresses, shutdown or outbound TLS | [Process and egress settings](/docs/settings/process-and-egress/) |
+| State shared by gateway replicas | [Multi-node configuration](/docs/settings/multi-node/) |
+| Dashboard access, sign-in or roles | [Dashboard access](/docs/settings/dashboard-access/) |
+| Dashboard branding or air-gap behavior | [Branding and air-gap mode](/docs/settings/dashboard-branding/) |
+
+`config.json` holds the engine's providers and stores. The gateway reads optional `o2router.yaml` from `APP_DIR` (or `O2ROUTER_CONFIG` / `-o2router-config`) for the edge, private admin listener and plugins. The optional dashboard reads `o2router-ui.yaml` (`O2ROUTER_UI_CONFIG` / `-config`). Both YAML files are decoded strictly on startup.
+
+Keys are case-sensitive. An unknown or misspelled key stops startup with its path, for example `unknown object member name "mdoe" within "/admin_api/edge"`. Every duration takes a Go duration string such as `30s` or `1h30m`, or integer nanoseconds.
+
+The JSON Schema for `o2router.yaml`, plugin sections included, is published at [`/o2router.schema.json`](/o2router.schema.json). Editors that use the YAML language server validate and complete as you type when the file starts with `# yaml-language-server: $schema=<URL of o2router.schema.json>`.
+
+## Secret references
+
+O2 Router resolves whole-value `env.VAR_NAME` references in `o2router.yaml` and `o2router-ui.yaml` before decoding, without altering inline `$` characters or regex patterns. A missing variable stops startup. Each value is resolved once, so a secret whose value starts with `env.` is used as is. A whole value that starts with `vault.` also stops startup: O2 Router has no vault backends, so use an `env.*` reference instead.
+
+```yaml
+plugins:
+  usage:
+    enabled: true
+    sinks:
+      - name: billing
+        type: cloudevents
+        url: "https://metering.internal.example/api/v1/events"
+        token: "env.O2ROUTER_BILLING_TOKEN"
+```
+
+## Secrets
+
+Secrets reach O2 Router only as environment variables named by `env.*` references, in `o2router.yaml`, `o2router-ui.yaml` and the engine's `config.json`. Keep them in a Kubernetes Secret and load it with the chart's `gateway.envFrom` and `dashboard.envFrom`. O2 Router reads them at startup, so a rotated secret takes effect when the pods restart.
+
+The engine's `config.json` does not refuse `vault.*` values. It treats them as empty, so a provider key written that way is never used.
+
+**External Secrets Operator.** Sync the secret from your store into a Kubernetes Secret, then load that Secret:
+
+```yaml
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: o2router-secrets
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: my-store
+  target:
+    name: o2router-secrets
+  data:
+    - secretKey: O2ROUTER_BILLING_TOKEN
+      remoteRef:
+        key: o2router/billing
+        property: token
+```
+
+```yaml
+# values.yaml
+gateway:
+  envFrom:
+    - secretRef:
+        name: o2router-secrets
+```
+
+**Secrets Store CSI driver.** Mirror the mounted object into a Kubernetes Secret with `secretObjects`. The driver creates that Secret only while a pod mounts the volume, so mount it too:
+
+```yaml
+apiVersion: secrets-store.csi.x-k8s.io/v1
+kind: SecretProviderClass
+metadata:
+  name: o2router-secrets
+spec:
+  provider: aws
+  parameters:
+    objects: |
+      - objectName: o2router/billing-token
+        objectType: secretsmanager
+        objectAlias: billing-token
+  secretObjects:
+    - secretName: o2router-secrets
+      type: Opaque
+      data:
+        - objectName: billing-token
+          key: O2ROUTER_BILLING_TOKEN
+```
+
+```yaml
+# values.yaml
+gateway:
+  envFrom:
+    - secretRef:
+        name: o2router-secrets
+  extraVolumes:
+    - name: secrets-store
+      csi:
+        driver: secrets-store.csi.k8s.io
+        readOnly: true
+        volumeAttributes:
+          secretProviderClass: o2router-secrets
+  extraVolumeMounts:
+    - name: secrets-store
+      mountPath: /mnt/secrets-store
+      readOnly: true
+```
+
+**OpenBao or Vault Agent.** Use the OpenBao or Vault provider of the CSI driver above, or build a custom image whose entrypoint is the agent in process supervisor mode (`env_template` with `exec`), which starts O2 Router with the secrets in its environment.
+
+## Starter `o2router.yaml`
+
+```yaml
+drain_timeout: 30s
+
+edge:
+  mode: passthrough
+  harden_headers: true
+  max_body_bytes: 10485760
+
+admin_api:
+  enabled: true
+  listen: 127.0.0.1:8081
+
+plugins:
+  scrub:
+    enabled: true
+  routing:
+    enabled: true
+    first_token_timeout: 5s
+    zdr_providers: [anthropic, bedrock]
+    presets:
+      fast:
+        models: [openai/gpt-4o-mini, anthropic/claude-3-5-haiku]
+        provider:
+          sort: latency
+  pii:
+    enabled: true
+    mode: mask_restore
+    backend: regex
+    secret_scanner: true
+  limits:
+    enabled: true
+    backend: memory
+    rules:
+      - scope: vk
+        requests_per_minute: 120
+        max_in_flight: 16
+  cachesalt:
+    enabled: true
+    block_async: true
+  mcpguard:
+    enabled: true
+  usage:
+    enabled: true
+    sinks:
+      - name: stdout
+        type: jsonl
+```
+
+## Top-level `o2router.yaml` sections
+
+- **`drain_timeout`** (`duration`, default `30s`): graceful shutdown window for draining in-flight concurrency leases and buffered usage queues.
+- **`edge`**: outermost HTTP edge hardening (`passthrough` or `allowlist` route groups, body size and global memory budgets, header caps, trusted-proxy CIDR allowlists, CORS controls). `strip_upstream_headers` drops inbound `x-bf-*` request headers except those listed in `preserve_upstream_headers` (`x-bf-vk` is kept unless listed in `strip_headers`). `max_header_bytes` caps the request line plus headers and answers `431` above it; unset, the gateway keeps the engine's 64 KiB. With `trusted_proxies` set, `X-Forwarded-*`, `Forwarded` and `x-bf-forwarded-proto` from any other address are dropped, so only your proxy decides whether a request counts as https.
+- **`admin_api`**: opt-in admin listener (off by default, `127.0.0.1:8081` when enabled) that serves the management API to the dashboard server and your automation. `admin_api.edge` hardens the admin listener the same way, without route groups or server-wide bounds. `-admin-listen` / `O2ROUTER_ADMIN_LISTEN` enables it from the command line. `admin_api.audit.file_path` appends each admin change as one JSON line to a local file. `admin_api.audit.webhook_url` forwards the same records asynchronously to an HTTP receiver (`webhook_token` sets `Authorization: Bearer`, `allow_http` permits plain HTTP off loopback, `webhook_timeout` defaults to `5s`). A full queue or a failed POST is stored in `webhook_spool_path` (SQLite, 32 MiB) and retried. An empty path uses a temp file that does not survive a restart. `include_snapshots` keeps the before and after payloads and defaults off. A Go embedder can attach its own sink with `gateway.WithAuditSink`.
+- **`egress`**: outbound HTTP settings (`ca_file`, `proxy_url`, `proxy_bypass`) shared by identity, sink, and probe clients. The `mcpguard` relay trusts `ca_file` but always dials MCP servers directly, without the proxy.
+- **`cluster`**: opt-in multi-replica mode (off by default). `backend: valkey` with `valkey_url` shares control-plane events through Valkey Streams, on one server or a [Valkey Cluster](#quotas-and-budgets-pluginslimits). At startup O2 Router checks every subsystem and, under `on_non_scalable: fail` (the default), refuses to start on anything that keeps state on one node, such as a SQLite config or logs store or a missing `BIFROST_ENCRYPTION_KEY`. `on_non_scalable: warn` logs instead. `block_single_node_governance` (default on under `fail`) answers `409` to admin API writes that set Bifrost's per-node budgets or rate limits, including `budgets`, `budget`, `rate_limit` or `reset_budget_usage: true` in virtual key, team, customer, model config and provider requests. Requests that only clear limits pass, and compressed bodies on those requests get `415`. `read_block` must be between `1ms` and `30s`. `reconcile_interval` (default `5m`, between `1s` and `24h`) is how often each replica also reloads its config from the shared store, so a change whose event failed to publish still reaches every replica. When embedding, `gateway.WithClusterBus` needs `enabled: true` and no `backend`. With a bus other than `noop`, every management change a replica commits to the shared config store is published, and every other replica reloads it from that store, so a deleted or rotated virtual key stops working everywhere without a restart. A replica that missed events because the stream was trimmed past its position, or that could not read the bus while it booted, reloads everything from the config store. With an encryption key, Bifrost's key-value store (session affinity, realtime client secrets, resumable uploads) is also replicated, sealed with AES-256-GCM under a key derived from the encryption key the same way on FIPS and standard builds, including under `GODEBUG=fips140=only`. Each replica also tells its own `/ws` clients about changes made on other replicas, so an open dashboard refreshes them, and delivers notifications published on another replica. Every admin change is published to the `audit` topic without its before and after snapshots, and `GET /api/o2router/audit` lists the newest changes from every replica (`"scope": "cluster"`), falling back to its own entries (`"scope": "local"`) when the bus cannot be read. `modules.cluster.sync` on the status endpoint counts what each replica published, applied, failed, resynced and reconciled. `plugins.limits` budgets on Valkey replace the blocked budgets, and their alerts are published on the `budget` topic.
+- **`plugins`**: opt-in controls for requests, responses and tools. The [execution order](/docs/architecture/#plugin-execution-order) determines which controls see a request before logging and caching and which run after identity is resolved.
+
+Dashboard settings belong in `o2router-ui.yaml`: sign-in under `auth`, plus `branding` and `air_gap_ui`. The gateway refuses to start when it finds `dashboard`, `branding`, or `air_gap_ui` in `o2router.yaml`, and the error names where to move them. The old `front` and `admin_api.front` keys also fail startup with an error naming `edge` and `admin_api.edge`.
+
+## Quotas and budgets (`plugins.limits`)
+
+Each rule or override in `plugins.limits` can cap requests and tokens per window with `quotas`, and spend with `budgets`:
+
+```yaml
+plugins:
+  limits:
+    enabled: true
+    backend: valkey
+    valkey_url: "env.O2ROUTER_VALKEY_URL"
+    rules:
+      - scope: team
+        budgets:
+          - window: monthly
+            limit_usd: 500
+            alert_thresholds: [0.8, 0.95]
+        quotas:
+          - window: 24h
+            max_requests: 50000
+            max_tokens: 20000000
+    overrides:
+      "team:research":
+        budgets:
+          - window: monthly
+            limit_usd: 2000
+```
+
+- **Windows** are `1h`, `24h` (or `1d`), `7d` and `30d`, aligned to the Unix epoch, and `monthly`, the UTC calendar month. Each window may appear once per list.
+- **Budgets** price each response with the engine's model catalog, including pricing overrides, and charge it when the request settles, once across fallbacks and on the final chunk of a stream. A spent budget answers `402` with code `budget_exceeded` and `Retry-After` until the window ends. Built-in budgets check settled spend at admission without reserving an estimate: requests already in flight finish, so spend can exceed the limit by up to `max_in_flight` times the cost of the costliest request that scope can make. Set `max_in_flight` on budgeted scopes and cap provider-side output tokens (`max_tokens` or `max_completion_tokens`) to tighten that bound; custom Go binaries can drop in a cost-reserving estimator or store via `limits.Factory` (`limits.WithCostEstimator`, `limits.WithStore`, `limits.WithStoreWrapper`, and `limits.BudgetReserver`). A failed, cut off or cancelled request is charged what its provider still billed. Chat, text, responses, embeddings, rerank, audio, image, video, OCR and passthrough requests are all counted. `limit_usd` is counted in whole micro-dollars, from `0.000001`.
+- **Quotas** answer `429` with code `requests` or `tokens`. A request reserves its estimated input tokens, up to `max_tokens`, and the reserve is corrected to the tokens used. `max_requests` and `max_tokens` go up to 2^53.
+- **Alerts**: each threshold in `alert_thresholds` (fractions between 0 and 1) and the limit itself raise one alert per window, logged and, with `cluster` on, published once across all replicas as `budget.threshold` or `budget.exceeded` on the `budget` topic. Events name a virtual key by its ID or a fingerprint, never the key.
+- **Backends**: `memory` enforces the same rules within one process. `valkey` shares them across replicas using Valkey's clock, and `fail_mode` decides what happens while Valkey is unreachable. Every caller of one scope shares it: the `global` scope is one budget for everyone, and a `user` scope follows the user across keys and teams. `valkey_url` takes `redis://`, `rediss://` or `unix://`. Like every Valkey URL in O2 Router, it reaches a Valkey Cluster with `cluster=true`, plus `addr=host:port` for more seed nodes. Each scope's keys share a hash tag, so every script runs on one shard. Startup fails when Valkey refuses the scripts, for example with Lua turned off, or when a URL without `cluster=true` reaches a cluster node. An unreachable Valkey only applies `fail_mode`.
+
+## Routing (`plugins.routing`)
+
+- **Request fields**: a request can set `models` (an ordered fallback list), `provider` (`order`, `only`, `ignore`, `allow_fallbacks`, `data_collection`, `sort`), or `model: "@preset/<name>"`. A body that uses them must be valid JSON with unique member names and spell `model`, `models`, and `provider` in lowercase, or it is refused with `400 invalid_request`, so O2 Router and the engine never read different values.
+- **`circuit_breaker`**: after `failure_threshold` consecutive upstream failures (5xx, 429, or network errors) an endpoint stays open for `cooldown`. When the failure that opens it is a 429 with a `Retry-After` or `retry-after-ms` hint, it stays open for that long instead, up to 5 minutes.
+- **Decision log**: when routing changes a request's route, skips a circuit-open endpoint, or refuses a request, the engine's request logs say so under the `o2router-routing` routing engine.
+
+## Portable context compaction (`plugins.compaction`)
+
+This plugin is off unless configured. It does not replace provider-native compaction or store conversations.
+
+```yaml
+plugins:
+  compaction:
+    enabled: true
+    input_budgets_bytes:
+      vllm/your-chat-model: 48000
+    summarizer_model: vllm/your-long-context-model
+    summarizer_input_bytes: 256000
+    max_summary_tokens: 512
+    keep_recent_turns: 2
+    prompt: "Preserve decisions, constraints, tool outcomes, and unresolved work."
+    summary_prefix: "Summary of earlier conversation:"
+```
+
+Send `POST /v1/o2router/compact` with `model` (the destination) and `messages` (readable Chat Completions history), preserving the same credentials as an inference call. If the next call uses `tools` or `response_format`, include them in the compact request so they count against the budget; they are not sent to the summarizer. Keep the returned `messages` as the replacement model context, then retry with them and the original inference options. Do not append the replacement to the old context or treat it as a new message in the UI.
+
+The summarizer defaults to the destination model and its byte budget. Set a separate model and its input budget if that model cannot process the old prefix. A compact that already fits does not run inference. A failed compact does not return a replacement. The summary model runs under the gateway's inbound identity and configured data-handling policies, without provider fallbacks, tool calls, or O2 Router shadowing. The compact route is unavailable while semantic caching or hidden content retention is active.
+
+Budgets count the normalized JSON for the destination model, history, tools and output format, not routing metadata or sampling controls. They are not tokenizer limits; allow room for provider formatting and output. The guard applies to the listed targets on buffered HTTP chat or Responses calls, including a target promoted when a circuit opens. An explicit primary targeting the same concrete model is not rewritten. If every fallback was refused by the guard, the gateway can report `fallback_input_too_large` (compact and retry) or `fallback_requires_readable_history` (resume on the issuing deployment, or recover the readable transcript).
+
+Replay the replacement on a chat model that accepts adjacent user messages. The replacement can place a user-role summary immediately before the untouched first retained turn.
+
+## Multi-issuer JWT auth (`plugins.jwtauth`)
+
+Verifies bearer JWTs from one or more OIDC issuers before built-in auth runs, and maps verified claims to a virtual key and user identity.
+
+```yaml
+plugins:
+  jwtauth:
+    enabled: true
+    require_auth: true
+    passthrough_non_jwt: false
+    issuers:
+      - issuer: https://login.example.com
+        audience: o2router-gateway
+        allowed_algs: [RS256]
+        vk_claim: o2router_vk
+        user_claim: sub
+        email_claim: email
+```
+
+- **`issuers[]`**: one entry per trusted issuer. The verifier is chosen from the token's `iss` before the signature is checked. Each entry sets `issuer`, optional `audience` or `client_id` (or `skip_client_check`), `allowed_algs`, and JWKS controls (`jwks_refresh_interval`, `unknown_kid_cooldown`, `static_jwks_path`, `jwks_cache_path`, `max_token_lifetime`).
+- **`issuers[].user_id_prefix`** goes before the verified user claim. One issuer can omit it to preserve existing IDs. With multiple issuers, give each a nonempty prefix such as `staff:` or `partner:`. Startup rejects equal prefixes, prefixes that start with another prefix, surrounding whitespace and control characters. Review [how to migrate existing users](/docs/plugins/jwtauth/#keep-users-from-different-issuers-separate) before changing these values.
+- **Key mapping**: `vk_claim` reads the virtual key from a claim, `claim_to_vk_claim` with `claim_to_vk` maps a claim value to a key, and `static_vk` uses one key for every token from that issuer. `user_claim` and `email_claim` set the caller identity. A verified user that no key covers is refused unless the issuer sets `admit_users_without_vk: true`, which serves them as a key-less request with no virtual key limits, even when `enforce_auth_on_inference` is on.
+- **Budget subject**: for an issuer that sets `subject_claim` (for example `azp`), the verified claim must be a nonempty string and match an entry in that issuer's `subjects` map (for example `{app-client: app-budget}`). Go embedders can replace these maps with `jwtauth.WithSubjectStore`, which looks up the verified issuer and exact claim value together. Claims are decoded as strict JSON. Missing, invalid or unmapped claims and lookup failures return a generic `401`. IDs are non-secret, at most 256 UTF-8 bytes, with no surrounding whitespace or control characters. If there is no resolved caller customer, O2 Router limits uses the mapped ID for customer USD budgets and budget alerts only. It does not set caller identity, change quotas or rate limits, or grant access, so an issuer that maps no virtual key also needs `admit_users_without_vk`. Omit `subject_claim` to keep existing behavior for an issuer.
+- **`require_auth`** refuses requests without a valid JWT. **`passthrough_non_jwt`** lets non-JWT bearer values (such as API keys) continue to the next auth step. **`strip_bearer`** (default `true`) removes the token before the request goes upstream. **`verify_timeout`** bounds verification.
+
+## O2 Router API keys (`plugins.apikeys`)
+
+Verifies O2 Router's own `sk-inl-` keys and installs each key's identity and permissions on the request, so built-in governance and routing enforce them. Only the SHA-256 hex digest of each key is stored.
+
+```yaml
+plugins:
+  apikeys:
+    enabled: true
+    backend: static
+    mode: exclusive
+    keys:
+      - id: billing-service
+        name: Billing service
+        hash: "<sha256 hex digest of the sk-inl- key>"
+        team: { id: finance, name: Finance }
+        allowed_models: [openai/gpt-4o-mini]
+        allowed_mcp_tools: []
+        cidrs: [10.20.0.0/16]
+        default_fallbacks: [anthropic/claude-3-5-haiku]
+        expires_at: 2027-06-30T00:00:00Z
+```
+
+- **`backend`** (required): `static` loads the keys listed here at startup; changing them needs a restart. `postgres` reads them from a Postgres table, described below.
+- **`mode`**: `exclusive` (default) requires an `sk-inl-` key on every request. `hybrid` sends requests without one to built-in auth untouched. A key sent together with any other credential is refused with `400 ambiguous_credentials`.
+- **`db_path`**: path of the local SQLite file the keys are loaded into. Empty uses a private temporary directory.
+- **`providers`**: providers a key's model allowlist is applied to. Empty means every built-in provider; list custom providers here.
+- **`keys[]`**: `id` (1 to 64 letters, digits, `.`, `_`, or `-`), optional `name`, and `hash` (the 64-character SHA-256 hex digest of the secret). Optional `user`, `team`, and `customer` scopes each take `id`, `name`, `email`, and `cidrs`. `cidrs` restricts the key itself. `allowed_models` and `allowed_mcp_tools` grant nothing when omitted (`["*"]` allows all). `dedicated_models` and `default_fallbacks` list `provider/model` targets (for example `openai/gpt-4o` or `my-vllm/llama-3`; a bare model name fails startup) and take effect when `plugins.routing` is enabled. They apply to chat, text completion, and responses requests only: a request with no `model` uses the first dedicated model and falls back to the rest in order, and `default_fallbacks` follow when the request sets no `fallbacks`. An explicit `models` list or `@preset/` turns both off, and an explicit `model` turns off `dedicated_models`. `max_chain`, provider preferences, ZDR filtering, the circuit breaker, and `allow_fallbacks: false` apply as usual. Other routes, such as embeddings, audio, images, batches, and MCP, are never changed. `expires_at` and `revoked_at` take RFC 3339 timestamps.
+
+Keys are read from `Authorization: Bearer`, `x-api-key`, `x-goog-api-key`, `api-key`, or `x-bf-vk`. Use the [offline key generator](/docs/plugins/apikeys/#before-you-start) or call `apikeys.GenerateKey` in Go. Store only the digest in `o2router.yaml`.
+
+### Postgres backend
+
+With `backend: postgres`, each gateway loads a private SQLite copy of the key table before serving traffic. Authentication reads that local copy. During a Postgres outage, cached keys work until the copy reaches `max_stale`.
+
+```yaml
+plugins:
+  apikeys:
+    enabled: true
+    backend: postgres
+    dsn: env.O2ROUTER_APIKEYS_DSN
+    sync_interval: 5s
+    full_reconcile_interval: 5m
+    stale_after: 30s
+    max_stale: 5m
+```
+
+- **`dsn`** (required): Postgres connection string. It is never logged or shown in status, and errors leave it out.
+- **`table`** (default `inland_api_keys`) and **`listen_channel`** (default `inland_api_keys_changed`): a letter or underscore followed by up to 62 letters, digits or underscores. Anything else fails startup.
+- **`sync_interval`** sets how often replicas fetch rows with a higher `row_version`. It defaults to `5s` and accepts `500ms` to `5m`. A [Postgres notification](https://www.postgresql.org/docs/current/sql-notify.html) after commit triggers a fetch on connected replicas without waiting for the next poll.
+- **`full_reconcile_interval`** (default `5m`, `10s` to `24h`): how often the whole table is reloaded. A replica also reloads the table when its `LISTEN` connection is restored. These snapshots remove hard deletes; for immediate revocation on connected replicas, set `revoked_at` instead.
+- **`stale_after`** controls when a replica with no successful sync reports `stale: true` and fails readiness. It must exceed `sync_interval` and defaults to the longer of `30s` or three poll intervals. If this threshold exceeds `5m`, set `max_stale` explicitly.
+- **`max_stale`** sets how long the gateway may use its last successful sync. Omitted or zero means `5m`. Set it at least as high as `stale_after` and no higher than `15m`. Once the limit is reached, requests using managed keys get HTTP 503 with `key_store_unavailable` until a sync succeeds. Static keys are unaffected.
+- **`connect_timeout`** (default `5s`).
+
+Startup fails if the table cannot be read. A row that fails the same checks as a static key, or reuses another key's hash, is skipped with a warning and, if an older copy of that key was synced, the key is removed until the row is fixed.
+
+Inspect `modules.apikeys` under `GET /api/o2router/status`. A replica with `stale: true` fails readiness. When `cache_expired` also becomes true, it refuses managed keys. Check `last_sync_age_ms`, `sync_errors_total` and `invalid_rows_total` to diagnose the failure. Compare `keys_cached` and `row_version` across replicas after recovery.
+
+The table and trigger O2 Router expects (`id` is the key ID without the `inlk_` prefix; array columns left `NULL` grant nothing):
+
+```sql
+CREATE SEQUENCE inland_api_keys_row_version;
+CREATE TABLE inland_api_keys (
+  id text PRIMARY KEY,
+  key_hash text NOT NULL UNIQUE,
+  name text,
+  user_id text, user_email text, user_cidrs text[],
+  team_id text, team_name text, team_cidrs text[],
+  customer_id text, customer_name text, customer_cidrs text[],
+  key_cidrs text[],
+  allowed_models text[], allowed_mcp_tools text[],
+  dedicated_models text[], default_fallbacks text[],
+  expires_at timestamptz, revoked_at timestamptz,
+  row_version bigint NOT NULL
+);
+CREATE INDEX inland_api_keys_row_version_idx ON inland_api_keys (row_version);
+CREATE FUNCTION inland_api_keys_touch() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('inland_api_keys'));
+  NEW.row_version := nextval('inland_api_keys_row_version');
+  PERFORM pg_notify('inland_api_keys_changed', '');
+  RETURN NEW;
+END $$;
+CREATE TRIGGER inland_api_keys_touch BEFORE INSERT OR UPDATE ON inland_api_keys
+  FOR EACH ROW EXECUTE FUNCTION inland_api_keys_touch();
+```
+
+The advisory lock makes writers take turns, so row versions commit in order and no fetch skips one. Grant the gateway's database user `SELECT` on the table only.
+
+## PII masking (`plugins.pii`)
+
+Masks personal data and secrets in prompts before logging, caching or the provider sees them, then puts the original values back in responses (`mode: mask_restore`), or refuses the request (`mode: block`).
+
+```yaml
+plugins:
+  pii:
+    enabled: true
+    backend: presidio
+    presidio_endpoints:
+      en: "http://presidio-en:5001"
+    secret_scanner: true
+    entities: [PERSON, LOCATION, EMAIL_ADDRESS, PHONE_NUMBER, CREDIT_CARD, IBAN_CODE, SSN]
+```
+
+- **Local entities** are detected in process using built-in patterns on every backend: `EMAIL_ADDRESS`, `PHONE_NUMBER`, `CREDIT_CARD`, `IBAN_CODE`, `IP_ADDRESS`, `SSN` (US), `API_KEY`, `AWS_ACCESS_KEY` and `JWT_TOKEN`, which are also the default `entities` for `backend: regex`. `secret_scanner: true` adds `PRIVATE_KEY`, `GITHUB_TOKEN`, `PROVIDER_API_KEY`, `DATABASE_URL` and `HIGH_ENTROPY_SECRET`.
+- Digits in any script (`٤١١١`, `４１１１`), Unicode spaces and dashes, fullwidth letters and invisible characters are matched as their plain forms, and the characters the caller sent are what gets masked and restored.
+- **`PROVIDER_API_KEY`** also covers provider token formats imported from [Betterleaks](https://github.com/betterleaks/betterleaks), such as `glpat-`, `shpat_` and `lin_api_` tokens.
+- **`backend: presidio`** detects the local defaults plus `PERSON` and `LOCATION` unless you set `entities`. O2 Router asks Presidio only for types without a local detector, such as `PERSON`, `LOCATION` or `US_DRIVER_LICENSE`. It sends the original text chunks, which can include values matched by local patterns, even in `block` mode. Check the analyzer's retention policy separately.
+- O2 Router checks each endpoint's `/supportedentities` for the types it asks Presidio to detect. If a reachable endpoint reports a missing type, startup fails. If the endpoint is unavailable at startup, O2 Router checks it before use. A failed check rejects the request when `fail_closed` is on. A listed type is not a test of detection accuracy.
+- With `backend: regex` (the default), an entity that has no local detector, such as `PERSON`, is a startup error.
+
+### Arabic text
+
+The built-in patterns can match supported IDs, phone numbers and card numbers written with Arabic-Indic digits. They do not recognize person names. O2 Router does not ship an Arabic person-name model.
+
+With Presidio, `presidio_endpoints.ar` selects an analyzer you supply for chunks containing Arabic letters. A chunk with both Arabic and Latin letters can go to more than one endpoint. If `en` is the only endpoint, it receives Arabic text too. Routing a chunk does not install a model or guarantee that names will be masked.
+
+## Usage metering (`plugins.usage`)
+
+Settles metered requests across fallbacks, streams, cancellations, and graceful shutdown drains, and delivers token, catalog cost, and latency events asynchronously to one or more sinks (`cloudevents`, `webhook`, or `jsonl`). By default, one event describes the final attempt, with `wasted_*` fields for usage reported on earlier failed attempts in the fallback chain. `per_attempt: true` emits those attempts separately (`attempt_index` starts at 1) and omits `wasted_*`. Neither mode produces a separate event for every internal provider retry. `cost_micro_usd` is the catalog cost in millionths of a US dollar, or 0 when the catalog has no row for the model. `X-O2Router-Call-Site` is copied to `call_site_id` and is not used to choose a model.
+
+```yaml
+plugins:
+  usage:
+    enabled: true
+    spool_dir: "/var/lib/o2router/usage-spool"
+    write_ahead: true
+    flush_every: 500ms
+    batch_size: 100
+    sinks:
+      - name: billing
+        type: cloudevents
+        url: "https://metering.internal.example/api/v1/events"
+        token: "env.O2ROUTER_BILLING_TOKEN"
+```
+
+- **`sinks[]`** (required): each sink sets `name`, `type` (`cloudevents`, `webhook`, or `jsonl`), and target settings (`url`, `token`, `single_event`, `allow_http`, `headers`, `path`, `spool_path`, `only_tokens`).
+- **`spool_dir`** and per-sink **`spool_path`**: optional bounded SQLite WAL spool (`synchronous=NORMAL`, protected by `flock`). By default events spill to disk on a failed delivery or shutdown drain, and the file is deleted once empty. Every mode starts in memory: a full memory queue drops new events and increments `dropped_total`, even with a spool.
+- **`write_ahead`** (`bool`, default `false`): attempts to persist each flushed batch before sending it. A persisted batch can replay after a process crash; events still in memory can be lost. If an append fails when sending immediately, O2 Router can still try to send from memory. When O2 Router spills events behind a spool backlog or during retry backoff, a failed append drops those events and increments the sink's `dropped_total` in `/api/o2router/status`. Requires `spool_dir` or a `spool_path` on every sink; startup fails otherwise. The SQLite handle stays open between empty ticks, and an empty spool file is removed on clean shutdown.
+
+### Usage receiver contract
+
+The [event types](https://github.com/ahmedabdou14/o2router/blob/main/plugins/usage/event.go) define the payload fields.
+
+- **Format:** Both HTTP sinks use `POST`. `cloudevents` sends a JSON array (`application/cloudevents-batch+json`) of CloudEvents 1.0 envelopes with source `o2router/gateway` and type `o2router.usage.v1`. With `single_event: true`, it sends one envelope (`application/cloudevents+json`). The webhook sink sends `{"events": [...]}` as `application/json`, with usage fields directly on each row.
+- **Deduplication:** Record each CloudEvent by `(source, id)` or each webhook row by its `id`. O2 Router mints that ID for the event and keeps it across retries and spool replay. The optional `request_id` (in `data` for CloudEvents) is for correlation only: callers can set it, and multiple attempts can share it. The default HTTP `Idempotency-Key` identifies the entire batch, which can change when a batch is split or replayed. It does not replace deduplication by event.
+- **Acknowledgement:** Return `2xx` once every event was durably recorded or was already on record. O2 Router treats even `207` as success for the whole request and ignores any per-event errors in the body. Return `2xx` for duplicates, not `409`.
+- **Retries:** On `400`, `413` or `422`, O2 Router halves the batch and sends each half separately. A single event that still gets one of those statuses counts as refused. O2 Router saves it in the refused table if the spool can accept it; only waiting rows replay automatically. Transport errors and all other non-`2xx` statuses, including `409`, `429` and `5xx`, trigger backoff and retry while the events are retained. The queue uses its own jittered backoff, not `Retry-After`.
+- **Attribution:** For billing, use a mapped `customer_id` and keep missing or unmapped customers unallocated. A CloudEvent `subject` may fall back to another scope or `default`; it is not proof of tenant ownership. CloudEvent `time` is the event's UTC `ended_at`.
+- **Token counts:** `input_tokens` excludes `cached_input_tokens`; add them for that attempt's reported input. `wasted_input_tokens` also excludes cache reads, but there is no wasted cached-input field. To see the cached counts on earlier fallback attempts, use `per_attempt`. Leave `only_tokens` off if the receiver needs events with catalog cost but no tokens.
+
+On the admin listener, `/api/o2router/status` reports one entry per sink in `modules.usage.queues`. Each entry includes `name`, `failing`, `write_ahead`, in-memory backlog (`memory_events`, `memory_bytes`), spool counts (`spool_waiting`, `spool_refused`), and process-local counters (`delivered_total`, `failed_sends_total`, `refused_total`, `dropped_total`). Spool counts are zero when no spool is configured. The same delivery, refusal, drop and spool counts are exported as OpenTelemetry metrics labeled by `sink` (`o2router.usage.queue.*` and `o2router.usage.spool.*`). `delivered_total` counts acknowledged events, including any repeats, not unique receipts or invoices. Reconcile against the receiver's durable records and billing rules.
+
+## Dashboard server (`o2router-ui.yaml`)
+
+The dashboard is a separate process that serves the admin UI and forwards its `/api` and `/ws` calls to the gateway's admin listener. Without a file it listens on `0.0.0.0:8082`, talks to `http://127.0.0.1:8081`, and runs with air-gap mode on. Flags override the file.
+
+```yaml
+listen: 0.0.0.0:8082
+api_url: http://127.0.0.1:8081
+
+auth:
+  enabled: true
+  issuer: https://login.example.com
+  client_id: o2router-dashboard
+  client_secret: env.O2ROUTER_OIDC_CLIENT_SECRET
+  redirect_url: https://dashboard.example.com/auth/callback
+  cookie_secret: env.O2ROUTER_COOKIE_SECRET
+  allowed_emails: [admin@example.com]
+  setup_token: env.O2ROUTER_SETUP_TOKEN
+
+branding:
+  title: Example AI Gateway
+```
+
+- **`listen`** and **`api_url`**: where the dashboard listens, and the gateway admin listener as `scheme://host[:port]`. A plain `http://` URL must point at a loopback host unless **`allow_insecure_upstream: true`**; an `https://` URL is verified against system roots plus `egress.ca_file` or `TLS_CA_FILE`.
+- **`air_gap_ui`** (`bool`, default `true`): strips external dashboard hints, keeps external origins out of the Content Security Policy, and blocks `/api/rss/*` egress. Set `air_gap_ui: false` to allow the stock release check.
+- **`auth`**: opt-in sign-in with roles and CSRF checks, described in [Dashboard sign-in and roles](#dashboard-sign-in-and-roles). Several dashboard servers can run behind one load balancer without sticky sessions when they share `cookie_secret`: sessions and WebSocket tickets are sealed with keys derived from it, so any server accepts what another issued. Each server accepts a ticket once; set **`ws_ticket_valkey_url`** (`redis://`, `rediss://` or `unix://`, with `cluster=true` for [Valkey Cluster](#quotas-and-budgets-pluginslimits)) to make a ticket single use across all of them. The dashboard's status reports `ws_tickets` as `stateless`, `stateless_valkey`, or `per_node`. It holds the only upstream credential: `setup_token`, or `admin_username` and `admin_password`. Every admin change is recorded with the signed-in user and their roles in the gateway's audit log.
+- **`branding`**: runtime title, light/dark SVG wordmarks and icons, favicon, accent color, custom CSS, and per-host `hosts:` multi-brand presets. O2 Router's default branding self-hosts its fonts; `use_stock_brand: true` serves the stock assets instead.
+- **`edge`**, **`egress`**, and **`drain_timeout`**: the same edge hardening, outbound TLS, and shutdown settings as the gateway. The dashboard has no route table. Without `edge.max_header_bytes` and `edge.max_body_bytes` it accepts a 64 KiB header block and 64 MiB bodies, enough for single sign-on cookies and skill uploads.
+
+The old `front` and `dashboard` keys fail startup with an error naming `edge` and `auth`.
+
+## Dashboard sign-in and roles
+
+`auth.auth_mode` picks how users sign in. `oidc` (the default) runs OIDC + PKCE against your identity provider. `trusted_headers` trusts the user a forward-auth proxy puts in request headers, such as Tailscale Serve, Cloudflare Access, oauth2-proxy, Authelia, or Authentik.
+
+```yaml
+auth:
+  enabled: true
+  auth_mode: trusted_headers
+  trusted_headers:
+    preset: oauth2_proxy
+    trusted_proxies: [127.0.0.1/32]
+  role_bindings:
+    - roles: [admin]
+      groups: [platform-admins]
+    - roles: [auditor]
+      groups: [security]
+    - roles: [viewer, key-reader]
+      emails: [finance@example.com]
+  custom_roles:
+    key-reader: [governance:read, virtual_keys:read_secrets]
+  setup_token: env.O2ROUTER_SETUP_TOKEN
+```
+
+- **`trusted_headers`**: `trusted_proxies` (required) lists the CIDRs of the proxy that connects to the dashboard. Identity headers from any other address are refused with `403`, and forwarded-for headers are never consulted. `preset` (`tailscale`, `cloudflare_access`, `oauth2_proxy`, `authelia`, `authentik`) fills `subject_header`, `email_header`, `groups_header`, and `groups_separator`; set any of them to override. Groups may be separated (default `,`) or sent on repeated header lines. The separator is not escaped, so a directory group whose name contains it splits into two groups; pick a separator no group name uses. A binding with `groups` needs a `groups_header`, which `tailscale` and `cloudflare_access` do not send. OIDC settings are refused in this mode, except `cookie_secret`, which then only seals WebSocket tickets; without it tickets work only on the dashboard server that issued them. Set `secure_cookies: true` when the dashboard is served over https.
+- **`cloudflare_access`**: Cloudflare also forwards requests that Access did not authenticate, so this preset ignores identity headers. It requires `cloudflare_team_domain` (`https://<team>.cloudflareaccess.com`) and `cloudflare_audience` (the Access application's AUD tag), verifies the signed `Cf-Access-Jwt-Assertion` header against the team's published keys, and takes the user's subject and email from it. A request without a valid assertion gets `401`, even from a trusted proxy address.
+- **`role_bindings`**: each binding grants `roles` to users matching `emails`, `subjects`, `claim` with `values` (OIDC, for example `claim: groups`), or `groups` (trusted headers). Emails match case-insensitively, and with OIDC only when the provider verified them. A user with no matching binding is refused. With OIDC, roles are set at sign-in, so a changed binding applies at the next sign-in.
+- **`session_ttl`** (default `8h`): how long an OIDC sign-in lasts. Set **`cap_session_to_id_token: true`** to end new sessions at the verified ID token's `exp` if it comes first. Existing sessions keep their original expiry. The dashboard does not store or refresh the ID token, so the user signs in again when the session expires. The cap is off by default and cannot be enabled with trusted headers.
+- **`allowed_emails`**, **`allowed_subjects`**, and **`admin_claim`** with **`admin_values`** still work and grant `admin`. At least one binding or allowlist is required.
+- **Built-in roles**: `admin` can do everything. `operator` manages providers, models, routing, MCP, prompts, skills, agents, and relays, reads logs, audit, configuration, and governance, and clears caches. `auditor` reads all of those plus webhooks, and changes nothing. `viewer` sees aggregate log dashboards, providers, models, and routing only: no individual logs, audit log, governance, or live log stream.
+- **`custom_roles`**: role name to permission list. Permissions are `status:read`, `audit:read`, `logs:stats`, `logs:read`, `logs:write`, `ws:connect`, `cache:write`, `warp:use`, `pprof:read`, `virtual_keys:read_secrets`, and `:read` and `:write` for `providers`, `models`, `governance`, `routing`, `mcp`, `prompts`, `skills`, `agents`, `relays`, `plugins`, `config`, and `webhooks`. `*` grants everything. Unknown permissions and built-in role names fail startup. Treat `warp:use` and `plugins:read` like admin: Warp can make management changes for the user, and plugin settings can hold credentials.
+- **Virtual keys**: a role without `virtual_keys:read_secrets` sees `<redacted>` in place of every virtual key value in governance responses, including teams and customers. If a response cannot be redacted, the dashboard returns `502` instead of passing it through.
+- Management routes the dashboard does not recognize need `admin`. `GET /api/o2router/me` returns the signed-in user's `roles` and `permissions`. The dashboard's status counts refusals in `rbac_denied_total`, `untrusted_proxy_total`, and `scrub_failed_total`.
+
+## Secret-free inspection endpoints
+
+The gateway serves four read-only endpoints on the admin listener, behind admin authentication:
+
+- `GET /api/o2router/status`: aggregated secret-free status snapshot across all active modules. Through the dashboard server it also includes `ui_modules` (branding, dashboard sign-in, and the dashboard server itself) and `api_reachable`.
+- `GET /api/o2router/me`: active identity and authentication mode. Through the dashboard it returns the signed-in user, roles, and permissions.
+- `GET /api/o2router/audit`: recent admin configuration change entries, with the signed-in user and roles when the change came through the dashboard. Providers, client settings and MCP clients applied from `config.json` at startup appear as `config.file_applied` entries with credential `config_file`. Each entry is also written to the gateway log whatever the log level. In a cluster each entry carries the `node_id` that recorded it.
+- `GET /api/o2router/cluster/events?topic=config&limit=50`: recent cluster events for one topic (`config`, `kv`, `budget` or `audit`), newest first. `config` events carry IDs only, `audit` events carry the audit entry without its snapshots, and `kv` events are listed without their sealed payload.

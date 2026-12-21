@@ -1,0 +1,137 @@
+# Enterprise O2 Router profile: private admin API listener, multi-issuer bearer JWT
+# verification, Valkey distributed rate limits, zero-dependency regex PII
+# masking, error/header scrubbing, and CloudEvents usage metering.
+
+drain_timeout: "30s"
+
+# Optional outbound HTTP policy. Unset trusts the system roots and dials
+# directly, ignoring HTTP_PROXY and HTTPS_PROXY.
+# egress:
+#   ca_file: /etc/ssl/certs/o2router-ca.pem
+#   proxy_url: http://proxy.internal:3128
+#   proxy_bypass:
+#     - localhost
+#     - .internal
+
+edge:
+  mode: allowlist
+  allowed_groups:
+    - health
+    - inference
+    - anthropic
+  max_body_bytes: 10485760      # 10 MiB per request
+  body_budget_bytes: 268435456  # 256 MiB concurrent body buffer cap
+  max_connections: 8192
+  harden_headers: true
+  strip_upstream_headers: true
+  trusted_proxies:
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+  restrict_cors: true
+  allowed_origins:
+    - https://gateway.example.com
+
+# Bifrost's management API (/api, /ws, /metrics) is served only here, on a
+# private network. The dashboard and OIDC SSO run in cmd/o2router-ui, configured by
+# o2router-ui.yaml next to this file, on the same host or the admin network.
+admin_api:
+  enabled: true
+  listen: "0.0.0.0:8081"
+  allow_non_loopback: true
+  edge:
+    allowed_cidrs:
+      - 10.20.0.0/16
+    harden_headers: true
+
+plugins:
+  scrub:
+    enabled: true
+    scrub_errors: true
+    strip_response_headers: true
+
+  jwtauth:
+    enabled: true
+    require_auth: false
+    passthrough_non_jwt: true
+    strip_bearer: true
+    verify_timeout: "5s"
+    issuers:
+      - issuer: "https://idp.example.com"
+        audience: "o2router-api"
+        user_id_prefix: "staff:"
+        allowed_algs:
+          - RS256
+          - ES256
+        claim_to_vk_claim: "groups"
+        claim_to_vk:
+          engineering: "env.O2ROUTER_VK_ENGINEERING"
+          data-science: "env.O2ROUTER_VK_DATA_SCIENCE"
+        user_claim: "sub"
+        email_claim: "email"
+      - issuer: "https://workload-idp.internal.example.com"
+        audience: "o2router-workloads"
+        user_id_prefix: "workload:"
+        vk_claim: "o2router_vk"
+
+  limits:
+    enabled: true
+    backend: valkey
+    valkey_url: "env.O2ROUTER_VALKEY_URL"
+    fail_mode: local_fallback
+    timeout: "500ms"
+    lease: "30s"
+    window: "1m"
+    max_hold: "15m"
+    rules:
+      - scope: vk
+        requests_per_minute: 300
+        tokens_per_minute: 500000
+        max_in_flight: 25
+      - scope: team
+        requests_per_minute: 1200
+        tokens_per_minute: 2000000
+        max_in_flight: 100
+      - scope: global
+        max_in_flight: 500
+
+  pii:
+    enabled: true
+    mode: mask_restore
+    backend: regex
+    max_chars: 256000
+    fail_closed: true
+    emit_header: true
+    secret_scanner: true
+    prompt_injection:
+      enabled: true
+      mode: flag
+      threshold: 0.75
+    entities:
+      - EMAIL_ADDRESS
+      - PHONE_NUMBER
+      - CREDIT_CARD
+      - IBAN_CODE
+      - SSN
+      - API_KEY
+      - AWS_ACCESS_KEY
+      - JWT_TOKEN
+
+  mcpguard:
+    enabled: true
+    block_stdio: true
+    default_tool_policy: allow
+    tool_timeout: "30s"
+
+  usage:
+    enabled: true
+    spool_dir: "/app/data/usage-spool"
+    flush_every: "5s"
+    batch_size: 100
+    send_timeout: "10s"
+    drain_timeout: "15s"
+    sinks:
+      - name: openmeter
+        type: cloudevents
+        url: "https://openmeter.example.com/api/v1/events"
+        token: "env.O2ROUTER_USAGE_TOKEN"
+        only_tokens: false

@@ -1,0 +1,49 @@
+---
+// A dark code panel with the real artifact name in its header and a Copy button.
+// Lines listed in `mark` (1-based) get the single highlight; lines starting with # read as comments.
+interface Props {
+  label: string;
+  code: string;
+  mark?: number[];
+  copy?: boolean;
+  class?: string;
+}
+
+const { label, code, mark = [], copy = true, class: extra } = Astro.props;
+const lines = code.replace(/\n$/, '').split('\n');
+const kind = (line: string) => (/^\s*#/.test(line) ? 'line comment' : 'line');
+---
+
+<figure class:list={['chamber', extra]}>
+  <figcaption class="chamber-head">
+    <span class="chamber-label">{label}</span>
+    {copy && (
+      <button type="button" class="chamber-copy" data-copy data-js-only>
+        Copy
+      </button>
+    )}
+  </figcaption>
+  <pre class="chamber-body" tabindex="0"><code data-copy-source>{lines.map((line, i) => (
+    <span class:list={[kind(line), { mark: mark.includes(i + 1) }]}>{line.startsWith('$ ') ? <><span class="prompt">$ </span>{line.slice(2)}</> : line}{'\n'}</span>
+  ))}</code></pre>
+</figure>
+
+<script>
+  document.querySelectorAll<HTMLButtonElement>('[data-copy]').forEach((button) => {
+    if (button.dataset.bound) return;
+    button.dataset.bound = 'true';
+    button.addEventListener('click', async () => {
+      const source = button.closest('.chamber')?.querySelector('[data-copy-source]');
+      const text = (source?.textContent ?? '').replace(/^\$ /gm, '');
+      try {
+        await navigator.clipboard.writeText(text);
+        button.textContent = 'Copied';
+      } catch {
+        button.textContent = 'Select to copy';
+      }
+      setTimeout(() => {
+        button.textContent = 'Copy';
+      }, 2000);
+    });
+  });
+</script>

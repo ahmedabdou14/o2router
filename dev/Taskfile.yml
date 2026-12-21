@@ -1,0 +1,67 @@
+version: '3'
+
+# Included by the root Taskfile.yml with dir: the repository root.
+
+vars:
+  COMPOSE: docker compose -f compose.yaml -f dev/compose.override.yaml
+
+tasks:
+  up:
+    desc: Start root compose + dev services (o2router-ui, inference-sim, mock-upstream, openobserve, valkey, site) with hot-reload watch
+    cmds:
+      - COMPOSE_PROFILES="${COMPOSE_PROFILES:+${COMPOSE_PROFILES},}dev" sh dev/up.sh {{.COMPOSE}}
+
+  down:
+    desc: Stop and clean the root and dev compose stack
+    cmds:
+      - "{{.COMPOSE}} --profile '*' down --volumes --remove-orphans"
+
+  urls:
+    desc: Print local dev endpoints and public credential defaults
+    silent: true
+    cmds:
+      - |
+        echo "O2 Router Gateway:    http://localhost:${O2ROUTER_PORT:-8080}  (inference only)"
+        echo "O2 Router Dashboard:  http://localhost:${O2ROUTER_UI_PORT:-8082}"
+        echo "Site & Docs:          http://localhost:${SITE_PORT:-4321}  (/ and /docs/)"
+        echo "Inference Sim (vLLM): http://localhost:${INFERENCE_SIM_PORT:-8000}  (/v1/*)"
+        echo "Mock Upstream:        http://localhost:${MOCK_UPSTREAM_PORT:-8090}  (/events)"
+        echo "OpenObserve UI:       http://localhost:${OPENOBSERVE_PORT:-5080}"
+        echo "Valkey:               redis://localhost:${VALKEY_PORT:-6379}/0"
+        case ",${COMPOSE_PROFILES:-}," in *,gatus,*) echo "Gatus status:         http://127.0.0.1:${GATUS_PORT:-8083}";; esac
+        if [ -z "${O2ROUTER_ENDPOINTS_ONLY:-}" ]; then
+          echo "Dashboard setup token (dev default): o2router-dev-setup-token"
+          echo "OpenObserve login (dev default):     dev@o2router.local / O2Router-dev-only-1"
+        fi
+
+  urls:check:
+    desc: Verify that local URLs never print credential overrides
+    silent: true
+    cmds:
+      - |
+        output=$(O2ROUTER_ENDPOINTS_ONLY= O2ROUTER_SETUP_TOKEN=private-setup OPENOBSERVE_ROOT_EMAIL=private-email OPENOBSERVE_ROOT_PASSWORD=private-password task dev:urls)
+        case "$output" in
+          *private-*) echo "dev:urls printed a credential override" >&2; exit 1 ;;
+        esac
+
+  alerts:
+    desc: Run the promtool fixtures for the OpenObserve alert rules in dev/openobserve/alerts
+    cmds:
+      - docker buildx bake -f docker-bake.hcl alerts-test {{.CLI_ARGS}}
+
+  mock:
+    desc: Run dev/mock-upstream on the host (ADDR, default 127.0.0.1:8090)
+    cmds:
+      - ADDR="${ADDR:-127.0.0.1:8090}" go run ./dev/mock-upstream
+
+  agents:
+    desc: Check real coding clients against a mock or AGENT_ENGINE_URL and AGENT_MODEL
+    dir: dev/agents
+    cmds:
+      - npm ci --no-fund --no-audit
+      - npm test -- {{.CLI_ARGS}}
+
+  bench-load:
+    desc: Benchmark local HTTP and SSE chat against the mock and O2 Router
+    cmds:
+      - go run -buildvcs=true ./dev/benchload {{.CLI_ARGS}}

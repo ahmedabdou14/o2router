@@ -1,0 +1,96 @@
+---
+title: Embeddings and Rerank
+description: Validate embedding vector shapes, compare retrieval quality before switching models, and rerank candidate shortlists through O2 Router.
+---
+
+O2 Router serves OpenAI-compatible embeddings at `POST /v1/embeddings` and relevance reranking at `POST /v1/rerank`. Validate vector dimensions and retrieval quality with synthetic data before cutting over production search indexes.
+
+## Check an embedding model's vector shape
+
+Verify that the target model is configured on your O2 Router deployment (`GET /v1/models`), then send a small synthetic batch to confirm index ordering and exact vector length.
+
+Set `O2ROUTER_API_URL`, `O2ROUTER_API_KEY`, `O2ROUTER_EMBEDDING_MODEL`, and `O2ROUTER_EMBEDDING_LENGTH`, then run:
+
+```bash
+(
+  set +x
+  set -euo pipefail
+  : "${O2ROUTER_API_URL:?Set the O2 Router gateway URL}"
+  : "${O2ROUTER_API_KEY:?Set the virtual key}"
+  : "${O2ROUTER_EMBEDDING_MODEL:?Set an embedding model ID}"
+  : "${O2ROUTER_EMBEDDING_LENGTH:?Set the expected vector length}"
+
+  length=$(jq -ne --arg expected "$O2ROUTER_EMBEDDING_LENGTH" \
+    '$expected | tonumber | select(. > 0 and floor == .)')
+  payload=$(jq -n --arg model "$O2ROUTER_EMBEDDING_MODEL" \
+    '{model: $model, input: ["Library opening hours", "Pool opening hours"],
+      encoding_format: "float"}')
+  reply=$(printf 'Authorization: Bearer %s\n' "$O2ROUTER_API_KEY" |
+    curl --disable --silent --show-error --fail-with-body \
+      --header @- --header 'Content-Type: application/json' \
+      --data "$payload" "$O2ROUTER_API_URL/v1/embeddings")
+  printf '%s\n' "$reply" | jq -e --argjson length "$length" '
+    .data as $rows |
+    ($rows | type == "array") and
+    [$rows[].index] == [0, 1] and
+    all($rows[]; .embedding | type == "array" and
+      length == $length and all(.[]; type == "number"))'
+)
+```
+
+If your application requests a specific `dimensions` value, pass the same `dimensions` field in this check. The test passes when both rows return in order `[0, 1]` and each vector contains the exact expected number of finite numbers.
+
+## Compare retrieval before switching models
+
+Matching vector lengths does not make embeddings from two different models comparable. Before switching an index to a new embedding model:
+
+1. **Build a separate candidate index** from the same document snapshot rather than mixing vectors from two models in one index.
+2. **Use a fixed evaluation set** of representative queries with known expected document IDs, flagging any critical queries that must pass.
+3. **Run both through the full retrieval path**, including any metadata filters and reranking step.
+4. **Judge by returned document IDs within your cutoff**, not raw cosine similarity scores, because score distributions vary across models.
+
+| Query | Expected document ID | Critical | Current top 2 | Candidate top 2 |
+| --- | --- | --- | --- | --- |
+| When does the library open? | `library-hours` | No | `library-hours`, `library-map` | `library-map`, `library-hours` |
+| When does the pool open? | `pool-hours` | No | `cafe-hours`, `parking` | `pool-hours`, `cafe-hours` |
+| Where is the step-free entrance? | `accessible-entrance` | Yes | `accessible-entrance`, `library-map` | `library-map`, `parking` |
+
+In this example, both models score two hits out of three, but the candidate misses a critical query and should not replace the current index until investigated.
+
+## Rerank a candidate shortlist
+
+After your retriever returns a shortlist of candidate passages, send the query and candidate texts to `POST /v1/rerank` to score and order them by relevance. Keep your original array order so you can map each returned `index` back to your document IDs.
+
+Set `O2ROUTER_RERANK_MODEL` and run:
+
+```bash
+(
+  set +x
+  set -euo pipefail
+  : "${O2ROUTER_API_URL:?Set the O2 Router gateway URL}"
+  : "${O2ROUTER_API_KEY:?Set the virtual key}"
+  : "${O2ROUTER_RERANK_MODEL:?Set a rerank model ID}"
+
+  documents='[
+    "The swimming pool opens at noon.",
+    "The library opens at 9 am.",
+    "Library holiday hours are posted at the entrance."
+  ]'
+  payload=$(jq -n --arg model "$O2ROUTER_RERANK_MODEL" --argjson documents "$documents" \
+    '{model: $model, query: "When does the library open?", documents: $documents,
+      top_n: 2, return_documents: false}')
+
+  reply=$(printf 'Authorization: Bearer %s\n' "$O2ROUTER_API_KEY" |
+    curl --disable --silent --show-error --fail-with-body \
+      --header @- --header 'Content-Type: application/json' \
+      --data "$payload" "$O2ROUTER_API_URL/v1/rerank")
+
+  printf '%s\n' "$reply" | jq -e --argjson documents "$documents" \
+    '.results | map({index, document: $documents[.index], relevance_score})'
+)
+```
+
+Key notes for reranking:
+
+- Each `results[].index` is the zero-based position in your submitted `documents` array. For example, `index: 1` maps to `"The library opens at 9 am."` even when it ranks first.
+- `top_n` caps how many scored items are returned, while the model scores every candidate you submit. Pre-filter with vector or lexical retrieval first to keep latency and token usage bounded.

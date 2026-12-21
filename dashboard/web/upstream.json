@@ -1,0 +1,6 @@
+{
+  "repo": "https://github.com/maximhq/bifrost.git",
+  "module": "github.com/maximhq/bifrost/transports/v2",
+  "version": "v2.9.2-0.20261211132143-0908e823d40e",
+  "commit": "0908e823d40ed864b13ae7c869301353cbe5f7ac"
+}

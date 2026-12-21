@@ -1,0 +1,494 @@
+---
+import MarketingLayout from '../layouts/MarketingLayout.astro';
+import Chamber from '../components/Chamber.astro';
+import DeploymentSwitch from '../components/DeploymentSwitch.astro';
+import SdkTabs, { type Tab } from '../components/SdkTabs.astro';
+import { bench, BENCH_DATE, BENCH_ROWS, benchCase, formatDuration } from '../data/bench';
+import { O2ROUTER_TIERS, REPLICA_DEFINITION, usd } from '../data/gateways';
+import { profileSlice } from '../data/profiles';
+
+const edge = benchCase('EdgeWrap_AllowlistPassthroughPath');
+const large = benchCase('large_100kb_multipart_prompt');
+const clean = benchCase('clean_prompt');
+
+const benchIds = ['EdgeWrap_AllowlistPassthroughPath', 'MemoryStore_AdmitFinish', 'Tracker_AllowAndRecordOutcome', 'large_100kb_multipart_prompt'];
+const benchCases = benchIds.map((id) => {
+  const c = bench.cases.find((x) => x.id === id);
+  if (!c) throw new Error(`bench.json has no case ${id}`);
+  return c;
+});
+const nameWidth = Math.max(...benchCases.map((c) => c.benchmark.length));
+const benchCode = [
+  `$ ${bench.command.replace(/ (\.\/edge\/)/, ' \\\n    $1')}`,
+  `# medians of ${bench.count} runs, ${bench.cpu}, ${bench.go}, ${bench.date}`,
+  ...benchCases.map(
+    (c) =>
+      `${c.benchmark.padEnd(nameWidth)} ${String(c.ns_per_op).padStart(10)} ns/op ${String(c.bytes_per_op).padStart(7)} B/op ${String(c.allocs_per_op).padStart(4)} allocs/op`,
+  ),
+].join('\n');
+
+const sdkTabs: Tab[] = [
+  {
+    id: 'python',
+    label: 'Python',
+    file: 'app.py',
+    mark: [5],
+    code: `import os
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="https://gateway.internal.example/v1",
+    api_key=os.environ["O2ROUTER_API_KEY"],
+)
+
+reply = client.chat.completions.create(
+    model="your-configured-model",
+    messages=[{"role": "user", "content": "Summarize this change."}],
+)`,
+  },
+  {
+    id: 'typescript',
+    label: 'TypeScript',
+    file: 'app.ts',
+    mark: [4],
+    code: `import OpenAI from "openai";
+
+const client = new OpenAI({
+  baseURL: "https://gateway.internal.example/v1",
+  apiKey: process.env.O2ROUTER_API_KEY,
+});
+
+const reply = await client.chat.completions.create({
+  model: "your-configured-model",
+  messages: [{ role: "user", content: "Summarize this change." }],
+});`,
+  },
+  {
+    id: 'anthropic',
+    label: 'Anthropic',
+    file: 'app.py',
+    mark: [5],
+    code: `import os
+from anthropic import Anthropic
+
+client = Anthropic(
+    base_url="https://gateway.internal.example/anthropic",
+    api_key=os.environ["O2ROUTER_API_KEY"],
+)
+
+message = client.messages.create(
+    model="your-configured-model",
+    max_tokens=1024,
+    messages=[{"role": "user", "content": "Summarize this change."}],
+)`,
+  },
+  {
+    id: 'claude-code',
+    label: 'Claude Code',
+    file: '~/.claude/settings.json (excerpt)',
+    mark: [4],
+    code: `{
+  "apiKeyHelper": "printenv O2ROUTER_API_KEY",
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://gateway.internal.example/anthropic",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+  }
+}`,
+  },
+  {
+    id: 'codex',
+    label: 'Codex',
+    file: '~/.codex/config.toml',
+    mark: [10],
+    code: `model_provider = "o2router"
+model = "your-configured-model"
+check_for_update_on_startup = false
+
+[analytics]
+enabled = false
+
+[model_providers.o2router]
+name = "O2 Router"
+base_url = "https://gateway.internal.example/v1"
+env_key = "O2ROUTER_API_KEY"
+wire_api = "responses"`,
+  },
+  {
+    id: 'curl',
+    label: 'cURL',
+    file: 'shell',
+    mark: [1],
+    code: `$ curl https://gateway.internal.example/v1/chat/completions \\
+    -H "Authorization: Bearer $O2ROUTER_API_KEY" \\
+    -H "Content-Type: application/json" \\
+    -d '{"model": "your-configured-model",
+         "messages": [{"role": "user", "content": "Summarize this change."}]}'`,
+  },
+];
+
+const domains = [
+  {
+    key: 'edge',
+    title: 'Public routes',
+    guide: '/docs/settings/public-edge/',
+    claim: 'Use OpenAI Chat and Responses or Anthropic Messages on one gateway. In this profile the public listener serves only the listed route groups. The private management API is on a different listener.',
+    file: 'profiles/enterprise/o2router.yaml',
+    code: profileSlice('enterprise/o2router.yaml', 'edge'),
+    proof: [['Try', 'Read the management API on the public listener'], ['Result', '404']],
+  },
+  {
+    key: 'scale',
+    title: 'Team budgets',
+    guide: '/docs/plugins/limits/',
+    claim: 'Set one team budget across replicas. Each request counts against the shared store. The gateway checks settled spend before admitting more work, so concurrent requests can take the total over budget. Choose whether a store outage stops traffic or falls back to local limits.',
+    file: 'profiles/cluster/o2router.yaml',
+    code: profileSlice('cluster/o2router.yaml', 'plugins.limits.rules'),
+    proof: [['Try', 'Send another priced request after the monthly budget settles at its limit, with the shared store healthy'], ['Result', '402 budget_exceeded']],
+  },
+  {
+    key: 'access',
+    title: 'Dashboard roles',
+    guide: '/docs/settings/dashboard-access/',
+    claim: 'Map your identity provider’s groups to dashboard roles. An auditor can inspect changes without reading virtual key secrets. Dashboard writes carry the signed-in actor into the admin audit feed.',
+    file: 'profiles/enterprise/o2router-ui.yaml',
+    code: profileSlice('enterprise/o2router-ui.yaml', 'auth.role_bindings', 'auth.custom_roles'),
+    proof: [['Ships in', 'Every node, including the $0 tier'], ['Verify with', 'Read virtual keys as a viewer'], ['Result', '"value": "<redacted>", or 502 scrub_failed if a response cannot be redacted']],
+  },
+  {
+    key: 'privacy',
+    title: 'Mask sensitive fields',
+    guide: '/docs/plugins/pii/',
+    claim: 'Mask configured kinds of personal data before the gateway logger and cache see a supported request. Restore the values in supported responses. For a retention policy, configure content logging and storage routes separately.',
+    file: 'profiles/enterprise/o2router.yaml',
+    code: profileSlice('enterprise/o2router.yaml', 'plugins.pii'),
+    proof: [['Try', 'Send privacy-check@example.com in a chat message with this profile'], ['Result', 'X-O2Router-PII-Masked']],
+  },
+  {
+    key: 'mcp',
+    title: 'MCP tools',
+    guide: '/docs/plugins/mcpguard/',
+    claim: 'Decide which tools each key, team or user can call. In the sovereign profile the relay checks remote destinations and local commands are disabled. Tools need an explicit allow rule.',
+    file: 'profiles/sovereign/o2router.yaml',
+    code: profileSlice('sovereign/o2router.yaml', 'plugins.mcpguard'),
+    proof: [['Ships in', 'Every node, including the $0 tier'], ['Verify with', 'Register a tool server on 169.254.169.254'], ['Result', 'mcp_ssrf_blocked before a socket opens']],
+  },
+  {
+    key: 'routing',
+    title: 'Model failover',
+    guide: '/docs/plugins/routing/',
+    claim: 'Named presets carry a fallback chain, a provider order, a zero-retention filter and a first-token cutoff. A circuit breaker moves traffic off a failing provider and back when it recovers.',
+    file: 'profiles/openrouter/o2router.yaml',
+    code: profileSlice('openrouter/o2router.yaml', 'plugins.routing.presets.coding'),
+    proof: [['Ships in', 'Every node, including the $0 tier'], ['Verify with', 'model: "@preset/coding"'], ['Result', 'Falls back after first_token_timeout: "10s"']],
+  },
+  {
+    key: 'metering',
+    title: 'Usage export',
+    guide: '/docs/plugins/usage/',
+    claim: 'Send token counts, latency and catalog cost to your metering system without prompt text. By default a metered request has one event, with losing attempts accounted for separately. The optional dashboard takes your name, colors and marks from configuration.',
+    file: 'profiles/sovereign/o2router.yaml',
+    code: profileSlice('sovereign/o2router.yaml', 'plugins.usage.sinks'),
+    proof: [['Ships in', 'Every node, including the $0 tier'], ['Verify with', 'Read the sink after one request'], ['Result', 'CloudEvents type o2router.usage.v1']],
+    extra: { file: 'profiles/enterprise/o2router-ui.yaml (example data)', code: profileSlice('enterprise/o2router-ui.yaml', 'branding') },
+  },
+];
+
+const profiles = [
+  ['minimal', 'Try a model call with a local mock provider', '/docs/quickstart/'],
+  ['enterprise', 'Private admin listener, company SSO, roles, shared limits, PII masking, metering', '/docs/configuration/'],
+  ['sovereign', 'Air-gapped: external language analyzer, injection blocking, MCP denied by default', '/docs/operations/zero-data-retention/'],
+  ['openrouter', 'Fallback chains, routing presets, provider filters and first-token cutoffs (not affiliated with OpenRouter)', '/docs/configuration/#routing-pluginsrouting'],
+  ['hosted-seller', 'Selling model access: strict public edge, two metered usage streams', '/docs/configuration/'],
+  ['cluster', 'Several replicas behind one load balancer with shared state', '/docs/guides/kubernetes/'],
+];
+---
+
+<MarketingLayout
+  title="O2 Router | A self-hosted AI gateway for platform teams"
+  description="Give teams one API for approved models and tools. Configure routing, privacy and budgets in your network. One production gateway process in total has a $0 software fee."
+  activePath="/"
+>
+  <section class="section pad-hero launch">
+    <div class="wrap cols">
+      <div class="span-6 hero-copy">
+        <h1>One AI gateway.<br />No feature gates.</h1>
+        <p class="lead">
+          Source-available for platform teams running AI in their own network. Set budgets, mask
+          sensitive fields and fail over between models. One production gateway process in total is
+          included at $0.
+        </p>
+        <div class="acts">
+          <a class="btn launch-btn" href="/docs/quickstart/">Run one node <span aria-hidden="true">→</span></a>
+          <a class="link" href="/compare/#editions">Compare enterprise controls</a>
+        </div>
+      </div>
+      <div class="span-6" id="deployment">
+        <DeploymentSwitch />
+      </div>
+      <div class="span-12 start-strip">
+        <span>From a public checkout</span>
+        <code>APP_HOST=127.0.0.1 ./profiles/run.sh minimal</code>
+        <a href="/docs/quickstart/">Make the first call <span aria-hidden="true">→</span></a>
+      </div>
+    </div>
+  </section>
+
+  <section class="section sheet pad-std" id="masking">
+    <div class="wrap cols">
+      <div class="span-5 stack-16">
+        <h2>The model sees a placeholder. Your user gets their answer.</h2>
+        <p>Enable reversible masking and the gateway replaces detected personal data before the
+          request reaches the model or the gateway logger. When a supported response echoes the
+          placeholder, O2 Router restores the original value for the caller.</p>
+        <a class="link" href="/docs/plugins/pii/">Configure and verify masking</a>
+      </div>
+      <dl class="span-7 deployment-readout mask-trace" aria-label="Illustrative request with email masking enabled">
+        <div><dt>01 · Application sends</dt><dd>Send the receipt to <code>pat@example.com</code>.</dd></div>
+        <div><dt>02 · Provider receives</dt><dd>Send the receipt to <code>&lt;EMAIL_ADDRESS_1&gt;</code>.</dd></div>
+        <div><dt>03 · Caller sees in the reply</dt><dd>The address is <code>pat@example.com</code>.</dd></div>
+      </dl>
+    </div>
+  </section>
+
+  <section class="section pad-ledger" id="capabilities">
+    <div class="wrap">
+      <div class="sec-head">
+        <h2>Set policy in configuration. Check it with a request.</h2>
+        <p class="intro">
+          These excerpts come from tested deployment profiles. Choose a control to see its settings
+          and expected result. The stock gateway leaves these policies off until you enable them.
+        </p>
+      </div>
+      <div class="cols ledger">
+        <div class="span-4 ledger-index-wrap">
+          <fieldset class="ledger-index">
+            <legend class="sr-only">Capability</legend>
+            {
+              domains.map((d, i) => (
+                <label>
+                  <input class="sr-only" type="radio" name="capability" value={d.key} checked={i === 0} />
+                  {d.title}
+                </label>
+              ))
+            }
+          </fieldset>
+        </div>
+        <div class="span-8">
+          {
+            domains.map((d) => (
+              <article class="ledger-panel" data-domain={d.key}>
+                <h3>{d.title}</h3>
+                <p class="intro">{d.claim}</p>
+                <dl class="proof">
+                  {d.proof.map(([k, v]) => (
+                    <div>
+                      <dt>{k}</dt>
+                      <dd>{k === 'Result' ? <code>{v}</code> : v}</dd>
+                    </div>
+                  ))}
+                </dl>
+                <details class="config-reveal">
+                  <summary>Inspect the profile YAML</summary>
+                  <Chamber label={d.file} code={d.code} />
+                  {d.extra && <Chamber label={d.extra.file} code={d.extra.code} />}
+                </details>
+                <a class="link" href={d.guide}>Open the configuration recipe</a>
+              </article>
+            ))
+          }
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section sheet pad-integrate" id="integrate">
+    <div class="wrap cols">
+      <div class="span-12 sec-head">
+        <h2>Connect the client you already use.</h2>
+        <p class="intro">
+          Use your gateway URL, caller credential and a model your operator has enabled. Streaming,
+          tools and structured output depend on the upstream model. See the <a href="/docs/api/">wire formats and examples</a>.
+        </p>
+      </div>
+      <div class="span-7">
+        <SdkTabs id="sdk" label="Client examples" tabs={sdkTabs} />
+      </div>
+      <div class="span-5">
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Deployment profiles">
+          <table class="data">
+            <caption>Six tested deployment profiles.</caption>
+            <thead>
+              <tr>
+                <th scope="col">Profile</th>
+                <th scope="col">What it sets up</th>
+              </tr>
+            </thead>
+            <tbody>
+              {
+                profiles.map(([name, desc, href]) => (
+                  <tr>
+                    <td class="m nowrap"><a href={href}>{name}</a></td>
+                    <td>{desc}</td>
+                  </tr>
+                ))
+              }
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section pad-cost" id="cost">
+    <div class="wrap">
+      <div class="sec-head">
+        <h2>Your model bill is not our revenue model.</h2>
+        <p class="intro">
+          Two serving replicas in one production cluster cost {usd(O2ROUTER_TIERS.starter.monthly)}/month
+          in gateway software. Doubling the requests without adding replicas does not change that fee.
+          You pay your providers directly and operate the load balancer, database and shared counters.
+        </p>
+        <div class="acts"><a class="btn" href="/pricing/#tco">Estimate your deployment</a>
+          <a class="link" href="/compare/#economics">Compare billing models</a></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section sheet pad-latency" id="latency">
+    <div class="wrap cols">
+      <div class="span-12 sec-head">
+        <h2>Measure the cost of each control.</h2>
+        <p class="intro">
+          These Go benchmarks measure individual operations inside one process. They do not measure
+          a complete request, a network hop to a shared store, or time spent waiting for a model.
+        </p>
+      </div>
+      <div class="span-12 table-scroll" tabindex="0" role="region" aria-label="Benchmark results">
+        <table class="data">
+          <caption>Median of {bench.count} runs on {bench.cpu}, {bench.go}, {BENCH_DATE}.</caption>
+          <thead>
+            <tr>
+              <th scope="col">Step</th>
+              <th scope="col" class="n">Time per operation</th>
+              <th scope="col" class="n">Allocations</th>
+            </tr>
+          </thead>
+          <tbody>
+            {BENCH_ROWS.map((r) => (
+              <tr>
+                <th scope="row">{r.step}<small>{r.what}</small></th>
+                <td class="n">{formatDuration(r.ns)}</td>
+                <td class="n">{r.allocs}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div class="span-12 bench-run">
+        <Chamber label="go test · reproducible under evaluation" code={benchCode} />
+        <p class="footnote">
+          Reproducible under evaluation: run the command on your hardware. Scanning a 100 KB prompt
+          for secrets and injection took {formatDuration(large.ns)} here, against {formatDuration(clean.ns)} for a short prompt.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <section class="section pad-faq" id="faq">
+    <div class="wrap cols">
+      <div class="span-4 stack-16">
+        <h2>When to pick something else</h2>
+        <ul class="plain">
+          <li>You need native SAML or SCIM; O2 Router federates through your OIDC provider.</li>
+          <li>You stream very large uploads; request bodies are buffered in memory, with a limit.</li>
+          <li>You want a hosted service with one invoice across providers.</li>
+          <li>You need a vendor-held SOC 2, ISO 27001 or HIPAA BAA.</li>
+          <li>You need a Terraform provider or Kubernetes operator.</li>
+          <li>You need the widest provider catalog or price-based automatic routing.</li>
+          <li>You need a self-serve developer portal.</li>
+        </ul>
+        <p><a href="/compare/#head-to-head">Compare the underlying engine, proxy editions and hosted routers</a></p>
+      </div>
+      <div class="span-8 faq">
+        <details name="faq">
+          <summary>What is included on one node, and what starts a paid plan?</summary>
+          <p>
+            One production gateway in one cluster has a $0 software fee. You choose which policies
+            to enable. A second serving replica or a second production cluster requires a{' '}
+            <a href="/pricing/">paid plan</a> for every production cluster.
+            In one cluster, software costs {usd(O2ROUTER_TIERS.starter.monthly)}/mo for two replicas,
+            {' '}{usd(O2ROUTER_TIERS.scale.monthly)}/mo for up to eight, {usd(O2ROUTER_TIERS.enterprise.monthly)}/mo
+            for more. Non-production and passive DR clusters are $0.
+          </p>
+        </details>
+        <details name="faq">
+          <summary>What counts as a replica?</summary>
+          <p>{REPLICA_DEFINITION}</p>
+        </details>
+        <details name="faq">
+          <summary>Why no percentage of model spend?</summary>
+          <p>
+            O2 Router runs in your network and calls providers with your own accounts. It never handles
+            your inference payments, so it takes no cut of them: 0% token markup and 0% BYOK fee on
+            every tier.
+          </p>
+        </details>
+        <details name="faq">
+          <summary>How much latency does O2 Router add?</summary>
+          <p>
+            In the benchmarks above, the edge guard takes {formatDuration(edge.ns)} and the circuit
+            breaker {formatDuration(benchCase('Tracker_AllowAndRecordOutcome').ns)}. PII scanning adds
+            about {formatDuration(benchCase('RegexAnalyzer_AnalyzeCleanPrompt').ns)} per short prompt.
+            Secret and injection scanning adds {formatDuration(clean.ns)} for a short prompt and
+            {' '}{formatDuration(large.ns)} for a 100 KB one, so turn it on where you need it.
+          </p>
+        </details>
+        <details name="faq">
+          <summary>Does it phone home or check a license server?</summary>
+          <p>
+            You declare your replica ceiling. O2 Router sends no licensing telemetry and requires
+            no license key. The air-gap dashboard serves its
+            assets locally. For an isolated installation, also provide local model catalogs and endpoints
+            and verify your network policy.
+          </p>
+        </details>
+        <details name="faq">
+          <summary>How do replicas stay consistent?</summary>
+          <p>
+            With cluster mode on, configuration changes, key revocations and audit entries travel
+            over an ordered event stream. Replicas reconcile with the shared configuration store.
+            Shared counters enforce limits while the store is healthy. During an outage your failure
+            policy controls whether requests stop or use local counters.
+          </p>
+        </details>
+        <details name="faq">
+          <summary>Which URL does my SDK use?</summary>
+          <p>
+            Append <code>/v1</code> to the gateway origin for OpenAI-compatible clients, or{' '}
+            <code>/anthropic</code> for Anthropic clients. Your administrator supplies the credential and
+            model. The <a href="/docs/guides/coding-agents/">coding agent guide</a> covers CLI configuration.
+          </p>
+        </details>
+        <details name="faq">
+          <summary>Where do prompts and PII end up?</summary>
+          <p>
+            Your chosen model endpoint receives the request. When enabled, masking replaces detected
+            fields before gateway logging and caching. For restricted data, also configure content
+            logging, analyzers, tool servers and provider retention. Use the{' '}
+            <a href="/docs/operations/zero-data-retention/">retention guide</a> to verify the result.
+          </p>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <section class="section sheet pad-close">
+    <div class="wrap close">
+      <h2>Test the gateway with your own requirements.</h2>
+      <div class="acts">
+        <a class="btn" href="/docs/quickstart/">Make your first request</a>
+        <a class="link" href="/contact/">Talk to us about a cluster</a>
+      </div>
+    </div>
+  </section>
+</MarketingLayout>

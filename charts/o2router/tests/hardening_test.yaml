@@ -1,0 +1,58 @@
+suite: network policy and test pod hardening
+tests:
+  - it: separates gateway and dashboard egress rules and allows DNS on 53 and 5353
+    templates:
+      - networkpolicy.yaml
+    values:
+      - ../ci/air-gap-values.yaml
+    asserts:
+      - hasDocuments:
+          count: 2
+      - documentIndex: 0
+        contains:
+          path: spec.egress[0].ports
+          content:
+            port: 53
+            protocol: UDP
+      - documentIndex: 0
+        contains:
+          path: spec.egress[0].ports
+          content:
+            port: 5353
+            protocol: TCP
+      - documentIndex: 0
+        contains:
+          path: spec.egress[1].ports
+          content:
+            port: 8000
+            protocol: TCP
+      - documentIndex: 1
+        notContains:
+          path: spec.egress
+          content:
+            ports:
+              - port: 8000
+                protocol: TCP
+          any: true
+      - documentIndex: 1
+        contains:
+          path: spec.egress[1].ports
+          content:
+            port: 8081
+            protocol: TCP
+
+  - it: keeps test pod name within 63 characters on a 53 character release name
+    templates:
+      - tests/test-livez.yaml
+    release:
+      name: a-release-name-that-is-exactly-fifty-three-characters
+    asserts:
+      - matchRegex:
+          path: metadata.name
+          pattern: "^[a-z0-9-]{1,63}$"
+      - equal:
+          path: spec.automountServiceAccountToken
+          value: false
+      - equal:
+          path: spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true

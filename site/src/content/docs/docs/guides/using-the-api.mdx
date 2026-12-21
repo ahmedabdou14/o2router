@@ -1,0 +1,117 @@
+---
+title: API Guide
+description: Orientation for calling O2 Router's public inference, Anthropic, MCP, and health HTTP endpoints.
+---
+
+This guide covers how to connect SDKs and HTTP clients to O2 Router's public API. For exact request and response schemas, see the generated [API Reference](/docs/api/) or download the OpenAPI contract as [YAML](/docs/api/openapi.yaml) or [JSON](/docs/api/openapi.json).
+
+## Public API vs admin API
+
+O2 Router separates caller traffic from gateway administration across two listeners:
+
+- **Public listener** (default `:8080`, or `:8888` when using `./profiles/run.sh`): serves OpenAI-compatible inference, Anthropic Messages, optional audio and image routes, `/mcp`, and health probes (`/livez`, `/health`). Management routes (`/api`, `/ws`, `/metrics`, `/v1/mcp`) always return `404` on the public listener.
+- **Admin listener** (`admin_api` or `-admin-listen`, off by default, `127.0.0.1:8081` when enabled): serves `/api/*`, `/ws`, `/metrics`, `/health`, and `/livez` for the optional `o2router-ui` dashboard and operator automation. Keep it on loopback or a private network.
+
+## Origin vs SDK base URLs
+
+Set `O2ROUTER_API_URL` to your gateway origin without a path suffix (for example `http://127.0.0.1:8888` for the local mock profile, or `https://gateway.internal.example` in your environment). SDKs append their own route paths to the base URL you give them:
+
+| Client or protocol | Base URL to configure | Example resolved request |
+| --- | --- | --- |
+| Raw HTTP / curl | `<origin>` | `POST <origin>/v1/chat/completions` |
+| OpenAI SDK (Python, TypeScript, Go) | `<origin>/v1` | `POST <origin>/v1/chat/completions` |
+| Anthropic SDK (Python, TypeScript) | `<origin>/anthropic` | `POST <origin>/anthropic/v1/messages` |
+| MCP streamable HTTP | `<origin>/mcp` | `POST <origin>/mcp` |
+| Health probes | `<origin>` | `GET <origin>/livez`, `GET <origin>/health` |
+
+## Authentication and scopes
+
+Inference, Anthropic, audio, image, and MCP routes accept credentials in either header:
+
+- `Authorization: Bearer <token>`
+- `x-api-key: <token>`
+
+Health probes ([`GET /livez`](/docs/api/operations/getlivez/) and [`GET /health`](/docs/api/operations/gethealth/)) do not require a credential.
+
+Depending on how your operator configured O2 Router, `<token>` is one of:
+
+- **Virtual key:** issued through the gateway's governance config or admin API, scoped to a team, customer, provider allowlist, and rate or budget limits.
+- **O2 Router API key (`sk-inl-...`):** verified by `plugins.apikeys` against pre-hashed static or Postgres-synced records, enforcing per-key model allowlists, MCP tool allowlists, client CIDR rules, and expiry.
+- **OIDC JWT:** verified by `plugins.jwtauth` against configured JWKS issuers and mapped to a virtual key and user identity.
+
+## Model selection
+
+Pass models in `provider/model` format, such as `openai/mock-gpt-4o`, `openai/gpt-4o-mini`, or `anthropic/claude-3-5-haiku`. Call [`GET /v1/models`](/docs/api/operations/listmodels/) or [`GET /anthropic/v1/models`](/docs/api/operations/listanthropicmodels/) to inspect the models available to your key.
+
+When `plugins.routing` is enabled, operators can also expose named presets (for example, a preset that maps to a primary model and fallback chain). Your client passes the preset name in the `model` field and O2 Router resolves the target provider and fallback order.
+
+## First request and success response
+
+Send a chat completion to [`POST /v1/chat/completions`](/docs/api/operations/createchatcompletion/):
+
+```bash
+curl -sS -X POST "${O2ROUTER_API_URL}/v1/chat/completions" \
+  -H "Authorization: Bearer ${O2ROUTER_API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "openai/mock-gpt-4o",
+    "messages": [
+      {"role": "user", "content": "Hello from O2 Router."}
+    ]
+  }'
+```
+
+A successful response returns `200 OK` with an OpenAI-compatible JSON payload:
+
+```json
+{
+  "id": "chatcmpl-mock-1",
+  "object": "chat.completion",
+  "model": "mock-gpt-4o",
+  "choices": [
+    {
+      "index": 0,
+      "finish_reason": "stop",
+      "message": {
+        "role": "assistant",
+        "content": "Mock response from mock-gpt-4o echoing: Hello from O2 Router."
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 20,
+    "completion_tokens": 14,
+    "total_tokens": 34
+  }
+}
+```
+
+When guardrails or PII masking are enabled, O2 Router may also include `x-o2router-pii-masked` or `x-o2router-guardrail-flag` on `200` responses.
+
+## Choosing an endpoint
+
+| Task | Operation | Notes |
+| --- | --- | --- |
+| Chat completions (OpenAI SDK) | [`POST /v1/chat/completions`](/docs/api/operations/createchatcompletion/) | Set `"stream": true` for SSE chunks ending with `[DONE]`. |
+| Responses API (OpenAI SDK) | [`POST /v1/responses`](/docs/api/operations/createresponse/) | Supports streaming, tools, and structured outputs. |
+| Anthropic Messages (Anthropic SDK) | [`POST /anthropic/v1/messages`](/docs/api/operations/createanthropicmessage/) | Pair with [`POST /anthropic/v1/messages/count_tokens`](/docs/api/operations/countanthropictokens/). |
+| Embeddings and reranking | [`POST /v1/embeddings`](/docs/api/operations/createembedding/), [`POST /v1/rerank`](/docs/api/operations/creatererank/) | See [Embeddings and Rerank](/docs/guides/embeddings-and-rerank/). |
+| Stateless history compaction | [`POST /v1/o2router/compact`](/docs/api/operations/compactreadablehistory/) | Available when `plugins.compaction` is enabled. |
+| MCP tool calls | [`POST /mcp`](/docs/api/operations/callmcp/) | Streamable HTTP JSON-RPC; subject to `plugins.mcpguard` allowlists when enabled. |
+| Audio and images | [Audio](/docs/api/operations/tags/audio/), [Images](/docs/api/operations/tags/images/) | Served in `passthrough` mode; require opt-in `allowed_groups` in `allowlist` mode. |
+
+For streaming details, cached token counters, and cancellation behavior across Chat Completions, Responses, and Anthropic Messages, see [Streaming and Usage](/docs/guides/streaming/).
+
+## Errors and next checks
+
+| Status | Meaning | What to check next |
+| --- | --- | --- |
+| `400` | Malformed request or a policy rejected the input | Check JSON syntax and allowed parameters. For `pii_detected` or `prompt_injection_detected`, inspect the [PII policy](/docs/plugins/pii/). |
+| `401` | Missing, malformed, or unrecognized credential | Verify `Authorization: Bearer` or `x-api-key`, key expiry, and JWT issuer configuration. |
+| `402` | Spend budget exhausted | Your key, team, customer, or global USD budget in `plugins.limits` has been reached; check `Retry-After` for the next window. |
+| `403` | The call is not permitted | Check credential permissions and client network rules. For `zdr_async_blocked`, use a synchronous route instead of requesting async storage. |
+| `404` | Route not served on this listener | Confirm you are not calling `/api/*` on the public port, and check `edge.mode: allowlist` route groups if enabled. |
+| `413` | Request body exceeds `edge.max_body_bytes` | Reduce payload size or ask your operator to review the `edge` body budget. |
+| `422` | Readable history required or unprocessable input | Ensure the request supplies readable messages rather than unsupported provider-stored handles. |
+| `429` | Rate, quota or concurrency limit reached | Honor `Retry-After` when present. For a gateway refusal, the [limits error codes](/docs/plugins/limits/#check-the-result) identify the rule to inspect. |
+| `502` / `503` | Upstream failure, open circuit breaker, or `fail_closed` store | Retry with backoff, check provider health, or inspect gateway `/readyz` and circuit breaker state. |

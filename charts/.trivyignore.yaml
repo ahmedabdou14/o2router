@@ -1,0 +1,14 @@
+# Scoped Trivy misconfiguration ignores for rendered ci/ fixtures.
+# Keep every rule path-scoped so real regressions in any other fixture still fail.
+misconfigurations:
+  # Air-gap deployments pull digest-pinned images from an internal private mirror
+  # (registry.example.internal) rather than a public cloud registry.
+  - id: KSV-0125
+    paths:
+      - "air-gap-values.yaml"
+  # The HA fixture stores indirect env.* references (env.O2ROUTER_COOKIE_SECRET,
+  # env.OIDC_CLIENT_SECRET, env.O2ROUTER_SETUP_TOKEN) in o2router-ui.yaml, never literal secrets.
+  - id: KSV-0109
+    paths:
+      - "ha-cluster-values.yaml"
+      - "long-release.yaml"

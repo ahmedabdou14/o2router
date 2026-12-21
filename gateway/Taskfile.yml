@@ -1,0 +1,33 @@
+version: '3'
+
+# Included by the root Taskfile.yml with dir: the repository root.
+
+vars:
+  PKGS: ./gateway/... ./edge/... ./cluster/... ./plugin/... ./internal/... ./testkit/... ./openapi/... ./cmd/o2router/...
+
+tasks:
+  build:
+    desc: Build the headless gateway into .tmp/o2router
+    cmds:
+      - mkdir -p .tmp
+      - CGO_ENABLED=1 go build -trimpath -o .tmp/o2router ./cmd/o2router
+
+  test:
+    desc: Run the gateway, edge, cluster, SDK, internal, testkit and openapi tests with -race
+    cmds:
+      - go test -race -shuffle=on -count=1 {{.PKGS}}
+
+  schema:
+    desc: Regenerate site/public/o2router.schema.json from the o2router.yaml config types
+    cmds:
+      - go test -count=1 -run '^TestConfigSchemaIsCurrent$' ./cmd/o2router -update
+
+  lint:
+    desc: Run golangci-lint on the gateway packages
+    cmds:
+      - '{{.GOLANGCI_LINT | default "golangci-lint"}} run {{.PKGS}}'
+
+  bench:
+    desc: Run the edge middleware microbenchmarks
+    cmds:
+      - go test -run='^$' -bench=. -benchmem ./edge

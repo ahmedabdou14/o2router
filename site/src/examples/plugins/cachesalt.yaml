@@ -1,0 +1,8 @@
+plugins:
+  cachesalt:
+    enabled: true
+    scope: auto
+    hmac_secret: env.O2ROUTER_CACHE_SALT_SECRET
+    strict_extra_params: true
+    on_disallowed: reject
+    block_async: true

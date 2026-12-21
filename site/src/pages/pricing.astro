@@ -1,0 +1,331 @@
+---
+import MarketingLayout from '../layouts/MarketingLayout.astro';
+import TcoCalculator from '../components/TcoCalculator.astro';
+import {
+  BILLING_UNITS,
+  EVALUATION_DAYS,
+  O2ROUTER_TIERS,
+  OPS,
+  OPS_NOT_COUNTED,
+  REPLICA_DEFINITION,
+  o2routerAnnual,
+  o2routerTier,
+  usd,
+} from '../data/gateways';
+
+const { node, starter, scale, enterprise } = O2ROUTER_TIERS;
+const tiers = [
+  { t: node, replicas: '1', support: 'Documentation' },
+  { t: starter, replicas: '2', support: 'Email, 2 business days' },
+  { t: scale, replicas: '3 to 8', support: 'Email, next business day; advance security advisories' },
+  { t: enterprise, replicas: 'Unlimited', support: '4-hour Sev-1 engineering response, LTS line, offline bundles with SBOM' },
+];
+const included = [
+  'OIDC, Cloudflare Access and trusted-proxy dashboard sign-in',
+  'Admin, operator, auditor, viewer and custom roles',
+  'Admin change log for configuration changes',
+  'Reversible PII masking, secret and injection checks',
+  'SSRF-guarded MCP relay with tool allowlists',
+  'Dashboard that makes no outbound browser requests',
+  'Routing presets, fallbacks and circuit breakers',
+  'Rate, token and concurrency limits, quotas and USD budgets',
+  'Usage events to CloudEvents, webhooks or JSONL',
+  'Runtime whitelabeling of the dashboard',
+  'Unlimited requests, models and admin seats',
+  'No per-token gateway fee: 0% token markup and 0% BYOK fee',
+];
+const notCovered = [
+  'Model provider bills. You pay each provider directly, and what you pay can differ by gateway through routing, caching and volume agreements.',
+  'Compute for every gateway replica and the optional dashboard process.',
+  'For two or more replicas: a Postgres database and a shared cache and event store that you run, plus a load balancer.',
+  'Backups, monitoring, upgrades and on-call. A single node is still a single point of failure.',
+];
+// D-03 keeps the embedded engine's name off this page; /compare/ carries those rows.
+const units = BILLING_UNITS.filter((u) => !u.engine);
+const groups = [
+  { label: 'Run in your own network', rows: units.filter((u) => !u.hosted) },
+  { label: 'Hosted services: a different deployment, not a private plane in your network', rows: units.filter((u) => u.hosted) },
+];
+const jump = [
+  ['#tiers', 'Tiers'],
+  ['#not-covered', 'What you still pay'],
+  ['#units', 'Billing units compared'],
+  ['#tco', 'Calculator'],
+  ['#faq', 'Questions'],
+];
+// A cluster that autoscales from 3 to 10 replicas has a ceiling of 10.
+const autoscaleTier = O2ROUTER_TIERS[o2routerTier(10, 1)];
+const twoSingles = o2routerAnnual(o2routerTier(1, 2), 2);
+---
+
+<MarketingLayout
+  title="Pricing | O2 Router"
+  description="O2 Router is source-available. Run one production replica for $0. A second replica or a second production cluster requires a paid plan. No token markup or BYOK fee."
+  activePath="/pricing/"
+>
+  <section class="section pad-page">
+    <div class="wrap stack-24">
+      <h1>One production node for $0. Pay per cluster when you scale.</h1>
+      <p class="lead">
+        The $0 tier covers one serving gateway process in total. A second production replica or a
+        second production cluster requires a paid plan for every production cluster. All tiers
+        include every control. You pay for your own infrastructure and model usage.
+      </p>
+      <nav aria-label="On this page">
+        <ul class="jump">
+          {jump.map(([href, label]) => <li><a href={href}>{label}</a></li>)}
+        </ul>
+      </nav>
+    </div>
+  </section>
+
+  <section class="section sheet pad-std" id="tiers">
+    <div class="wrap stack-32">
+      <div class="table-scroll" tabindex="0" role="region" aria-label="O2 Router tiers">
+        <table class="data tiers">
+          <caption class="sr-only">O2 Router software fee per production cluster</caption>
+          <thead>
+            <tr>
+              <th scope="col">Tier</th>
+              <th scope="col" class="n">Production replicas</th>
+              <th scope="col" class="n">Per month</th>
+              <th scope="col" class="n">Per year</th>
+              <th scope="col">Support</th>
+            </tr>
+          </thead>
+          <tbody>
+            {
+              tiers.map(({ t, replicas, support }) => (
+                <tr class={t === node ? 'is-o2router' : undefined}>
+                  <th scope="row">{t.name}</th>
+                  <td class="n" data-label="Production replicas">{replicas}</td>
+                  <td class="n" data-label="Per month">
+                    <b>{usd(t.monthly)}</b>
+                    {'extraClusterMonthly' in t && <small>+{usd(t.extraClusterMonthly)} per extra production cluster</small>}
+                  </td>
+                  <td class="n" data-label="Per year">
+                    {usd(t.annual)}
+                    {'extraClusterAnnual' in t && <small>+{usd(t.extraClusterAnnual)} per extra production cluster</small>}
+                  </td>
+                  <td data-label="Support">{support}</td>
+                </tr>
+              ))
+            }
+          </tbody>
+        </table>
+      </div>
+      <p class="intro">
+        Non-production and passive DR clusters carry no software fee on any tier. 0% token markup,
+        0% BYOK fee. Annual prepay costs ten months. Support terms are set in your agreement; the
+        Enterprise figure is a response time, not a resolution or uptime commitment.
+      </p>
+      <div class="cols">
+        <div class="span-4">
+          <h2>In every row, including $0</h2>
+          <p class="intro note">Each control is available to turn on in configuration. None is held back for a higher tier.</p>
+        </div>
+        <ul class="span-8 plain included">
+          {included.map((item) => <li>{item}</li>)}
+        </ul>
+      </div>
+      <div class="cols" id="not-covered">
+        <div class="span-4">
+          <h2>What the fee does not cover</h2>
+          <p class="intro note">The software fee is one part of what O2 Router costs you.</p>
+        </div>
+        <ul class="span-8 plain">
+          {notCovered.map((item) => <li>{item}</li>)}
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section class="section pad-std" id="units">
+    <div class="wrap">
+      <div class="sec-head">
+        <h2>Billing units compared</h2>
+        <p class="intro">
+          Gateways charge on different units: a cluster, a share of spend, a request count or a
+          quote. Compare the unit before the number, and the deployment before the unit.{' '}
+          <a href="/compare/#economics">A worked example</a> and{' '}
+          <a href="/compare/#head-to-head">when each one fits</a> are on the compare page.
+        </p>
+      </div>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="Billing units">
+        <table class="data units">
+          <caption class="sr-only">Billing unit, published price and what is not published for each gateway</caption>
+          <thead>
+            <tr>
+              <th scope="col">Gateway</th>
+              <th scope="col">Billed per</th>
+              <th scope="col">Published price</th>
+              <th scope="col">Not published or not included</th>
+            </tr>
+          </thead>
+          <tbody>
+            {
+              groups.map((g) => (
+                <>
+                  <tr class="group-row">
+                    <th scope="colgroup" colspan="4">{g.label}</th>
+                  </tr>
+                  {g.rows.map((u) => (
+                    <tr class={u.o2router ? 'is-o2router' : undefined}>
+                      <th scope="row">
+                        {u.name}
+                        {u.source && u.checked && (
+                          <small class="nowrap"><a href={u.source} rel="noreferrer">Source</a>, read {u.checked}</small>
+                        )}
+                      </th>
+                      <td>{u.unit}</td>
+                      <td>{u.published}</td>
+                      <td>{u.notPublished}</td>
+                    </tr>
+                  ))}
+                </>
+              ))
+            }
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="section sheet pad-std" id="tco">
+    <div class="wrap">
+      <div class="sec-head">
+        <h2>Price your own workload</h2>
+        <p class="intro">
+          Pick a preset or enter your own numbers. Replicas per cluster set the O2 Router tier. The
+          infra and ops figures are illustrative assumptions you can replace. Hosted gateway fees
+          are a separate, optional table below.
+        </p>
+      </div>
+      <TcoCalculator id="pricing-tco" />
+    </div>
+  </section>
+
+  <section class="section pad-faq" id="faq">
+    <div class="wrap cols">
+      <div class="span-4">
+        <h2>Pricing questions</h2>
+      </div>
+      <div class="span-8 faq">
+        <details name="pricing-faq">
+          <summary>What counts as a replica?</summary>
+          <p>{REPLICA_DEFINITION} One process serving one production environment is the $0 tier. Dashboard processes are not counted.</p>
+        </details>
+        <details name="pricing-faq">
+          <summary>What counts as a production cluster?</summary>
+          <p>
+            One set of gateway replicas serving one production environment. Development, staging,
+            CI and passive disaster recovery clusters carry no software fee. The $0 tier covers one
+            production node in total: two single-node production clusters are two Starter HA
+            clusters, {usd(twoSingles)} a year.
+          </p>
+        </details>
+        <details name="pricing-faq">
+          <summary>Why no percentage of model spend?</summary>
+          <p>
+            O2 Router runs in your network and calls providers with your own accounts. It does not
+            handle your inference payments, so it takes no cut of them.
+          </p>
+        </details>
+        <details name="pricing-faq">
+          <summary>When does a hosted gateway fit better?</summary>
+          <p>
+            When the gateway does not have to run inside your network. A hosted gateway needs no
+            server, and some base features carry no fee: Vercel AI Gateway adds no base token
+            markup, and Cloudflare AI Gateway does not charge for core analytics, caching or rate
+            limiting. Each bills other things, such as credits, logs, add-on controls or guardrail
+            inference, so read <a href="/compare/#hosted-terms">their terms</a>. If the gateway must
+            be a private plane in your network, a hosted service is a different deployment, not a
+            lower price for the same one.
+          </p>
+        </details>
+        <details name="pricing-faq">
+          <summary>What do the infra and ops figures assume?</summary>
+          <p>
+            {usd(OPS.replicaMonthly)} per gateway replica per month for compute and {OPS.hoursMonthly}{' '}
+            engineer hours a month at {usd(OPS.hourlyRate)} an hour. They are illustrative, not
+            measured, and you can change each one in the calculator. {OPS_NOT_COUNTED}
+          </p>
+        </details>
+        <details name="pricing-faq">
+          <summary>How is the replica ceiling enforced?</summary>
+          <p>
+            You declare the maximum number of replicas each production cluster can run and
+            confirm it once a year. A cluster that autoscales from 3 to 10 replicas needs
+            {' '}{autoscaleTier.name} at {usd(autoscaleTier.annual)} a year. We rely on your
+            declaration. O2 Router sends no licensing telemetry and has no activation or expiry
+            checks. If you exceed the ceiling, move to the next tier at renewal without an
+            overage penalty.
+          </p>
+        </details>
+        <details name="pricing-faq">
+          <summary>How do I evaluate a cluster?</summary>
+          <p>
+            Under an evaluation agreement you run the full build on as many replicas as you need
+            for {EVALUATION_DAYS} days. Nothing is disabled and nothing stops working afterward:
+            you buy a tier or scale back to one node. <a href="/contact/">Talk to us</a> to start
+            one.
+          </p>
+        </details>
+        <details name="pricing-faq">
+          <summary>Is anything held back for a higher tier?</summary>
+          <p>No. Tiers differ only in the replica ceiling and support. The build and every control are the same.</p>
+        </details>
+        <details name="pricing-faq">
+          <summary>How do I get the software, and under what terms?</summary>
+          <p>
+            O2 Router is source-available. The source is published on
+            {' '}<a href="https://github.com/ahmedabdou14/o2router" rel="noreferrer">GitHub</a> under
+            {' '}<code>LICENSE</code>. <a href="/contact/">Contact us</a> for a paid plan or cluster
+            evaluation.
+          </p>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <section class="section pad-close">
+    <div class="wrap close">
+      <h2>Running more than one cluster?</h2>
+      <p class="intro">
+        Talk with us about multi-cluster, air-gapped or procurement requirements, or a 24/7 Sev-1
+        add-on.
+      </p>
+      <div class="acts">
+        <a class="btn" href="/contact/">Contact sales</a>
+        <a class="link" href="/compare/">Compare gateways</a>
+      </div>
+    </div>
+  </section>
+</MarketingLayout>
+
+<style>
+  .jump {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 24px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .jump a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    font-size: 0.875rem;
+    font-weight: 500;
+  }
+
+  .note {
+    margin-top: 12px;
+  }
+
+  .units {
+    min-width: 880px;
+  }
+</style>

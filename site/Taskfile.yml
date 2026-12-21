@@ -1,0 +1,61 @@
+version: '3'
+
+tasks:
+  default:
+    cmds:
+      - task --list
+    silent: true
+
+  install:
+    desc: Install site dependencies from package-lock.json
+    cmds:
+      - npm ci
+
+  ensure-deps:
+    internal: true
+    status:
+      - test -d node_modules
+    cmds:
+      - npm ci
+
+  dev:
+    desc: Start local Astro + Starlight dev server (http://localhost:${SITE_PORT:-4321})
+    deps: [ensure-deps]
+    cmds:
+      - npm run dev -- --host 0.0.0.0 --port "${SITE_PORT:-4321}"
+
+  build:
+    desc: Build static site and Pagefind index into site/dist
+    deps: [ensure-deps]
+    cmds:
+      - npm run build
+
+  preview:
+    desc: Build and preview production static site (with Pagefind search)
+    deps: [build]
+    cmds:
+      - npm run preview -- --host 0.0.0.0 --port "${SITE_PORT:-4321}"
+
+  test:
+    desc: Run static site verification checks against site/dist
+    deps: [build]
+    cmds:
+      - npm run check
+
+  check:
+    desc: Build and run astro check plus verify-dist.mjs
+    deps: [ensure-deps]
+    cmds:
+      - npm run build
+      - npm run check
+
+  bench:
+    desc: Rerun the Go micro-benchmarks and rewrite src/data/bench.json (run on a quiet machine)
+    cmds:
+      - node scripts/run-bench.mjs
+
+  docker:
+    desc: Build the site container image (including its test stage) through the root docker-bake.hcl
+    dir: ..
+    cmds:
+      - docker buildx bake -f docker-bake.hcl site

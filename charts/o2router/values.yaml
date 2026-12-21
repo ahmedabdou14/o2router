@@ -1,0 +1,260 @@
+# O2 Router Helm chart values. values.schema.json rejects unknown keys, so a typo
+# fails `helm install` instead of being ignored.
+
+nameOverride: ""
+fullnameOverride: ""
+# Labels added to every object the chart renders.
+commonLabels: {}
+imagePullSecrets: []
+
+serviceAccount:
+  create: true
+  # Defaults to the release full name when empty.
+  name: ""
+  # For IRSA (eks.amazonaws.com/role-arn), GKE Workload Identity
+  # (iam.gke.io/gcp-service-account) or Azure Workload Identity
+  # (azure.workload.identity/client-id).
+  annotations: {}
+  # O2 Router never calls the Kubernetes API.
+  automountServiceAccountToken: false
+
+# Shared by every pod the chart runs. Matches USER 1000:0 in the images.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 0
+  fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+gateway:
+  image:
+    # Build with `VERSION=<tag> task bake:images` and push to your registry.
+    repository: o2router
+    # Defaults to the chart appVersion.
+    tag: ""
+    # When set, the image is pulled by digest and tag is ignored.
+    digest: ""
+    pullPolicy: IfNotPresent
+
+  # Above 1, o2routerYaml must set cluster.enabled (see ADR-0013 and the
+  # Kubernetes guide) and persistence must stay off.
+  replicaCount: 1
+  # Empty uses RollingUpdate, or Recreate when persistence is enabled so two
+  # pods never mount the volume or open its SQLite files at once.
+  strategy: {}
+  logLevel: info
+
+  # Contents of o2router.yaml. Empty runs the stock gateway with every plugin off.
+  # Reference secrets as "env.NAME" and supply them through envFrom. With the
+  # admin listener on, the chart sets admin_api.enabled, listen and
+  # allow_non_loopback, and refuses values here that contradict them.
+  o2routerYaml: {}
+  # Contents of config.json, read from the data directory. Empty leaves it out.
+  configJson: {}
+  # Use a ConfigMap you manage instead of o2routerYaml and configJson. It must hold
+  # an o2router.yaml key, and a config.json key when configJson is true. The chart
+  # cannot read it, so it must also set:
+  # - admin_api.enabled: true, listen: 0.0.0.0:<adminApi.port> and
+  #   allow_non_loopback: true when the admin listener or dashboard is on;
+  # - cluster.enabled: true when replicaCount is above 1 or autoscaling is on.
+  existingConfigMap:
+    name: ""
+    configJson: false
+
+  # Plain settings only. Secrets belong in a Secret referenced from envFrom.
+  env: []
+  # For example: [{secretRef: {name: o2router-secrets}}]
+  envFrom: []
+
+  resources: {}
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  # Empty adds a preferred anti-affinity across nodes when more than one
+  # replica can run.
+  affinity: {}
+  topologySpreadConstraints: []
+  priorityClassName: ""
+  # preStopSleepSeconds (5s), o2router.yaml drain_timeout (30s by default), the 5s
+  # settlement after the drain, and 10s for shutdown and spool flushes.
+  terminationGracePeriodSeconds: 50
+  # Keeps serving while endpoints are removed, before the drain starts.
+  preStopSleepSeconds: 5
+  extraVolumes: []
+  extraVolumeMounts: []
+
+  startupProbe:
+    httpGet: {path: /livez, port: http}
+    periodSeconds: 2
+    failureThreshold: 60
+  readinessProbe:
+    httpGet: {path: /readyz, port: http}
+    periodSeconds: 5
+    failureThreshold: 2
+  livenessProbe:
+    httpGet: {path: /livez, port: http}
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+
+  # /app/data holds local stores when config.json does not point at Postgres.
+  # emptyDir by default; a PersistentVolumeClaim keeps it across restarts on a
+  # single replica.
+  persistence:
+    enabled: false
+    existingClaim: ""
+    storageClass: ""
+    accessModes: ["ReadWriteOnce"]
+    size: 1Gi
+    emptyDirSizeLimit: 1Gi
+  tmpSizeLimit: 256Mi
+
+  service:
+    type: ClusterIP
+    port: 8080
+    annotations: {}
+
+  # Private listener for /api, /ws and /metrics on its own ClusterIP Service.
+  # Turned on as well whenever dashboard.enabled is true.
+  adminApi:
+    enabled: false
+    port: 8081
+    service:
+      annotations: {}
+
+  pdb:
+    # Also rendered whenever more than one replica can run.
+    enabled: false
+    maxUnavailable: 1
+
+  # Needs at least one of the two utilization targets.
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 6
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: null
+    behavior: {}
+
+  # Enabled, it needs at least one host.
+  ingress:
+    enabled: false
+    className: ""
+    annotations: {}
+    hosts: []
+    #  - host: inference.example.internal
+    #    paths:
+    #      - path: /
+    #        pathType: Prefix
+    tls: []
+
+  # Needs the Prometheus Operator CRDs and the admin listener.
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    labels: {}
+    # Merged into the endpoint, for example basicAuth or tlsConfig.
+    endpointConfig: {}
+
+dashboard:
+  # The gateway is headless; the dashboard is a separate, optional server.
+  enabled: false
+  image:
+    repository: o2router-ui
+    tag: ""
+    digest: ""
+    pullPolicy: IfNotPresent
+  replicaCount: 1
+  strategy: {}
+  logLevel: info
+
+  # Gateway admin listener URL, passed as O2ROUTER_API_URL. Set it, or api_url in
+  # o2routerUiYaml, not both with different URLs. With neither set, the chart
+  # points api_url at the in-cluster admin Service over plain HTTP and sets
+  # allow_insecure_upstream: true for that URL only.
+  apiUrl: ""
+  # Contents of o2router-ui.yaml. Several replicas need a shared
+  # auth.cookie_secret.
+  o2routerUiYaml: {}
+  # A ConfigMap you manage with an o2router-ui.yaml key. Unless apiUrl is set, it
+  # must set api_url itself (http://<release>-admin:<adminApi.port> with
+  # allow_insecure_upstream: true for the in-cluster admin Service).
+  existingConfigMap: ""
+
+  env: []
+  envFrom: []
+  resources: {}
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
+  priorityClassName: ""
+  # preStopSleepSeconds (5s), the 30s drain, and 10s to spare.
+  terminationGracePeriodSeconds: 45
+  preStopSleepSeconds: 5
+  extraVolumes: []
+  extraVolumeMounts: []
+  tmpSizeLimit: 64Mi
+
+  startupProbe:
+    httpGet: {path: /livez, port: http}
+    periodSeconds: 2
+    failureThreshold: 30
+  readinessProbe:
+    httpGet: {path: /readyz, port: http}
+    periodSeconds: 5
+    failureThreshold: 2
+  livenessProbe:
+    httpGet: {path: /livez, port: http}
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+
+  service:
+    type: ClusterIP
+    port: 8082
+    annotations: {}
+
+  pdb:
+    enabled: false
+    maxUnavailable: 1
+
+  ingress:
+    enabled: false
+    className: ""
+    annotations: {}
+    hosts: []
+    tls: []
+
+networkPolicy:
+  enabled: false
+  # Peers allowed to reach the gateway inference port. Empty allows any source.
+  inferenceFrom: []
+  # Peers allowed to reach the admin port besides dashboard pods, for example
+  # the Prometheus namespace.
+  adminFrom: []
+  # Peers allowed to reach the dashboard. Empty allows any source.
+  dashboardFrom: []
+  # When true, gateway and dashboard pods may only reach DNS (ports 53 and
+  # 5353), the dashboard may reach the admin port, and each may reach its own
+  # egress rules below.
+  restrictEgress: false
+  # For example your model providers, Postgres and Valkey.
+  gatewayEgressRules: []
+  # For example your identity provider and the Valkey behind ws_ticket_valkey_url.
+  dashboardEgressRules: []
+
+tests:
+  # The Helm test pod runs the gateway image, so no extra image is pulled.
+  enabled: true

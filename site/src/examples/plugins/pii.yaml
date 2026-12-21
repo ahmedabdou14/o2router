@@ -1,0 +1,6 @@
+plugins:
+  pii:
+    enabled: true
+    mode: mask_restore
+    backend: regex
+    secret_scanner: true

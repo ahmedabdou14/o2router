@@ -1,0 +1,30 @@
+# Context is the repository root. The gateway build needs the Go sources; the test stage needs
+# only testkit/e2e. Keep the dashboard bundle, Node sources and docs out.
+.git
+.github
+.tmp
+.task
+**/.DS_Store
+**/node_modules
+**/test-results
+**/playwright-report
+design
+docs
+site
+dashboard/web/overlay
+dashboard/web/build.mjs
+cmd/o2router-ui/ui/*
+!cmd/o2router-ui/ui/.gitkeep
+**/Dockerfile
+**/*.dockerignore
+docker-bake.hcl
+compose.yaml
+**/Taskfile.yml
+*.test
+*.out
+*.coverprofile
+.claude/worktrees
+**/.env
+**/data
+go.work
+go.work.sum

@@ -1,0 +1,14 @@
+{{- if or .Values.gateway.pdb.enabled (include "o2router.gateway.multiReplica" .) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "o2router.gateway.fullname" . | quote }}
+  labels:
+    {{- include "o2router.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+spec:
+  maxUnavailable: {{ include "o2router.intOrString" .Values.gateway.pdb.maxUnavailable }}
+  selector:
+    matchLabels:
+      {{- include "o2router.selectorLabels" (dict "ctx" . "component" "gateway") | nindent 6 }}
+{{- end }}

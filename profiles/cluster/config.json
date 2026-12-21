@@ -1,0 +1,106 @@
+{
+  "$schema": "https://www.getbifrost.ai/schema",
+  "env_label": "cluster-demo",
+  "encryption_key": "env.O2ROUTER_ENCRYPTION_KEY",
+  "config_store": {
+    "enabled": true,
+    "type": "postgres",
+    "config": {
+      "host": "env.O2ROUTER_PG_HOST",
+      "port": "env.O2ROUTER_PG_PORT",
+      "user": "env.O2ROUTER_PG_USER",
+      "password": "env.O2ROUTER_PG_PASSWORD",
+      "db_name": "env.O2ROUTER_PG_DB",
+      "ssl_mode": "env.O2ROUTER_PG_SSLMODE",
+      "max_idle_conns": 5,
+      "max_open_conns": 20
+    }
+  },
+  "logs_store": {
+    "enabled": true,
+    "type": "postgres",
+    "config": {
+      "host": "env.O2ROUTER_PG_HOST",
+      "port": "env.O2ROUTER_PG_PORT",
+      "user": "env.O2ROUTER_PG_USER",
+      "password": "env.O2ROUTER_PG_PASSWORD",
+      "db_name": "env.O2ROUTER_PG_DB",
+      "ssl_mode": "env.O2ROUTER_PG_SSLMODE",
+      "max_idle_conns": 5,
+      "max_open_conns": 20
+    }
+  },
+  "disable_onboarding": true,
+  "client": {
+    "enable_logging": true,
+    "disable_content_logging": true,
+    "allow_direct_keys": false,
+    "enforce_auth_on_inference": false,
+    "allowed_origins": [
+      "http://localhost:8888",
+      "http://127.0.0.1:8888"
+    ]
+  },
+  "framework": {
+    "pricing": {
+      "pricing_url": "file://__APP_DIR__/pricing.json",
+      "model_parameters_url": "file://__APP_DIR__/pricing.json",
+      "mcp_library_sync_interval": 0,
+      "live_models_sync_interval": 0
+    }
+  },
+  "providers": {
+    "openai": {
+      "keys": [
+        {
+          "id": "cluster-mock-key",
+          "name": "cluster-mock-upstream",
+          "value": "env.O2ROUTER_MOCK_PROVIDER_KEY",
+          "models": [
+            "mock-gpt-4o",
+            "mock-claude-sonnet",
+            "mock-fast"
+          ],
+          "weight": 1.0
+        }
+      ],
+      "network_config": {
+        "base_url": "http://127.0.0.1:__MOCK_PORT__",
+        "allow_private_network": true,
+        "default_request_timeout_in_seconds": 30,
+        "max_retries": 1
+      }
+    }
+  },
+  "governance": {
+    "auth_config": {
+      "is_enabled": true,
+      "admin_username": "admin",
+      "admin_password": "env.O2ROUTER_ADMIN_PASSWORD"
+    },
+    "customers": [
+      {
+        "id": "cust-acme",
+        "name": "Acme Corp"
+      }
+    ],
+    "teams": [
+      {
+        "id": "team-platform",
+        "name": "Platform Engineering",
+        "customer_id": "cust-acme"
+      }
+    ],
+    "virtual_keys": [
+      {
+        "id": "vk-acme-eng",
+        "name": "acme-platform-demo",
+        "description": "Pre-seeded cluster demo virtual key",
+        "value": "env.O2ROUTER_DEMO_VK",
+        "is_active": true,
+        "allow_all_providers": true,
+        "team_id": "team-platform"
+      }
+    ]
+  }
+}

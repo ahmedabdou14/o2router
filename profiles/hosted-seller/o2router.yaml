@@ -1,0 +1,111 @@
+# Hosted multi-tenant API seller profile: strict public inference edge with body
+# memory budgeting, Valkey limits with local_fallback for availability, adaptive
+# circuit breaker routing, regex PII mask_restore, and dual spooled usage sinks
+# (CloudEvents for billing plus Webhook for customer analytics).
+
+drain_timeout: "30s"
+
+edge:
+  mode: allowlist
+  allowed_groups:
+    - health
+    - inference
+    - anthropic
+    - mcp
+  max_body_bytes: 8388608        # 8 MiB per request
+  body_budget_bytes: 268435456   # 256 MiB concurrent body memory cap
+  max_connections: 10000
+  max_headers: 100
+  harden_headers: true
+  reject_transfer_encoding: true
+  strip_upstream_headers: true
+  trusted_proxies:
+    - 10.0.0.0/8
+  restrict_cors: true
+  allowed_origins:
+    - https://console.seller.example.com
+
+plugins:
+  scrub:
+    enabled: true
+    scrub_errors: true
+    strip_response_headers: true
+
+  limits:
+    enabled: true
+    backend: valkey
+    valkey_url: "env.O2ROUTER_VALKEY_URL"
+    fail_mode: local_fallback
+    timeout: "500ms"
+    lease: "30s"
+    window: "1m"
+    max_hold: "15m"
+    rules:
+      - scope: customer
+        requests_per_minute: 600
+        tokens_per_minute: 1000000
+        max_in_flight: 50
+      - scope: vk
+        requests_per_minute: 120
+        tokens_per_minute: 250000
+        max_in_flight: 15
+      - scope: global
+        max_in_flight: 1000
+    overrides:
+      "customer:cust-enterprise":
+        scope: customer
+        requests_per_minute: 3000
+        tokens_per_minute: 6000000
+        max_in_flight: 200
+
+  routing:
+    enabled: true
+    max_chain: 5
+    first_token_timeout: "6s"
+    zdr_providers:
+      - anthropic
+      - bedrock
+      - vertex
+    circuit_breaker:
+      enabled: true
+      failure_threshold: 5
+      cooldown: "30s"
+      half_open_max_probes: 2
+      ewma_alpha: 0.25
+    presets:
+      default:
+        models:
+          - openai/gpt-4.1-mini
+          - anthropic/claude-haiku-4-5
+        provider:
+          allow_fallbacks: true
+          sort: latency
+
+  pii:
+    enabled: true
+    mode: mask_restore
+    backend: regex
+    max_chars: 256000
+    fail_closed: true
+    emit_header: true
+
+  usage:
+    enabled: true
+    spool_dir: "/app/data/usage-spool"
+    flush_every: "5s"
+    batch_size: 200
+    send_timeout: "10s"
+    drain_timeout: "15s"
+    sinks:
+      - name: billing-cloudevents
+        type: cloudevents
+        url: "https://billing.seller.example.com/v1/cloudevents"
+        token: "env.O2ROUTER_BILLING_TOKEN"
+        only_tokens: true
+      - name: analytics-webhook
+        type: webhook
+        url: "https://analytics.seller.example.com/v1/usage"
+        token: "env.O2ROUTER_WEBHOOK_TOKEN"
+        headers:
+          X-Source: "o2router-gateway"
+        only_tokens: false

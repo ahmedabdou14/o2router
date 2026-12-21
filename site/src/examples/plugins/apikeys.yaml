@@ -1,0 +1,14 @@
+plugins:
+  apikeys:
+    enabled: true
+    backend: static
+    mode: exclusive
+    keys:
+      - id: billing-service
+        name: Billing service
+        hash: env.O2ROUTER_EXAMPLE_KEY_HASH
+        team:
+          id: finance
+          name: Finance
+        allowed_models:
+          - openai/gpt-4o-mini

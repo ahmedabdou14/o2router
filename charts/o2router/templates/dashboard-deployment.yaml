@@ -1,0 +1,141 @@
+{{- if .Values.dashboard.enabled }}
+{{- $ui := .Values.dashboard -}}
+{{- include "o2router.dashboard.checkApiUrl" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "o2router.dashboard.fullname" . | quote }}
+  labels:
+    {{- include "o2router.labels" . | nindent 4 }}
+    app.kubernetes.io/component: dashboard
+spec:
+  replicas: {{ include "o2router.int" $ui.replicaCount }}
+  {{- with $ui.strategy }}
+  strategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "o2router.selectorLabels" (dict "ctx" . "component" "dashboard") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "o2router.labels" . | nindent 8 }}
+        app.kubernetes.io/component: dashboard
+        {{- with $ui.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- if or (not $ui.existingConfigMap) $ui.podAnnotations }}
+      annotations:
+        {{- if not $ui.existingConfigMap }}
+        checksum/config: {{ include (print $.Template.BasePath "/dashboard-configmap.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with $ui.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "o2router.serviceAccountName" . | quote }}
+      automountServiceAccountToken: {{ include "o2router.bool" .Values.serviceAccount.automountServiceAccountToken }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $ui.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ include "o2router.int" $ui.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: dashboard
+          image: {{ include "o2router.image" (dict "image" $ui.image "ctx" .) | quote }}
+          imagePullPolicy: {{ $ui.image.pullPolicy | quote }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          env:
+            - name: O2ROUTER_UI_LISTEN
+              value: "0.0.0.0:8082"
+            {{- with $ui.apiUrl }}
+            - name: O2ROUTER_API_URL
+              value: {{ . | quote }}
+            {{- end }}
+            - name: O2ROUTER_UI_CONFIG
+              value: /etc/o2router-ui/o2router-ui.yaml
+            - name: LOG_LEVEL
+              value: {{ $ui.logLevel | quote }}
+            {{- with $ui.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with $ui.envFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: 8082
+              protocol: TCP
+          {{- with $ui.startupProbe }}
+          startupProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $ui.readinessProbe }}
+          readinessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $ui.livenessProbe }}
+          livenessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- $preStop := int64 (include "o2router.int" $ui.preStopSleepSeconds) }}
+          {{- if gt $preStop 0 }}
+          # Keeps serving while endpoints drop the pod, before the drain starts.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", {{ $preStop | toString | quote }}]
+          {{- end }}
+          {{- with $ui.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/o2router-ui/o2router-ui.yaml
+              subPath: o2router-ui.yaml
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            {{- with $ui.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ default (include "o2router.dashboard.fullname" .) $ui.existingConfigMap | quote }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ $ui.tmpSizeLimit | quote }}
+        {{- with $ui.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with $ui.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $ui.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $ui.affinity }}
+      affinity:
+        {{- toYaml $ui.affinity | nindent 8 }}
+      {{- else if gt (int64 (include "o2router.int" $ui.replicaCount)) 1 }}
+      affinity:
+        {{- include "o2router.defaultAntiAffinity" (dict "ctx" . "component" "dashboard") | nindent 8 }}
+      {{- end }}
+      {{- with $ui.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

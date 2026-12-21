@@ -1,0 +1,33 @@
+---
+import BrandMark from './BrandMark.astro';
+
+interface Props {
+  activePath?: string;
+}
+
+const { activePath = '/' } = Astro.props;
+const links = [
+  ['/compare/', 'Compare'],
+  ['/pricing/', 'Pricing'],
+  ['/security/', 'Security'],
+  ['/docs/', 'Docs'],
+  ['/docs/api/', 'API reference'],
+  ['/contact/', 'Contact'],
+  ['/privacy/', 'Privacy'],
+];
+---
+
+<footer class="foot">
+  <div class="wrap foot-row">
+    <div class="foot-id">
+      <a class="foot-mark" href="/" aria-label="O2 Router home">
+        <BrandMark size={16} />
+        <span>O2 Router</span>
+      </a>
+      <p>A self-hosted AI gateway for the models and tools your teams use.</p>
+    </div>
+    <nav aria-label="Footer">
+      {links.map(([href, label]) => <a href={href} aria-current={activePath === href ? 'page' : undefined}>{label}</a>)}
+    </nav>
+  </div>
+</footer>

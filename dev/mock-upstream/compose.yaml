@@ -1,0 +1,13 @@
+services:
+  mock-upstream:
+    profiles: ["dev"]
+    build:
+      context: ../..
+      dockerfile: dev/mock-upstream/Dockerfile
+      target: runtime
+    ports:
+      - "127.0.0.1:${MOCK_UPSTREAM_PORT:-8090}:8090"
+    develop:
+      watch:
+        - action: rebuild
+          path: .

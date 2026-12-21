@@ -1,0 +1,10 @@
+air_gap_ui: true
+branding:
+  title: Example AI Gateway
+  accent_color_light: "#111213"
+  accent_color_dark: "#5eead4"
+  docs_url: hide
+  hosts:
+    research.example.com:
+      title: Research Gateway
+      docs_url: hide

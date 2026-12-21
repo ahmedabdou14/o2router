@@ -1,0 +1,45 @@
+---
+import { Code, TabItem, Tabs } from '@astrojs/starlight/components';
+import YAML from 'yaml';
+
+interface Props {
+  id: string;
+  surface?: 'gateway' | 'dashboard' | 'engine';
+  helm?: boolean;
+}
+
+const { id, surface = 'gateway', helm = true } = Astro.props;
+const examples = import.meta.glob<string>(
+  ['../examples/{plugins,settings}/*.{yaml,json,go}', '!../examples/**/*_test.go'],
+  { eager: true, import: 'default', query: '?raw' },
+);
+const base = `../examples/${id}`;
+const isJSON = surface === 'engine';
+const file = isJSON ? 'config.json' : surface === 'dashboard' ? 'o2router-ui.yaml' : 'o2router.yaml';
+const lang = isJSON ? 'json' : 'yaml';
+const source = examples[`${base}.${lang}`]?.trimEnd();
+const go = examples[`${base}.go`]?.trimEnd();
+if (!source || (id.startsWith('plugins/') && !go)) throw new Error(`Missing configuration example: ${id}`);
+const config = isJSON ? JSON.parse(source) : YAML.parse(source);
+const values = surface === 'dashboard' ? { dashboard: { enabled: true, o2routerUiYaml: config } }
+  : { gateway: { [isJSON ? 'configJson' : 'o2routerYaml']: config } };
+---
+
+{helm || go ? (
+  <Tabs syncKey="o2router-config-format">
+    <TabItem label={isJSON ? 'JSON' : 'YAML'}>
+      <Code code={source} lang={lang} title={file} wrap />
+    </TabItem>
+    {helm && (
+      <TabItem label="Helm">
+        <Code code={YAML.stringify(values, { lineWidth: 0 }).trimEnd()} lang="yaml" title="values.yaml" wrap />
+      </TabItem>
+    )}
+    {go && (
+      <TabItem label="Go">
+        <Code code={go} lang="go" title={`${id.split('/').pop()}.go`} wrap preserveIndent={false} />
+        <p><a href="/docs/guides/configure-with-go/">Attach these settings to the plugin factory in a Go gateway.</a></p>
+      </TabItem>
+    )}
+  </Tabs>
+) : <Code code={source} lang={lang} title={file} wrap />}

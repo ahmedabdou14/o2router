@@ -1,0 +1,158 @@
+# promtool rule tests for the rules in this directory. Dockerfile turns the rule files into
+# rules.yml with to-prometheus.jq; each test below is one bounded fixture at a one-minute step.
+# Range selectors are left-open, so [2m] at 7m reads samples after 5m.
+rule_files:
+  - rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  # Healthy: Valkey answers and nothing is dropped.
+  - name: quiet
+    interval: 1m
+    input_series:
+      - series: 'o2router_limits_valkey_degraded{service_name="o2router",service_instance_id="a"}'
+        values: '0x30'
+      - series: 'o2router_usage_queue_dropped{service_name="o2router",service_instance_id="a",sink="http"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: o2router-limits-valkey-degraded
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: o2router-usage-events-dropped
+        exp_alerts: []
+
+  # No limits plugin and no usage sink: neither series exists, and neither rule fires.
+  - name: absent series
+    interval: 1m
+    input_series:
+      - series: 'o2router_limits_in_flight{service_name="o2router",service_instance_id="a"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: o2router-limits-valkey-degraded
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: o2router-usage-events-dropped
+        exp_alerts: []
+
+  # Valkey down from 5m to 10m, back from 11m. It fires once degraded has been seen in every
+  # trailing 2 minutes for 3 minutes, and resolves when the last degraded sample leaves [2m].
+  - name: valkey outage and recovery
+    interval: 1m
+    input_series:
+      - series: 'o2router_limits_valkey_degraded{service_name="o2router",service_instance_id="a"}'
+        values: '0x4 1x5 0x10'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: o2router-limits-valkey-degraded
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: o2router-limits-valkey-degraded
+        exp_alerts:
+          - exp_labels:
+              service_name: o2router
+              service_instance_id: a
+      - eval_time: 11m
+        alertname: o2router-limits-valkey-degraded
+        exp_alerts:
+          - exp_labels:
+              service_name: o2router
+              service_instance_id: a
+      - eval_time: 12m
+        alertname: o2router-limits-valkey-degraded
+        exp_alerts: []
+
+  # Degraded for one minute only: quiet.
+  - name: valkey blip
+    interval: 1m
+    input_series:
+      - series: 'o2router_limits_valkey_degraded{service_name="o2router",service_instance_id="a"}'
+        values: '0x4 1 1 0x10'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: o2router-limits-valkey-degraded
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: o2router-limits-valkey-degraded
+        exp_alerts: []
+
+  # Valkey answering every other minute is one outage, not several blips.
+  - name: valkey flapping
+    interval: 1m
+    input_series:
+      - series: 'o2router_limits_valkey_degraded{service_name="o2router",service_instance_id="a"}'
+        values: '0x4 1 0 1 0 1 0 1 0x10'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: o2router-limits-valkey-degraded
+        exp_alerts:
+          - exp_labels:
+              service_name: o2router
+              service_instance_id: a
+
+  # A replica stops pushing while degraded: its alert resolves once its last sample leaves [2m].
+  # The other replica stays healthy throughout.
+  - name: valkey series disappears
+    interval: 1m
+    input_series:
+      - series: 'o2router_limits_valkey_degraded{service_name="o2router",service_instance_id="a"}'
+        values: '1x5'
+      - series: 'o2router_limits_valkey_degraded{service_name="o2router",service_instance_id="b"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: o2router-limits-valkey-degraded
+        exp_alerts:
+          - exp_labels:
+              service_name: o2router
+              service_instance_id: a
+      - eval_time: 7m
+        alertname: o2router-limits-valkey-degraded
+        exp_alerts: []
+
+  # One event dropped at 5m, none after: it fires at once and resolves when the 4m sample, the
+  # last before the drop, leaves [10m].
+  - name: usage drop and recovery
+    interval: 1m
+    input_series:
+      - series: 'o2router_usage_queue_dropped{service_name="o2router",service_instance_id="a",sink="http"}'
+        values: '0x4 1x20'
+      - series: 'o2router_usage_queue_dropped{service_name="o2router",service_instance_id="a",sink="otlp"}'
+        values: '0x24'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: o2router-usage-events-dropped
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: o2router-usage-events-dropped
+        exp_alerts:
+          - exp_labels:
+              service_name: o2router
+              service_instance_id: a
+              sink: http
+      - eval_time: 13m
+        alertname: o2router-usage-events-dropped
+        exp_alerts:
+          - exp_labels:
+              service_name: o2router
+              service_instance_id: a
+              sink: http
+      - eval_time: 14m
+        alertname: o2router-usage-events-dropped
+        exp_alerts: []
+
+  # A restart resets the counter to 0; that is not a drop.
+  - name: usage counter reset
+    interval: 1m
+    input_series:
+      - series: 'o2router_usage_queue_dropped{service_name="o2router",service_instance_id="a",sink="http"}'
+        values: '3x5 0x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: o2router-usage-events-dropped
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: o2router-usage-events-dropped
+        exp_alerts: []

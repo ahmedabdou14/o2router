@@ -1,0 +1,28 @@
+version: '3'
+
+# Included by the root Taskfile.yml with dir: the repository root.
+
+vars:
+  PKGS: ./dashboard/... ./cmd/o2router-ui/...
+
+tasks:
+  web:
+    desc: Build the zero-fork Bifrost UI plus O2 Router overlays into cmd/o2router-ui/ui/
+    cmds:
+      - node dashboard/web/build.mjs
+
+  build:
+    desc: Build the o2router-ui dashboard server into .tmp/o2router-ui (no cgo)
+    cmds:
+      - mkdir -p .tmp
+      - CGO_ENABLED=0 go build -trimpath -o .tmp/o2router-ui ./cmd/o2router-ui
+
+  test:
+    desc: Run the dashboard server, auth and branding tests with -race
+    cmds:
+      - go test -race -shuffle=on -count=1 {{.PKGS}}
+
+  lint:
+    desc: Run golangci-lint on the dashboard packages with cgo off
+    cmds:
+      - 'CGO_ENABLED=0 {{.GOLANGCI_LINT | default "golangci-lint"}} run {{.PKGS}}'

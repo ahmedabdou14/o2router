@@ -1,0 +1,30 @@
+---
+title: Choose a plugin
+description: Find the policy you want, configure it in YAML, Helm or Go, and check its effect on a request.
+sidebar:
+  label: Plugin directory
+  order: 0
+---
+
+Choose the behavior you want. Each recipe explains what the plugin changes, shows a complete example in the supported formats, and gives you a check to run. The stock gateway includes these plugins; none is enabled by default.
+
+| I need to… | Recipe |
+|---|---|
+| Verify a workload's bearer token against my identity provider | [Authenticate with JWTs](/docs/plugins/jwtauth/) |
+| Issue scoped gateway credentials without storing the raw key | [Use hashed API keys](/docs/plugins/apikeys/) |
+| Route a request through a fallback chain | [Set routing policy](/docs/plugins/routing/) |
+| Shorten readable chat history for a smaller fallback model | [Compact conversation history](/docs/plugins/compaction/) |
+| Keep selected personal data out of model requests | [Mask or block PII](/docs/plugins/pii/) |
+| Limit concurrent calls, token use or spend | [Set limits and budgets](/docs/plugins/limits/) |
+| Separate tenant cache keys or refuse async storage | [Isolate prompt caches](/docs/plugins/cachesalt/) |
+| Restrict which MCP tools a caller can use | [Configure the MCP guard](/docs/plugins/mcpguard/) |
+| Export usage and catalog cost without prompt text | [Meter model calls](/docs/plugins/usage/) |
+| Keep internal errors and transport headers out of responses | [Scrub errors and headers](/docs/plugins/scrub/) |
+
+## Apply a recipe
+
+- **YAML:** merge its named plugin into the existing `plugins:` mapping in `o2router.yaml`, then restart the gateway. A second top-level `plugins:` block is not a way to combine recipes.
+- **Helm:** merge the values into your release's existing values file. `gateway.o2routerYaml` holds the same settings. The chart rolls the pods when its ConfigMap changes. See [Deploy on Kubernetes](/docs/guides/kubernetes/).
+- **Go:** the tab shows the settings passed to that plugin's factory in a program you build. [Configure a built-in plugin in Go](/docs/guides/configure-with-go/) shows how to attach it without changing its execution order.
+
+The [gateway schema](/o2router.schema.json) lists the available fields. Provider accounts and model endpoints belong in `config.json`, not in the plugin map. For listeners, dashboard branding, sign-in or shared stores, use [Configuration](/docs/configuration/).

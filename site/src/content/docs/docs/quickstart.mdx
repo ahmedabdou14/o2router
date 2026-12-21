@@ -1,0 +1,234 @@
+---
+title: Quickstart
+description: Start O2 Router locally with the minimal mock profile or connect an SDK to an existing gateway and send your first request.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+Send a chat message through O2 Router and read the model’s reply. No dashboard is needed.
+
+<span id="run-locally-with-the-minimal-mock-profile"></span>
+<span id="run-o2router"></span>
+
+## Send your first request
+
+<Tabs>
+<TabItem label="Local mock">
+
+Requires Git, Go 1.27.5, a C compiler, and Python 3:
+
+```bash title="Terminal 1"
+git clone https://github.com/ahmedabdou14/o2router.git
+cd o2router
+./profiles/run.sh minimal
+```
+
+The profile runner binds to loopback by default. It builds the binaries and starts a mock provider. Wait for the banner before running Terminal 2. It shows the built-in demo virtual key. If you supply `O2ROUTER_DEMO_VK`, the banner names the variable and keeps its value private.
+
+```bash title="Terminal 2 · curl 7.82 or newer" wrap
+url=http://127.0.0.1:8888
+curl "$url/v1/chat/completions" \
+  --json '{
+    "model": "openai/mock-gpt-4o",
+    "messages": [{"role": "user",
+      "content": "Hello from O2 Router."}]}'
+```
+
+**Expected: 200 OK.** The reply says “Mock response from mock-gpt-4o echoing: Hello from O2 Router.” This loopback-only demo does not require authentication or a paid provider key.
+
+</TabItem>
+<TabItem label="Existing gateway">
+
+Ask your operator for the public origin **without** `/v1`, a caller credential and an allowed model. Set `O2ROUTER_API_URL` and `O2ROUTER_API_KEY` in your shell. Replace the model below with the one you were given.
+
+The source is published on [GitHub](https://github.com/ahmedabdou14/o2router) under [LICENSE](https://github.com/ahmedabdou14/o2router/blob/main/LICENSE). For paid multi-replica plans or cluster evaluations, use the site's [contact page](/contact/). Do not send credentials. The [model catalog](/docs/guides/model-catalog/) explains how to check the models visible to your key.
+
+```bash title="Caller terminal" wrap
+curl "$O2ROUTER_API_URL/v1/chat/completions" \
+  -H "Authorization: Bearer $O2ROUTER_API_KEY" \
+  --json '{
+    "model": "your-provider/your-model",
+    "messages": [{"role":"user","content":"Hello"}]}'
+```
+
+**Expected: 200 OK** with the reply in `choices[0].message.content`. A `401` means the gateway rejected your credential; model access and upstream availability are separate checks.
+
+</TabItem>
+</Tabs>
+
+## Use the same endpoint from an SDK
+
+For the local profile, set `O2ROUTER_API_URL=http://127.0.0.1:8888` and set `O2ROUTER_API_KEY` to the demo key or the value you supplied in `O2ROUTER_DEMO_VK`. For another gateway, use its origin, credential and allowed model. The Python example prints the same mock reply as the local curl call.
+
+<Tabs>
+<TabItem label="cURL">
+
+```bash wrap
+curl -sS "$O2ROUTER_API_URL/v1/chat/completions" \
+  -H "Authorization: Bearer ${O2ROUTER_API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "openai/mock-gpt-4o",
+    "messages": [{"role": "user", "content": "Hello from O2 Router."}]
+  }'
+```
+
+</TabItem>
+<TabItem label="Python">
+
+```python
+import os
+from openai import OpenAI
+
+client = OpenAI(
+    base_url=f"{os.environ['O2ROUTER_API_URL']}/v1",
+    api_key=os.environ["O2ROUTER_API_KEY"],
+)
+
+response = client.chat.completions.create(
+    model="openai/mock-gpt-4o",
+    messages=[{"role": "user", "content": "Hello from O2 Router."}],
+)
+print(response.choices[0].message.content)
+```
+
+</TabItem>
+<TabItem label="TypeScript">
+
+```ts
+import OpenAI from "openai";
+
+const client = new OpenAI({
+  baseURL: `${process.env.O2ROUTER_API_URL}/v1`,
+  apiKey: process.env.O2ROUTER_API_KEY,
+});
+
+const response = await client.chat.completions.create({
+  model: "openai/mock-gpt-4o",
+  messages: [{ role: "user", content: "Hello from O2 Router." }],
+});
+console.log(response.choices[0].message.content);
+```
+
+</TabItem>
+<TabItem label="Anthropic">
+
+Use a configured Anthropic-compatible model for this example. The local mock profile demonstrates OpenAI Chat Completions.
+
+```python
+import os
+from anthropic import Anthropic
+
+client = Anthropic(
+    base_url=f"{os.environ['O2ROUTER_API_URL']}/anthropic",
+    api_key=os.environ["O2ROUTER_API_KEY"],
+)
+
+message = client.messages.create(
+    model="anthropic/claude-3-5-haiku",
+    max_tokens=256,
+    messages=[{"role": "user", "content": "Hello from O2 Router."}],
+)
+print(message.content[0].text)
+```
+
+</TabItem>
+</Tabs>
+
+<details>
+<summary>Inspect the mock response</summary>
+
+```json
+{
+  "id": "chatcmpl-mock-1",
+  "object": "chat.completion",
+  "model": "mock-gpt-4o",
+  "choices": [
+    {
+      "index": 0,
+      "finish_reason": "stop",
+      "message": {
+        "role": "assistant",
+        "content": "Mock response from mock-gpt-4o echoing: Hello from O2 Router."
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 20,
+    "completion_tokens": 14,
+    "total_tokens": 34
+  }
+}
+```
+
+</details>
+
+## Verify liveness
+
+`curl -i http://127.0.0.1:8888/livez` returns `200` and `ok` when the local process is alive. This does not check model credentials. If the chat call fails, use the [status and error guide](/docs/guides/using-the-api/#errors-and-next-checks). Stop the local demo with Ctrl+C in Terminal 1.
+
+## Run without a profile (`go run`)
+
+To start a clean gateway with no `o2router.yaml` (all plugins and the admin listener off, `edge` in `passthrough` mode on port `8080`):
+
+```bash
+go run ./cmd/o2router \
+  -app-dir ./data \
+  -host 127.0.0.1 \
+  -port 8080 \
+  -log-level info
+```
+
+Without a configured provider in `config.json`, `/livez` returns `200 OK` and inference routes return an error until you add a provider through the admin listener or `config.json`.
+
+## Run the dashboard (optional)
+
+The gateway is headless: its public port serves inference, MCP, and health routes only. The admin dashboard is a separate server, `o2router-ui`, that talks to the gateway's opt-in admin listener. You do not need the dashboard to send inference requests.
+
+On a fresh deployment, supply `O2ROUTER_SETUP_TOKEN` from your secret store to Terminal 1 for [initial setup](/docs/settings/admin-and-audit/#enable-a-private-admin-listener). Start the gateway and dashboard on loopback.
+
+```bash title="Terminal 1"
+go run ./cmd/o2router -app-dir ./data -host 127.0.0.1 -admin-listen 127.0.0.1:8081
+```
+
+```bash title="Terminal 2"
+node dashboard/web/build.mjs
+go run ./cmd/o2router-ui -listen 127.0.0.1:8082 -api-url http://127.0.0.1:8081
+```
+
+`-api-url` takes precedence over the API URL environment variable in the table below. The client examples above use a variable of the same name for the public origin.
+
+Open `http://127.0.0.1:8082`. On a new installation, complete setup and create the first admin account. For subsequent sign-ins, use that account.
+
+| Flag | Environment variable | Default | Purpose |
+| --- | --- | --- | --- |
+| `-listen` | `O2ROUTER_UI_LISTEN` | `0.0.0.0:8082` | Dashboard listen address |
+| `-api-url` | `O2ROUTER_API_URL` | `http://127.0.0.1:8081` | Gateway admin listener, as `scheme://host[:port]` |
+| `-config` | `O2ROUTER_UI_CONFIG` | unset | Optional path to `o2router-ui.yaml` |
+| `-ui-dir` | `O2ROUTER_UI_DIR` | unset | Serve the dashboard bundle from this directory instead of the built-in one; symlinks out of it are not followed |
+| `-log-level` | `LOG_LEVEL` | `info` | Log level (`debug`, `info`, `warn`, `error`) |
+| N/A | `TLS_CA_FILE` | unset | Extra CA bundle for an `https://` API URL and the identity provider |
+
+Keep the admin listener on loopback or a private network. See [Configuration](/docs/configuration/#dashboard-server-o2router-uiyaml) for dashboard sign-in, branding, and air-gap settings.
+
+## CLI flags and environment variables
+
+| Flag | Environment variable | Default | Purpose |
+| --- | --- | --- | --- |
+| `-app-dir` | `APP_DIR` | `./data` | Application data directory (`config.json` and local state) |
+| `-host` | `APP_HOST` | `0.0.0.0` | HTTP listen address |
+| `-port` | `APP_PORT` | `8080` | HTTP listen port |
+| `-log-level` | `LOG_LEVEL` | `info` | Log level (`debug`, `info`, `warn`, `error`) |
+| `-o2router-config` | `O2ROUTER_CONFIG` | `<APP_DIR>/o2router.yaml` (if present) | Optional path to `o2router.yaml` |
+| `-reload-policy` | N/A | `false` | Enable [policy reload on SIGHUP](/docs/settings/process-and-egress/#reload-policy-without-restarting) |
+| `-admin-listen` | `O2ROUTER_ADMIN_LISTEN` | unset | Enables the admin listener at this address |
+| N/A | `O2ROUTER_SETUP_TOKEN` | unset | Bootstrap secret that unlocks the management API before the first admin account exists |
+| N/A | `TLS_CA_FILE` | unset | Extra CA bundle for outbound TLS |
+
+The gateway refuses to start when `APP_PORT` or `-port` is not a whole number from 1 to 65535, or when the log level is not one of the four above.
+
+## Next steps
+
+- Read the [API Guide](/docs/guides/using-the-api/) for SDK base URLs, authentication, model selection, streaming, and error checks.
+- Browse the generated [API Reference](/docs/api/) for every public operation and schema.
+- Continue to [Configuration](/docs/configuration/) to enable routing, PII masking, rate limits, MCP guardrails, or metered usage delivery, or read [Architecture](/docs/architecture/).

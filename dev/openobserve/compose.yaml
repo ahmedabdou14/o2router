@@ -1,0 +1,63 @@
+services:
+  openobserve-cert:
+    profiles: ["dev", "observability"]
+    image: alpine/openssl:3.5.10@sha256:397a274428e17bcddd5c4b3a9d8d7ae8c37fe478ccba90456c4e2354153f86b0
+    network_mode: none
+    volumes:
+      - otlp-private:/private
+      - otlp-trust:/trust
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        umask 077
+        if [ ! -s /private/collector.pem ]; then
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
+            -subj /CN=openobserve -addext subjectAltName=DNS:openobserve \
+            -addext basicConstraints=critical,CA:FALSE -addext extendedKeyUsage=serverAuth \
+            -days 3650 -keyout /private/key.pem -out /private/collector.new
+          chown 10001:10001 /private/key.pem
+          mv /private/collector.new /private/collector.pem
+        fi
+        cp /private/collector.pem /trust/collector.new
+        chmod 0444 /trust/collector.new
+        mv /trust/collector.new /trust/collector.pem
+
+  openobserve:
+    profiles: ["dev", "observability"]
+    image: openobserve/openobserve:v1.2.0@sha256:896361d533cac56ef346d940b1ddd6664e04d5f9606bd80b4a2e28069a33020e
+    user: "10001:10001"
+    depends_on:
+      openobserve-cert:
+        condition: service_completed_successfully
+    volumes:
+      - otlp-private:/private:ro
+      - otlp-trust:/trust:ro
+    environment:
+      ZO_GRPC_TLS_ENABLED: "true"
+      ZO_GRPC_TLS_CERT_DOMAIN: openobserve
+      ZO_GRPC_TLS_CERT_PATH: /trust/collector.pem
+      ZO_GRPC_TLS_KEY_PATH: /private/key.pem
+      ZO_ROOT_USER_EMAIL: ${OPENOBSERVE_ROOT_EMAIL:-dev@o2router.local}
+      ZO_ROOT_USER_PASSWORD: ${OPENOBSERVE_ROOT_PASSWORD:-O2Router-dev-only-1}
+      ZO_ROOT_USER_TOKEN: ${OPENOBSERVE_INGEST_TOKEN:-O2Router-dev-only-ingest-1}
+      ZO_DATA_DIR: /data
+      ZO_COMPACT_DATA_RETENTION_DAYS: "3"
+      ZO_TELEMETRY: "false"
+      ZO_MMDB_DISABLE_DOWNLOAD: "true"
+      ZO_MODEL_PRICING_ENABLED: "false"
+      ZO_MCP_ENABLED: "false"
+      ZO_SWAGGER_ENABLED: "false"
+      ZO_USAGE_REPORTING_ERRORS_ENABLED: "false"
+    ports:
+      - "127.0.0.1:${OPENOBSERVE_PORT:-5080}:5080"
+    healthcheck:
+      test: ["CMD", "/openobserve", "node", "status"]
+      interval: 10s
+      start_interval: 1s
+      start_period: 60s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  otlp-private:
+  otlp-trust:

@@ -1,0 +1,95 @@
+# Several replicas on external Postgres and Valkey, with the dashboard, PDBs,
+# autoscaling and a ServiceMonitor.
+gateway:
+  replicaCount: 3
+  envFrom:
+    - secretRef:
+        name: o2router-cluster-secrets
+  resources:
+    requests: {cpu: 500m, memory: 512Mi}
+    limits: {memory: 2Gi}
+  # The selector is not templated: set instance to your release name.
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: ScheduleAnyway
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/name: o2router
+          app.kubernetes.io/instance: o2router
+          app.kubernetes.io/component: gateway
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 10
+    targetMemoryUtilizationPercentage: 80
+  serviceMonitor:
+    enabled: true
+    labels:
+      release: prometheus
+  o2routerYaml:
+    drain_timeout: 30s
+    edge:
+      mode: allowlist
+      allowed_groups: [health, inference, anthropic]
+      trusted_proxies: [10.0.0.0/8]
+    cluster:
+      enabled: true
+      backend: valkey
+      valkey_url: env.O2ROUTER_VALKEY_URL
+      on_non_scalable: fail
+    plugins:
+      limits:
+        enabled: true
+        backend: valkey
+        valkey_url: env.O2ROUTER_VALKEY_URL
+        fail_mode: local_fallback
+        rules:
+          - scope: team
+            budgets:
+              - window: monthly
+                limit_usd: 500
+  configJson:
+    encryption_key: env.O2ROUTER_ENCRYPTION_KEY
+    config_store:
+      enabled: true
+      type: postgres
+      config:
+        host: env.O2ROUTER_PG_HOST
+        port: env.O2ROUTER_PG_PORT
+        user: env.O2ROUTER_PG_USER
+        password: env.O2ROUTER_PG_PASSWORD
+        db_name: env.O2ROUTER_PG_DB
+        ssl_mode: require
+    logs_store:
+      enabled: true
+      type: postgres
+      config:
+        host: env.O2ROUTER_PG_HOST
+        port: env.O2ROUTER_PG_PORT
+        user: env.O2ROUTER_PG_USER
+        password: env.O2ROUTER_PG_PASSWORD
+        db_name: env.O2ROUTER_PG_DB
+        ssl_mode: require
+    client:
+      disable_content_logging: true
+
+dashboard:
+  enabled: true
+  replicaCount: 2
+  envFrom:
+    - secretRef:
+        name: o2router-dashboard-secrets
+  o2routerUiYaml:
+    auth:
+      enabled: true
+      issuer: https://idp.example.internal
+      client_id: o2router-dashboard
+      client_secret: env.O2ROUTER_OIDC_CLIENT_SECRET
+      redirect_url: https://dashboard.example.internal/auth/callback
+      cookie_secret: env.O2ROUTER_COOKIE_SECRET
+      setup_token: env.O2ROUTER_SETUP_TOKEN
+      role_bindings:
+        - roles: [admin]
+          claim: groups
+          values: [platform-admins]

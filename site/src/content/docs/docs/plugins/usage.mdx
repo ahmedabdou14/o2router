@@ -1,0 +1,99 @@
+---
+title: Export model usage
+description: One settled usage event per request, with tokens, catalog cost and latency, delivered to CloudEvents, webhook or JSON Lines sinks.
+---
+
+import ConfigExample from '../../../../components/ConfigExample.astro';
+
+Use `plugins.usage` to export token counts, latency and catalog cost without prompt text. By default, one metered logical request produces one event even after a fallback.
+
+## Example
+
+Send CloudEvents to your metering service and JSON Lines to stdout. Supply the receiver token in the environment.
+
+<ConfigExample id="plugins/usage" />
+
+## Prerequisites
+
+- Set `O2ROUTER_BILLING_TOKEN` in the gateway's environment. It is sent as `Authorization: Bearer`. See [Secrets](/docs/configuration/#secrets).
+- The receiver at `url` must accept a CloudEvents 1.0 batch over `https`. The URL in the example is a placeholder. Plain `http` needs `allow_http: true` on the sink.
+- `cost_micro_usd` comes from the engine's model catalog. A model with no catalog price reports `0`.
+
+## Options
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `sinks[]` | required | At least one. Each has `name` and `type`: `cloudevents` and `webhook` take `url`, `token` and `headers`, and `jsonl` takes an optional `path` (standard output when empty). `only_tokens` drops events that carry no tokens. |
+| `flush_every` | `500ms` | How often a sink's queue is sent. |
+| `batch_size` | `100` | Most events in one delivery. `single_event: true` on a `cloudevents` sink sends one event per request instead. |
+| `spool_dir` | none | Directory for a bounded SQLite spool per sink (`spool_path` sets one sink's file). By default, events spill to it when a sink fails or at shutdown. Without a spool, undelivered events live in memory and are lost if the process dies. |
+| `write_ahead` | `false` | Tries to persist batches before sending. Only persisted batches are available for replay after a process crash. Needs a spool on every sink. |
+| `per_attempt` | `false` | Separate events for the primary and fallback attempts seen by the plugin. Internal provider retries are not separate events. |
+
+`send_timeout` and `drain_timeout` default to `10s`. With `cancel_tokenizer` enabled, an interrupted stream that delivered output can send two requests to the configured engine's `/tokenize` endpoint: the prompt with its tools, and the delivered text without special tokens. Point the endpoint at the engine serving that model. Provider counts take precedence. An output-only Go `TokenCounter` still works. A prompt that references server-side conversation history cannot be reconstructed locally.
+
+## What an event means
+
+- **One event per request.** A request that falls back across providers, streams for minutes, is cancelled, or is still open at shutdown is settled exactly once.
+- **The event describes the attempt the caller received.** Earlier attempts that still billed a provider are added up in `wasted_input_tokens`, `wasted_output_tokens` and `wasted_cost_micro_usd` on the same event. With `per_attempt: true` each attempt is its own event with an `attempt_index` and the same `request_id`, and the `wasted_*` fields stay empty.
+- **`outcome`** is `success`, `partial`, `cancelled`, `failed` or `unknown`. A stream is `partial` only if real output had begun and the gateway ended it: the caller cancelled, the gateway drained, or Bifrost's request deadline or stream idle timeout fired. A stream the provider fails is `failed` with no tokens, even after output.
+- **`id` is minted by O2 Router** as a UUIDv7, so a receiver that deduplicates on it cannot be made to drop usage by a caller reusing a request ID. The caller-visible request ID is the `request_id` field.
+- **`cost_micro_usd`** is the catalog price in millionths of a US dollar. It includes your pricing overrides and is `0` when the catalog has no row for the model.
+- **`token_source`** is `estimate` if a Bifrost estimate remains or output was extrapolated from the `max_text_bytes` prefix. `engine_tokenize` means the engine counted the captured input or output. Multiple choices or prompts on a chat or text stream are rejected when the tokenizer is enabled.
+- **`cached_input_unknown: true`** means the engine did not report the prompt's cache split. Its tokens stay in `input_tokens`; zero units allocated to `cached_input_tokens` does not mean a measured cache miss.
+- **`call_site_id`** is copied from the `X-O2Router-Call-Site` request header. It labels the event and is not used to choose a model.
+- **Attribution.** `execution_id` identifies the gateway process lifetime, not a unique event. `served_model` is the routed model ID and `served_key` the configured provider key name, when reported by Bifrost. An engine's immutable model revision cannot be inferred from its alias.
+- **Non-token work.** Speech can report `characters` or `audio_seconds`, transcription can report fractional `audio_seconds`, and completed images contribute `image_count`. A token-count request reports the prompt size in `counted_tokens`, not in billable input. Each executed MCP tool has its own `mcp_tool_call` event with the tool's name and no inference tokens.
+- **Private labels.** `X-O2Router-Session-Id` accepts 1 to 128 ASCII letters, digits or `._:-`. `X-O2Router-Tags` accepts up to eight distinct comma-separated tags of 1 to 32 lowercase letters, digits or `._-`. The gateway removes the headers before forwarding and rejects invalid values with `400`. `pii_entities` is the count of masked values, never their contents.
+
+On a CloudEvents sink, `fields` selects which labels to send. For example, `fields: [customer_id, session_id]` keeps those two; `fields: []` keeps none and sets `subject` to `default`. Units, outcome, event ID and time are always present. Omitting `fields` preserves the previous identity and call-site labels; the new session, tags and tool name require explicit selection.
+
+HTTP deliveries can repeat, and O2 Router retries only while it retains the events. See the [usage receiver contract](/docs/configuration/#usage-receiver-contract) for deduplication, acknowledgements and retry behavior.
+
+## Check the result
+
+Send any inference request, then read the gateway's standard output. Within `flush_every` the `stdout` sink prints one line for it:
+
+```bash
+curl -sS "${O2ROUTER_API_URL}/v1/chat/completions" \
+  -H "Authorization: Bearer ${O2ROUTER_API_KEY}" \
+  -H "Content-Type: application/json" \
+  -H "X-O2Router-Call-Site: docs-check" \
+  -d '{"model": "openai/gpt-4o-mini", "messages": [{"role": "user", "content": "Hello"}]}'
+```
+
+- The line is a JSON object with `"outcome": "success"`, `"call_site_id": "docs-check"`, the `provider` and `model` that answered, non-zero `input_tokens` and `output_tokens`, and no message text.
+- `GET /api/o2router/status` on the [admin listener](/docs/configuration/#secret-free-inspection-endpoints) shows `settled_total` one higher under `modules.usage`. Each entry in `queues` reports a sink's `delivered_total`, `failed_sends_total`, `dropped_total` and whether it is `failing`.
+- If the metering service is down, the `billing` queue shows `"failing": true` while the `stdout` sink keeps delivering. Sinks have separate queues.
+
+## Find an undelivered event
+
+1. Identify the replica and sink. Check `modules.usage.queues` on the private admin listener: `spool_waiting` counts rows awaiting delivery; `spool_refused` counts rows set aside after a permanent refusal. Restore receiver connectivity for waiting rows; investigate the receiver's rejection for refused rows. A rising `dropped_total` means some events could not be retained. Preserve the time window and reconcile with the receiver rather than replaying inference.
+2. To look for one request, use a consistent SQLite backup of that sink's spool, including committed WAL data. Do not copy just the main file from a running gateway or edit its live database. The default name under `spool_dir` is `<sink-name>.spool.db`; a sink may set `spool_path` instead. No file is different from a file with zero matches: spooling is optional and an empty file may be removed.
+3. Point `SPOOL_COPY` at the backup and `REQUEST_ID` at the original gateway request ID. This Python example checks spool format 2, opens the copy read-only and prints only counts:
+
+```python
+import os
+import sqlite3
+from pathlib import Path
+
+path = Path(os.environ["SPOOL_COPY"]).resolve(strict=True)
+request_id = os.environ["REQUEST_ID"]
+if not request_id:
+    raise SystemExit("Missing request ID")
+with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
+    if db.execute("PRAGMA user_version").fetchone() != (2,):
+        raise SystemExit("Unsupported spool format")
+    for table in ("waiting", "refused"):
+        query = f"SELECT count(*) FROM {table} WHERE json_extract(CAST(data AS TEXT), '$.request_id') = ?"
+        print(table, db.execute(query, (request_id,)).fetchone()[0])
+```
+
+Zero matches do not prove zero usage. Delivered rows leave the spool, other replicas have their own files, and events still in memory or already dropped will not appear. Check the receiver's durable records before drawing a conclusion.
+
+## Related
+
+- [Single settlement](/docs/architecture/#single-settlement)
+- [Reading stream usage counters](/docs/guides/streaming/#reading-stream-usage-counters)
+- [Limits, quotas and budgets](/docs/plugins/limits/), which settles spend with the same rules
+- [Zero data retention](/docs/operations/zero-data-retention/) for checking that events carry no content

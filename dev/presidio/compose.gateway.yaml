@@ -1,0 +1,10 @@
+services:
+  o2router:
+    depends_on:
+      presidio-en:
+        condition: service_healthy
+    environment:
+      O2ROUTER_CONFIG: /etc/o2router-presidio/o2router.yaml
+    networks: [default, presidio]
+    volumes:
+      - ./dev/presidio/o2router.yaml:/etc/o2router-presidio/o2router.yaml:ro

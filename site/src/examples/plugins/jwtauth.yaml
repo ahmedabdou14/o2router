@@ -1,0 +1,14 @@
+plugins:
+  jwtauth:
+    enabled: true
+    require_auth: true
+    issuers:
+      - issuer: https://login.example.com
+        audience: o2router-gateway
+        allowed_algs:
+          - RS256
+        max_token_lifetime: 1h
+        claim_to_vk_claim: groups
+        claim_to_vk:
+          ml-platform: env.O2ROUTER_EXAMPLE_VK_PLATFORM
+          data-science: env.O2ROUTER_EXAMPLE_VK_RESEARCH

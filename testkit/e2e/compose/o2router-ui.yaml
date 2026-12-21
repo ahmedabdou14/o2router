@@ -1,0 +1,15 @@
+api_url: "http://api:8081"
+allow_insecure_upstream: true
+air_gap_ui: true
+branding:
+  title: "O2 Router Compose"
+auth:
+  enabled: true
+  issuer: "http://fixture:9010/oidc"
+  client_id: "compose-test"
+  client_secret: "compose-test"
+  redirect_url: "https://127.0.0.1:8443/auth/callback"
+  allowed_emails: ["jane.doe@example.com"]
+  cookie_secret: "env.O2ROUTER_COOKIE_SECRET"
+  admin_username: "admin"
+  admin_password: "env.O2ROUTER_ADMIN_PASSWORD"

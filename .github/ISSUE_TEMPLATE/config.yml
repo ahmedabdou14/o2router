@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/ahmedabdou14/o2router/security/advisories/new
+    about: Privately report security vulnerabilities through GitHub Security Advisories.
+  - name: Commercial license inquiries
+    url: https://github.com/ahmedabdou14/o2router/blob/main/LICENSE
+    about: Review LICENSE and contact ahmedabdou1410@gmail.com for multi-replica or multi-cluster production agreements.

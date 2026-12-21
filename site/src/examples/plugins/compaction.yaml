@@ -1,0 +1,9 @@
+plugins:
+  compaction:
+    enabled: true
+    input_budgets_bytes:
+      vllm/your-chat-model: 48000
+    summarizer_model: vllm/your-long-context-model
+    summarizer_input_bytes: 256000
+    max_summary_tokens: 512
+    keep_recent_turns: 2

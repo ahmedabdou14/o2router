@@ -1,0 +1,13 @@
+api_url: "http://127.0.0.1:18081"
+air_gap_ui: true
+auth:
+  enabled: true
+  auth_mode: trusted_headers
+  trusted_headers:
+    trusted_proxies: [127.0.0.1/32]
+    subject_header: Remote-User
+  role_bindings:
+    - subjects: [report-reader]
+      roles: [viewer]
+  admin_username: admin
+  admin_password: env.O2ROUTER_ADMIN_PASSWORD

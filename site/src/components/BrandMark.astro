@@ -1,0 +1,28 @@
+---
+// The Threshold mark. Each allowed size uses a path drawn on that size's pixel grid.
+interface Props {
+  size?: 16 | 24 | 32 | 48 | 64 | 96 | 128;
+  label?: string;
+}
+
+const { size = 24, label } = Astro.props;
+const PATHS = {
+  16: { box: 16, d: 'M1 1H15V3H3V10H1ZM15 15H1V13H13V6H15ZM7 6H9V10H7Z' },
+  24: { box: 24, d: 'M2 2H22V4H4V17H2ZM22 22H2V20H20V7H22ZM11 7H13V17H11Z' },
+  master: { box: 32, d: 'M2 2H30V6H6V22H2ZM30 30H2V26H26V10H30ZM14 10H18V22H14Z' },
+};
+const { box, d } = size === 16 || size === 24 ? PATHS[size] : PATHS.master;
+---
+
+<svg
+  width={size}
+  height={size}
+  viewBox={`0 0 ${box} ${box}`}
+  fill="currentColor"
+  shape-rendering="crispEdges"
+  role={label ? 'img' : undefined}
+  aria-label={label}
+  aria-hidden={label ? undefined : 'true'}
+>
+  <path d={d} />
+</svg>

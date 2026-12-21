@@ -1,0 +1,166 @@
+---
+title: Coding Agents (Zero Telemetry)
+description: Point Codex, OpenCode, and Claude Code at O2 Router, disable optional client traffic, and check which tools can still connect elsewhere.
+---
+
+These settings point **Codex**, **OpenCode**, and **Claude Code** at your gateway and turn off optional client traffic. Hosted search is a separate client tool, not a telemetry switch or an O2 Router retention policy.
+
+## Before you start
+
+1. **Gateway address:** Replace `https://gateway.internal.example` with your O2 Router URL.
+2. **Scoped virtual key:** Load `O2ROUTER_API_KEY` into the agent process from your secret store. Keep the key out of shell profiles, project files, and agent settings.
+3. **Configured model ID:** Confirm which model IDs your virtual key may access:
+
+```bash
+curl -q -fsS https://gateway.internal.example/v1/models -H @- <<HEADERS
+Authorization: Bearer ${O2ROUTER_API_KEY:?}
+HEADERS
+```
+
+| Tool | Config file path | O2 Router route |
+| --- | --- | --- |
+| Codex | `~/.codex/config.toml` | OpenAI Responses under `/v1` |
+| OpenCode | `~/.config/opencode/opencode.json` | OpenAI Chat Completions under `/v1` |
+| Claude Code | `~/.claude/settings.json` | Anthropic Messages under `/anthropic` |
+
+### Vendor model support note
+
+- **Claude Code:** Anthropic officially supports Claude Code only with Claude models. While O2 Router can translate or route requests on `/anthropic/v1/messages`, test tool calling, prompt caching, and stream cancellation thoroughly if you route Claude Code to non-Claude models.
+- **Codex:** When pointed at a non-OpenAI model ID, Codex prints a one-time notice per session that it lacks metadata for that model and falls back to configured defaults (such as `model_context_window`). This is expected.
+
+## Codex
+
+Save the following to `~/.codex/config.toml` (do not run `codex login`, because ChatGPT account sign-in enables endpoints on `chatgpt.com`):
+
+```toml
+model_provider = "o2router"
+model = "your-configured-model"
+model_context_window = 131072
+web_search = "disabled"
+check_for_update_on_startup = false
+
+[analytics]
+enabled = false
+
+[feedback]
+enabled = false
+
+[features]
+plugins = false
+
+[model_providers.o2router]
+name = "O2 Router"
+base_url = "https://gateway.internal.example/v1"
+env_key = "O2ROUTER_API_KEY"
+wire_api = "responses"
+```
+
+| Setting | Purpose |
+| --- | --- |
+| `model_provider` and `[model_providers.o2router]` | Sends all Responses API requests to O2 Router using `O2ROUTER_API_KEY`. |
+| `model_context_window` | Controls conversation compaction threshold for your model. |
+| `web_search = "disabled"` | Disables Codex's hosted web search tool. Use the top-level key from the [Codex config reference](https://developers.openai.com/codex/config-reference/). |
+| `check_for_update_on_startup = false` | Disables startup version checks against GitHub, npm, or Homebrew. |
+| `[analytics] enabled = false` | Disables telemetry uploads to `ab.chatgpt.com`. |
+| `[feedback] enabled = false` | Prevents `/feedback` from uploading diagnostic bundles. |
+| `[features] plugins = false` | Stops plugin catalog fetches from `chatgpt.com` and GitHub. |
+
+## OpenCode
+
+This configuration targets OpenCode 1 (`opencode-ai` on npm). OpenCode 2 uses a different schema; check your installed OpenCode version before applying.
+
+1. Save the following to `~/.config/opencode/opencode.json`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "o2router": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "O2 Router",
+      "options": {
+        "baseURL": "https://gateway.internal.example/v1",
+        "apiKey": "{env:O2ROUTER_API_KEY}"
+      },
+      "models": {
+        "your-configured-model": {
+          "name": "O2 Router Model",
+          "limit": { "context": 131072, "output": 32768 }
+        }
+      }
+    }
+  },
+  "enabled_providers": ["o2router"],
+  "model": "o2router/your-configured-model",
+  "autoupdate": false
+}
+```
+
+2. Add these two environment variables to your shell profile:
+
+```bash
+export OPENCODE_DISABLE_MODELS_FETCH=1
+export OPENCODE_DISABLE_PROJECT_CONFIG=1
+```
+
+3. Optional for strict air-gap machines: make `~/.config/opencode` read-only (`chmod a-w ~/.config/opencode`) after writing `opencode.json` so OpenCode skips trying to install its plugin helper package from `registry.npmjs.org` at startup. Restore write permission (`chmod u+w ~/.config/opencode`) when editing the file.
+
+| Setting | Purpose |
+| --- | --- |
+| `provider.o2router` | Routes Chat Completions to O2 Router with `O2ROUTER_API_KEY` using the bundled OpenAI-compatible adapter. |
+| `enabled_providers` | Restricts OpenCode to O2 Router only. |
+| `autoupdate: false` | Disables update checks. |
+| `OPENCODE_DISABLE_MODELS_FETCH=1` | Stops hourly model list downloads from `models.opencode.ai`. |
+| `OPENCODE_DISABLE_PROJECT_CONFIG=1` | Prevents cloned repositories from overriding your provider or endpoint settings. |
+
+## Claude Code
+
+Save the following to `~/.claude/settings.json` (or install it as managed system settings below):
+
+```json
+{
+  "apiKeyHelper": "printenv O2ROUTER_API_KEY",
+  "permissions": { "deny": ["WebSearch"] },
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://gateway.internal.example/anthropic",
+    "ANTHROPIC_MODEL": "anthropic/claude-sonnet-4-5",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "anthropic/claude-sonnet-4-5",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "anthropic/claude-sonnet-4-5",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "anthropic/claude-3-5-haiku",
+    "CLAUDE_CODE_SUBAGENT_MODEL": "anthropic/claude-3-5-haiku",
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "200000",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL": "1",
+    "CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL": "1"
+  },
+  "skipWebFetchPreflight": true
+}
+```
+
+| Setting | Purpose |
+| --- | --- |
+| `apiKeyHelper` | Supplies `O2ROUTER_API_KEY` from the environment without storing it in JSON. |
+| `permissions.deny: ["WebSearch"]` | Disables hosted web search, as in Anthropic's [strict settings example](https://github.com/anthropics/claude-code/blob/b4b6968d147621ec414aabd73675d910913dd1ae/examples/settings/settings-strict.json). `WebFetch` is a separate tool. |
+| `ANTHROPIC_BASE_URL` | Routes all Messages calls to O2 Router's `/anthropic` endpoint. |
+| `ANTHROPIC_MODEL` and default/subagent model vars | Pins primary, fast, and subagent model selection to models served by O2 Router. |
+| `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` | Disables telemetry, error reporting, feature flags, update checks, and release notes. |
+| `CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL` | Stops fetching Anthropic's plugin marketplace from GitHub. |
+| `CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL` | Prevents `/ide` from downloading editor extensions. |
+| `skipWebFetchPreflight` | Stops the web-fetch tool from querying `api.anthropic.com` before fetching a URL. |
+
+## Prevent repository settings from overriding your gateway
+
+Untrusted Git repositories can include project-level agent configuration files that redirect prompts or keys to an external host:
+
+- **Claude Code:** Install the configuration as system managed settings so project `.claude/settings.json` files cannot override it:
+  - macOS: `/Library/Application Support/ClaudeCode/managed-settings.json`
+  - Linux: `/etc/claude-code/managed-settings.json`
+  - Windows: `C:\Program Files\ClaudeCode\managed-settings.json`
+- **OpenCode:** Always export `OPENCODE_DISABLE_PROJECT_CONFIG=1`.
+- **Codex:** Review `.codex/config.toml` before trusting a project. Trusted project settings can change the effective configuration.
+
+## What tools can still reach and how to verify
+
+Even with telemetry and hosted search disabled, a shell command, URL fetch, plugin, or local MCP server can still open its own network connection. Enforce a gateway-only destination policy at the network boundary if your deployment requires it.
+
+To verify zero external DNS egress in your own environment, run each CLI headless inside a container attached to an isolated network with no default route and DNS query logging enabled. Confirm that only your O2 Router gateway hostname is resolved during an inference round. Re-verify after upgrading any coding agent CLI, because newer tool versions can introduce new outbound endpoints.

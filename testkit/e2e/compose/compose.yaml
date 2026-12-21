@@ -1,0 +1,87 @@
+services:
+  api:
+    build:
+      context: ../../..
+      dockerfile: cmd/o2router/Dockerfile
+      target: runtime
+    environment:
+      O2ROUTER_CONFIG: /etc/o2router.yaml
+      O2ROUTER_ADMIN_PASSWORD:
+      LOG_LEVEL: debug
+      NO_PROXY: "*"
+    volumes:
+      - data:/app/data
+      - ./o2router.yaml:/etc/o2router.yaml:ro
+      - ./config.json:/app/data/config.json:ro
+      - ./pricing.json:/app/data/pricing.json:ro
+    depends_on:
+      mock:
+        condition: service_healthy
+      openobserve:
+        condition: service_healthy
+    stop_grace_period: 45s
+
+  ui:
+    build:
+      context: ../../..
+      dockerfile: cmd/o2router-ui/Dockerfile
+      target: runtime
+    environment:
+      O2ROUTER_UI_CONFIG: /etc/o2router-ui.yaml
+      O2ROUTER_ADMIN_PASSWORD:
+      O2ROUTER_COOKIE_SECRET:
+    volumes:
+      - ./o2router-ui.yaml:/etc/o2router-ui.yaml:ro
+    depends_on:
+      api:
+        condition: service_healthy
+
+  mock:
+    build: &mock-build
+      context: ../../..
+      dockerfile: dev/mock-upstream/Dockerfile
+      target: runtime
+
+  outside:
+    build: *mock-build
+    networks: [outside]
+
+  openobserve:
+    extends:
+      file: ../../../dev/openobserve/compose.yaml
+      service: openobserve
+    profiles: !reset []
+    ports: !reset []
+    depends_on: !reset {}
+    volumes: !reset []
+    environment:
+      ZO_GRPC_TLS_ENABLED: "false"
+      ZO_ROOT_USER_EMAIL: dev@o2router.local
+      ZO_ROOT_USER_PASSWORD: O2Router-dev-only-1
+      ZO_ROOT_USER_TOKEN: O2Router-dev-only-ingest-1
+
+  fixture:
+    build:
+      context: ../../..
+      dockerfile: testkit/e2e/Dockerfile
+      target: compose-suite
+    command: ["sleep", "infinity"]
+    environment:
+      NO_PROXY: "*"
+    user: "1000:0"
+    volumes:
+      - type: volume
+        source: data
+        target: /gateway-data
+        read_only: true
+        volume:
+          nocopy: true
+
+volumes:
+  data:
+
+networks:
+  default:
+    internal: true
+  outside:
+    internal: true

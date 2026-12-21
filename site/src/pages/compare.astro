@@ -1,0 +1,565 @@
+---
+import MarketingLayout from '../layouts/MarketingLayout.astro';
+import CompareMatrix from '../components/CompareMatrix.astro';
+import {
+  BILLING_UNITS,
+  CHECKED,
+  DECISIONS,
+  EDITIONS,
+  EDITION_COLUMNS,
+  EDITION_SOURCES,
+  HOSTED_TERMS,
+  OPS_NOT_COUNTED,
+  PEERS,
+  PRESETS,
+  RECHECKED,
+  UPSTREAM,
+  VENDORS,
+  computeTco,
+  longDate,
+  presetInputs,
+  usd,
+  workloadCaption,
+} from '../data/gateways';
+
+const vendor = (slug: string) => {
+  const found = VENDORS.find((v) => v.slug === slug);
+  if (!found) throw new Error(`compare: no vendor row "${slug}"`);
+  return found;
+};
+
+const others = [
+  {
+    id: 'vs-portkey',
+    title: 'O2 Router and Portkey / Prisma AIRS',
+    them: 'Portkey has a larger model catalog and guardrail library, and it is now sold by Palo Alto Networks as Prisma AIRS AI Gateway with SAML, SCIM, DLP and agent identity.',
+    us: 'O2 Router is a standalone gateway you run in your own network, with a published price and a $0 software fee on one node, reversible PII masking and per-tenant cache salts, bought without a security suite contract.',
+    not: 'Pick Portkey / Prisma AIRS instead if you already buy Palo Alto Networks, need SAML or SCIM today, or want a vendor guardrail catalog.',
+    row: vendor('prisma-airs'),
+  },
+  {
+    id: 'vs-kong',
+    title: 'O2 Router and Kong AI Gateway',
+    them: 'Kong fits organizations already standardized on Kong or Konnect, with mature L7 policy, Helm and Terraform, Kong Metering and enterprise AI plugins.',
+    us: 'O2 Router is a standalone AI gateway priced per production cluster instead of per model and per million requests, and it emits CloudEvents that a metering system can read.',
+    not: 'Pick Kong instead if your API estate already runs on it, or you need a Terraform provider or Kubernetes operator.',
+    row: vendor('kong'),
+  },
+  {
+    id: 'vs-together',
+    title: 'O2 Router and Together AI',
+    them: 'Together AI is an inference cloud: open-weight models, fine-tuning, provisioned throughput and dedicated GPU clusters.',
+    us: 'O2 Router is not an inference provider. It can sit in front of Together AI and your other providers as one identity, privacy, routing and metering layer.',
+    not: 'Pick Together AI for GPU hosting or fine-tuning. O2 Router does neither; the two work together.',
+    row: vendor('together'),
+  },
+];
+
+const jump = [
+  ['#decide', 'Quick pick'],
+  ['#vs-bifrost', 'Bifrost'],
+  ['#vs-litellm', 'LiteLLM'],
+  ['#vs-openrouter', 'OpenRouter'],
+  ['#editions', 'Editions'],
+  ['#economics', 'Cost units'],
+  ['#hosted-terms', 'Hosted terms'],
+  ['#weaker', 'Tradeoffs'],
+  ['#landscape', 'Full landscape'],
+  ['#claims', 'Claims audit'],
+];
+
+const example = computeTco(presetInputs('ha', true));
+const exampleFees = ['openrouter-byok', 'vercel-byok-strict', 'vercel-team-control', 'cloudflare-unified'].map((id) => {
+  const row = example.fees.find((f) => f.id === id);
+  if (!row) throw new Error(`compare: no fee row "${id}"`);
+  return row;
+});
+const a = example.o2router.assumptions;
+const recheckedOn = longDate(RECHECKED);
+---
+
+<MarketingLayout
+  title="Compare | O2 Router"
+  description="O2 Router runs every team control in one build inside your network. See it beside Bifrost, LiteLLM, OpenRouter and hosted gateways: editions, billing units, fee mechanisms and tradeoffs, each row sourced and dated."
+  activePath="/compare/"
+>
+  <section class="section pad-page">
+    <div class="wrap stack-24">
+      <h1>Every team control in one build, inside your own network.</h1>
+      <p class="lead">
+        Sign-in, roles, masking and shared limits ship in the same build and turn on when you need
+        them. A single production replica costs $0 in software fees. No tier has a per-token gateway
+        fee. Compare O2 Router with the engine it embeds, a self-hosted proxy and hosted
+        gateways, each row linked to its source. <a href="#weaker">The tradeoffs</a> are one click away.
+      </p>
+      <nav aria-label="On this page">
+        <ul class="jump">
+          {jump.map(([href, label]) => <li><a href={href}>{label}</a></li>)}
+        </ul>
+      </nav>
+      <p class="disclosure">
+        O2 Router is <a href="/pricing/#faq">source-available</a>. It embeds unforked {UPSTREAM.name},
+        which its maintainers publish under{' '}
+        <span data-third-party-license="bifrost">{UPSTREAM.license}</span>. See
+        {' '}<code>dashboard/web/upstream.json</code> in your checkout for the exact commit and
+        {' '}<a href={UPSTREAM.releases} rel="noreferrer">Bifrost releases</a> for upstream changes.
+        Bifrost, LiteLLM, OpenRouter, Cloudflare, Vercel and Prisma AIRS rows were read on {recheckedOn}; the rest
+        on {longDate(CHECKED)}.
+      </p>
+    </div>
+  </section>
+
+  <section class="section sheet pad-std" id="decide">
+    <div class="wrap">
+      <div class="sec-head">
+        <h2>Start from what you need</h2>
+        <p class="intro">Match your requirement to a starting point. Each link has the reasons and sources.</p>
+      </div>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="Which gateway to start with">
+        <table class="data decide">
+          <caption class="sr-only">Requirement, the gateway to start with, and what to keep in mind</caption>
+          <thead>
+            <tr>
+              <th scope="col">If you need</th>
+              <th scope="col">Start with</th>
+              <th scope="col">Keep in mind</th>
+            </tr>
+          </thead>
+          <tbody>
+            {
+              DECISIONS.map((d) => (
+                <tr class={d.pick === 'O2 Router' ? 'is-o2router' : undefined}>
+                  <th scope="row">{d.need}</th>
+                  <td class="nowrap"><a href={d.href}>{d.pick}</a></td>
+                  <td>{d.note}</td>
+                </tr>
+              ))
+            }
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="section pad-std" id="head-to-head">
+    <div class="wrap">
+      <div class="sec-head">
+        <h2>Head to head</h2>
+        <p class="intro">
+          Three peers in detail, each with the cases where it is the better choice. Peer columns
+          repeat what the vendor publishes; O2 Router has not tested their products.
+        </p>
+        <nav aria-label="Comparisons">
+          <ul class="jump">
+            {PEERS.map((p) => <li><a href={`#${p.id}`}>{p.name}</a></li>)}
+            {others.map((o) => <li><a href={`#${o.id}`}>{o.row.name}</a></li>)}
+          </ul>
+        </nav>
+      </div>
+      <div class="peers">
+        {
+          PEERS.map((p) => (
+            <article class="peer" id={p.id}>
+              <div class="peer-head">
+                <h3>{p.title}</h3>
+                <p class="intro">{p.summary}</p>
+              </div>
+              <div class="table-scroll" tabindex="0" role="region" aria-label={`O2 Router compared with ${p.name}`}>
+                <table class="data peer-table">
+                  <caption class="sr-only">O2 Router compared with {p.name}</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">Question</th>
+                      <th scope="col">O2 Router</th>
+                      <th scope="col">{p.name}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {
+                      p.rows.map((r) => (
+                        <tr>
+                          <th scope="row">{r.label}</th>
+                          <td>{r.o2router}</td>
+                          <td>{r.peer}</td>
+                        </tr>
+                      ))
+                    }
+                  </tbody>
+                </table>
+              </div>
+              <div class="picks">
+                <div>
+                  <h4>Choose {p.name} when</h4>
+                  <ul class="plain">{p.pickPeer.map((item) => <li>{item}</li>)}</ul>
+                </div>
+                <div>
+                  <h4>Choose O2 Router when</h4>
+                  <ul class="plain">{p.pickO2Router.map((item) => <li>{item}</li>)}</ul>
+                </div>
+              </div>
+              <p class="footnote">
+                {p.caveat} Sources, read {longDate(p.checked)}:{' '}
+                {p.sources.map((s, i) => (
+                  <>
+                    <a href={s.url} rel="noreferrer">{s.label}</a>{i < p.sources.length - 1 ? ', ' : '.'}
+                  </>
+                ))}
+              </p>
+            </article>
+          ))
+        }
+      </div>
+    </div>
+  </section>
+
+  <section class="section sheet pad-std" id="editions">
+    <div class="wrap">
+      <div class="sec-head">
+        <h2>Editions side by side</h2>
+        <p class="intro">
+          Bifrost and LiteLLM each split a free self-hosted gateway from a licensed edition. O2 Router has
+          one build: tiers change the replica ceiling and support, not the controls.
+        </p>
+      </div>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="Editions compared">
+        <table class="data editions">
+          <caption class="sr-only">What each edition includes, as published by its vendor</caption>
+          <thead>
+            <tr>
+              <th scope="col">Area</th>
+              {EDITION_COLUMNS.map((c) => <th scope="col">{c.name}</th>)}
+            </tr>
+          </thead>
+          <tbody>
+            {
+              EDITIONS.map((row) => (
+                <tr>
+                  <th scope="row">{row.label}</th>
+                  {row.cells.map((cell, i) => (
+                    <td class={i === 0 ? 'own' : undefined}>
+                      {row.thirdPartyLicense && i > 0 ? (
+                        <span data-third-party-license={EDITION_COLUMNS[i].slug}>{cell}</span>
+                      ) : (
+                        cell
+                      )}
+                    </td>
+                  ))}
+                </tr>
+              ))
+            }
+          </tbody>
+        </table>
+      </div>
+      <p class="footnote after-table">
+        Vendor columns are each vendor's own edition lists, read {recheckedOn}:{' '}
+        {EDITION_SOURCES.map((s, i) => (
+          <>
+            <a href={s.url} rel="noreferrer">{s.label}</a>{i < EDITION_SOURCES.length - 1 ? ', ' : '.'}
+          </>
+        ))}
+        {' '}Edition lines move and vendor pages sometimes disagree, so confirm a licensed feature
+        with the vendor before relying on this table.
+      </p>
+    </div>
+  </section>
+
+  <section class="section pad-std" id="economics">
+    <div class="wrap stack-32">
+      <div class="sec-head">
+        <h2>What each one bills you for</h2>
+        <p class="intro">
+          These prices use different units and different deployments, so no single ratio compares
+          them. The table lists each unit and what the published price leaves out; the worked example
+          applies a few of them to one workload.
+        </p>
+      </div>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="Billing units">
+        <table class="data units">
+          <caption class="sr-only">Billing unit, published price and what is not published for each gateway</caption>
+          <thead>
+            <tr>
+              <th scope="col">Gateway</th>
+              <th scope="col">Billed per</th>
+              <th scope="col">Published price</th>
+              <th scope="col">Not published or not included</th>
+            </tr>
+          </thead>
+          <tbody>
+            {
+              BILLING_UNITS.map((u) => (
+                <tr class={u.o2router ? 'is-o2router' : undefined}>
+                  <th scope="row">
+                    {u.name}
+                    {u.source && u.checked ? (
+                      <small><a href={u.source} rel="noreferrer">Source</a>, read {u.checked}</small>
+                    ) : (
+                      <small><a href="/pricing/#tiers">O2 Router tiers</a></small>
+                    )}
+                  </th>
+                  <td>{u.unit}</td>
+                  <td>{u.published}</td>
+                  <td>{u.notPublished}</td>
+                </tr>
+              ))
+            }
+          </tbody>
+        </table>
+      </div>
+
+      <div class="stack-16">
+        <h3>Worked example: fee mechanisms, not totals</h3>
+        <p class="example">
+          Example data for illustration: {workloadCaption(PRESETS.ha.inputs)}, with model spend taken
+          as list-price inference. Each row is one published fee mechanism applied to that workload.
+          Rows are not ranked and do not add up to what any option costs in total.
+        </p>
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Worked example of fee mechanisms">
+          <table class="data example-cost">
+            <caption class="sr-only">Published fee mechanisms applied to one example workload</caption>
+            <thead>
+              <tr>
+                <th scope="col">Mechanism</th>
+                <th scope="col">Arithmetic</th>
+                <th scope="col" class="n">Per year</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr class="is-o2router">
+                <th scope="row">O2 Router {example.o2router.plan}: flat fee per production cluster</th>
+                <td>Same at any request count or model spend. Your infra and ops are extra.</td>
+                <td class="n">{usd(example.o2router.software)}</td>
+              </tr>
+              {
+                exampleFees.map((f) => (
+                  <tr>
+                    <th scope="row">{f.name}: {f.mechanism}</th>
+                    <td>
+                      {f.arithmetic}
+                      <small><a href={f.source} rel="noreferrer">Source</a>, read {f.checked}</small>
+                    </td>
+                    <td class="n">{f.label}</td>
+                  </tr>
+                ))
+              }
+            </tbody>
+          </table>
+        </div>
+        <ul class="plain">
+          <li>
+            Where a hosted gateway is right: if the gateway does not have to run in your network and
+            you use BYOK with no paid add-ons, Vercel AI Gateway or Cloudflare AI Gateway adds no
+            base markup and leaves nothing to operate. Pick it in that case.
+          </li>
+          <li>
+            Running O2 Router adds your own cost. With the illustrative assumptions on the pricing page
+            ({usd(a.replicaMonthly)} per replica per month and {a.hoursMonthly} engineer hours a month
+            at {usd(a.hourlyRate)}), this example comes to <b>{usd(example.o2router.total)} a year</b>.
+            Self-hosted Bifrost and LiteLLM carry the same kind of cost, and their Enterprise editions
+            are quote only.
+          </li>
+          <li>{OPS_NOT_COUNTED}</li>
+        </ul>
+        <p><a class="link" href="/pricing/#tco">Price your own workload</a></p>
+      </div>
+
+      <div class="stack-16" id="hosted-terms">
+        <h3>Hosted gateway terms</h3>
+        <p class="example">
+          What the two most asked about hosted gateways charge for, from their pricing pages. Both
+          offer controls of their own; these lines describe billing only.
+        </p>
+        <div class="terms">
+          {
+            HOSTED_TERMS.map((t) => (
+              <div>
+                <h4>{t.name}</h4>
+                <ul class="plain">{t.terms.map((item) => <li>{item}</li>)}</ul>
+                <p class="footnote"><a href={t.source} rel="noreferrer">Source</a>, read {t.checked}</p>
+              </div>
+            ))
+          }
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section sheet pad-std" id="weaker">
+    <div class="wrap cols">
+      <div class="span-4">
+        <h2>Where O2 Router is weaker today</h2>
+      </div>
+      <div class="span-8 stack-16">
+        <p class="intro">If any of these is a hard requirement, another product on this page fits better right now.</p>
+        <ul class="plain">
+          <li>A second production replica or a second production cluster requires a paid plan, even with cluster mode off.</li>
+          <li>The pinned engine commit can include changes that have yet to ship in an upstream release.</li>
+          <li>USD budgets stop requests after settled spend reaches the limit. Nothing is reserved up front, so concurrent requests can push a scope past its budget.</li>
+          <li>More than one replica needs Postgres and Valkey that you run. During a store outage, shared limits follow the fail mode you chose: refuse, count per node, or admit uncounted.</li>
+          <li>No self-serve team or developer portal, native SAML, or SCIM. Dashboard sign-in is OIDC, Cloudflare Access or trusted proxy headers.</li>
+          <li>Request bodies are buffered in memory (bounded); large uploads are not streamed through.</li>
+          <li>No native KMS or secrets vault backends; secrets arrive as environment variables from a Kubernetes Secret or a vault agent you run, and rotating one needs a restart.</li>
+          <li>Benchmarks are in-process micro-benchmarks, not an end-to-end load test, and there is no published uptime figure.</li>
+          <li>No Terraform provider or Kubernetes operator, and no vendor-held SOC 2 or ISO 27001 reports.</li>
+          <li>Narrower provider catalog than the largest routers, and no price-based or automatic model routing.</li>
+          <li>Self-hosted only: no hosted SaaS, global edge, or single-vendor inference billing. You own uptime, upgrades and scaling.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <CompareMatrix />
+
+  <section class="section pad-std" id="more-comparisons">
+    <div class="wrap">
+      <div class="sec-head">
+        <h2>Other comparisons</h2>
+        <p class="intro">Shorter notes on three more products buyers ask about.</p>
+      </div>
+      <div class="vs">
+        {
+          others.map((h) => (
+            <article id={h.id}>
+              <h3>{h.title}</h3>
+              <div class="lead-side">
+                <p><b>Where they lead.</b> {h.them}</p>
+                <p><b>Where O2 Router differs.</b> {h.us}</p>
+              </div>
+              <div class="stack-16">
+                <p class="not">{h.not}</p>
+                <p class="footnote"><a href={h.row.source} rel="noreferrer">Source</a>, read {h.row.checked}</p>
+              </div>
+            </article>
+          ))
+        }
+      </div>
+      <div class="close after-vs">
+        <h2>Found something out of date?</h2>
+        <p class="intro">Tell us and we will recheck the source and update the row.</p>
+        <div class="acts">
+          <a class="btn" href="/contact/">Report a correction</a>
+          <a class="link" href="/pricing/#tco">Compare your cost</a>
+        </div>
+      </div>
+    </div>
+  </section>
+</MarketingLayout>
+
+<style>
+  .jump {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 24px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .jump a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    font-size: 0.875rem;
+    font-weight: 500;
+  }
+
+  .peers {
+    display: grid;
+    gap: 80px;
+  }
+
+  .peer {
+    display: grid;
+    gap: 24px;
+  }
+
+  /* Grid items default to min-width auto, which lets a wide table widen the page. */
+  .peers > *,
+  .peer > *,
+  .picks > * {
+    min-width: 0;
+  }
+
+  .peer-head {
+    display: grid;
+    gap: 12px;
+  }
+
+  .peer-table {
+    min-width: 720px;
+    table-layout: fixed;
+  }
+
+  .peer-table th:first-child {
+    width: 24%;
+  }
+
+  .decide {
+    min-width: 720px;
+  }
+
+  .decide th:first-child {
+    width: 46%;
+  }
+
+  .decide a {
+    font-weight: 500;
+  }
+
+  .editions {
+    min-width: 960px;
+  }
+
+  .editions .own {
+    background: var(--surface);
+    color: var(--ink);
+  }
+
+  .units {
+    min-width: 880px;
+  }
+
+  .example-cost {
+    min-width: 640px;
+  }
+
+  .picks {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 24px 48px;
+  }
+
+  .terms {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 24px 48px;
+  }
+
+  .terms > * {
+    min-width: 0;
+  }
+
+  .picks h4,
+  .terms h4 {
+    margin: 0 0 12px;
+    color: var(--ink);
+    font-size: 1rem;
+    font-weight: 500;
+    line-height: 1.4;
+  }
+
+  .after-table {
+    max-width: 96ch;
+    margin-top: 16px;
+  }
+
+  @media (max-width: 639px) {
+    .peers {
+      gap: 56px;
+    }
+
+    .picks,
+    .terms {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+</style>

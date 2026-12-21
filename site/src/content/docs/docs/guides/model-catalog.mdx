@@ -1,0 +1,37 @@
+---
+title: Model catalog
+description: Find an allowed model on your gateway and check its published routes, token limits, and lifecycle.
+---
+
+import catalog from '../../../../data/model-catalog.json';
+
+O2 Router runs the models your operator connects. There is no global list of hosted models. Ask your operator for your gateway origin and a caller key. Use those with the [list models endpoint](/docs/api/operations/listmodels/):
+
+```bash
+curl --fail-with-body "$O2ROUTER_API_URL/v1/models" \
+  -H "Authorization: Bearer $O2ROUTER_API_KEY"
+```
+
+Read `data[].id` for model identifiers visible to that key. The list is not proof that a model supports a particular request format, or that its upstream is healthy. Your operator may also give you a routing alias to pass as `model`. See the [API guide](/docs/guides/using-the-api/#model-selection) and [first request](/docs/quickstart/).
+
+## Capabilities by release
+
+{catalog.release
+  ? <p>Install: <strong>{catalog.install}</strong>. Release: <strong>{catalog.release}</strong>. Only aliases approved for publication are shown. Your key may have access to fewer models.</p>
+  : <p>No install-specific model datasheet has been published with this site. Ask your operator for the capabilities and limits of your assigned alias.</p>}
+
+{catalog.models.map(model => (
+  <section>
+    <h3><code>{model.alias}</code></h3>
+    <p>{model.mode}. Approved paths: {model.paths.map(path => <code>{`POST ${path} `}</code>)}</p>
+    <ul>
+      <li>Context window: {model.context ?? 'Not specified'}</li>
+      <li>Maximum input tokens: {model.input ?? 'Not specified'}</li>
+      <li>Maximum output tokens: {model.output ?? 'Not specified'}</li>
+      <li>Datasheet features: {model.features.join(', ') || 'None specified'}</li>
+      <li>Lifecycle: {model.deprecated && 'Deprecated. '}{model.lifecycle}</li>
+    </ul>
+  </section>
+))}
+
+A missing cap is unknown, not unlimited. Prices and contract terms come from your billing owner, not the model datasheet. Check the [release notice](/docs/operations/release-notice/) for changes to your alias or request format.

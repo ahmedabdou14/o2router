@@ -1,0 +1,13 @@
+auth:
+  enabled: true
+  auth_mode: trusted_headers
+  secure_cookies: true
+  trusted_headers:
+    preset: oauth2_proxy
+    trusted_proxies: [env.O2ROUTER_AUTH_PROXY_CIDR]
+  role_bindings:
+    - roles: [admin]
+      groups: [platform-admins]
+    - roles: [viewer]
+      emails: [viewer@example.com]
+  setup_token: env.O2ROUTER_SETUP_TOKEN

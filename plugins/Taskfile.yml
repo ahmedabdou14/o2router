@@ -1,0 +1,32 @@
+version: '3'
+
+# Included by the root Taskfile.yml with dir: the repository root.
+# PLUGIN narrows a task to one plugin: task plugins:test PLUGIN=limits
+
+vars:
+  PKGS: '{{if .PLUGIN}}./plugins/{{.PLUGIN}}/...{{else}}./plugins/...{{end}}'
+
+tasks:
+  test:
+    desc: Run plugin tests with -race (PLUGIN=name for one plugin)
+    deps: [check-plugin]
+    cmds:
+      - go test -race -shuffle=on -count=1 {{.PKGS}}
+
+  lint:
+    desc: Run golangci-lint on the plugins (PLUGIN=name for one plugin)
+    deps: [check-plugin]
+    cmds:
+      - '{{.GOLANGCI_LINT | default "golangci-lint"}} run {{.PKGS}}'
+
+  bench:
+    desc: Run plugin microbenchmarks (PLUGIN=name for one plugin)
+    deps: [check-plugin]
+    cmds:
+      - go test -run='^$' -bench=. -benchmem {{.PKGS}}
+
+  check-plugin:
+    internal: true
+    preconditions:
+      - sh: '[ -z "{{.PLUGIN}}" ] || [ -d "plugins/{{.PLUGIN}}" ]'
+        msg: 'Unknown plugin "{{.PLUGIN}}"; PLUGIN must name a directory under plugins/'

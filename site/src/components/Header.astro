@@ -1,0 +1,64 @@
+---
+import Lockup from '../assets/logo-nav-light.svg';
+
+interface Props {
+  activePath?: string;
+}
+
+const { activePath = '/' } = Astro.props;
+const links = [
+  { href: '/compare/', label: 'Compare' },
+  { href: '/pricing/', label: 'Pricing' },
+  { href: '/security/', label: 'Security' },
+  { href: '/docs/', label: 'Docs' },
+];
+const current = (href: string) => (activePath === href ? 'page' : undefined);
+---
+
+<header class="top">
+  <div class="wrap top-bar">
+    <a class="lockup" href="/" aria-label="O2 Router home" aria-current={current('/')}>
+      <Lockup fill="currentColor" role={undefined} aria-label={undefined} aria-hidden="true" />
+    </a>
+    <nav class="top-nav" aria-label="Main">
+      {links.map((l) => <a href={l.href} aria-current={current(l.href)}>{l.label}</a>)}
+    </nav>
+    <a class:list={['contact-cta', activePath === '/' ? 'btn' : 'btn-primary']} href="/contact/" aria-current={current('/contact/')}>Talk to us</a>
+    <button class="btn menu" type="button" id="mobile-menu-toggle" aria-expanded="false" aria-controls="mobile-nav">
+      Menu
+    </button>
+  </div>
+  <nav id="mobile-nav" class="mobile-nav" aria-label="Mobile" hidden>
+    <div class="wrap">
+      {links.map((l) => <a href={l.href} aria-current={current(l.href)}>{l.label}</a>)}
+    </div>
+  </nav>
+</header>
+
+<script>
+  const toggle = document.getElementById('mobile-menu-toggle');
+  const drawer = document.getElementById('mobile-nav');
+  const header = toggle?.closest('header');
+  if (toggle && drawer && header) {
+    const isOpen = () => toggle.getAttribute('aria-expanded') === 'true';
+    const setOpen = (open: boolean, focusFirst = false) => {
+      toggle.setAttribute('aria-expanded', String(open));
+      drawer.hidden = !open;
+      if (open && focusFirst) drawer.querySelector('a')?.focus();
+    };
+    toggle.addEventListener('click', () => setOpen(!isOpen(), true));
+    drawer.querySelectorAll('a').forEach((link) => link.addEventListener('click', () => setOpen(false)));
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && isOpen()) {
+        setOpen(false);
+        toggle.focus();
+      }
+    });
+    document.addEventListener('click', (event) => {
+      if (isOpen() && event.target instanceof Node && !header.contains(event.target)) setOpen(false);
+    });
+    window.matchMedia('(min-width: 900px)').addEventListener('change', (event) => {
+      if (event.matches) setOpen(false);
+    });
+  }
+</script>

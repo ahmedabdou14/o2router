@@ -1,0 +1,275 @@
+---
+title: Tools and Structured Output
+description: Replay client-side function tool calls safely and request strict JSON Schema structured outputs across O2 Router's OpenAI and Anthropic routes.
+---
+
+O2 Router passes client-side function tool declarations, tool results, and JSON Schema structured output formats through to configured models on `/v1/chat/completions`, `/v1/responses`, and `/anthropic/v1/messages`. Always validate tool arguments, caller permissions, and structured JSON payloads inside your application.
+
+## Replay tool results on Chat Completions
+
+Send your tool definitions to `POST /v1/chat/completions`:
+
+```json
+{
+  "model": "openai/gpt-4o-mini",
+  "max_completion_tokens": 256,
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "lookup_record",
+        "description": "Find the status of a synthetic record by ID.",
+        "parameters": {
+          "type": "object",
+          "properties": { "id": { "type": "integer" } },
+          "required": ["id"],
+          "additionalProperties": false
+        }
+      }
+    }
+  ],
+  "messages": [
+    { "role": "user", "content": "Use lookup_record to check records 1 and 2." }
+  ]
+}
+```
+
+When the reply returns one choice with `finish_reason: "tool_calls"`, inspect `choices[0].message.tool_calls`:
+
+1. Require a non-empty, distinct `id` for each call.
+2. Verify each `function.name` is in your application's permitted tool list.
+3. Parse `function.arguments` as JSON and validate it against the tool's schema.
+4. Authorize the caller for that specific operation before executing any tool.
+
+On the follow-up request, preserve the tool list, original user turn, and the full assistant message (including `tool_calls` and any `content` or `reasoning_content`), then append one `role: "tool"` message per call matched by `tool_call_id`:
+
+```json
+{
+  "model": "openai/gpt-4o-mini",
+  "max_completion_tokens": 256,
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "lookup_record",
+        "description": "Find the status of a synthetic record by ID.",
+        "parameters": {
+          "type": "object",
+          "properties": { "id": { "type": "integer" } },
+          "required": ["id"],
+          "additionalProperties": false
+        }
+      }
+    }
+  ],
+  "messages": [
+    { "role": "user", "content": "Use lookup_record to check records 1 and 2." },
+    {
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "id": "call_one",
+          "type": "function",
+          "function": { "name": "lookup_record", "arguments": "{\"id\":1}" }
+        },
+        {
+          "id": "call_two",
+          "type": "function",
+          "function": { "name": "lookup_record", "arguments": "{\"id\":2}" }
+        }
+      ]
+    },
+    { "role": "tool", "tool_call_id": "call_two", "content": "Record 2 is pending." },
+    { "role": "tool", "tool_call_id": "call_one", "content": "Record 1 is ready." }
+  ]
+}
+```
+
+## Replay tool results on Responses
+
+On `POST /v1/responses`, check that `status` is `"completed"` before acting on `function_call` items in `output`. Replay the conversation with each `function_call` item followed by a matching `function_call_output` item keyed by `call_id`:
+
+```json
+{
+  "model": "openai/gpt-4o-mini",
+  "max_output_tokens": 256,
+  "tools": [
+    {
+      "type": "function",
+      "name": "lookup_record",
+      "description": "Find the status of a synthetic record by ID.",
+      "parameters": {
+        "type": "object",
+        "properties": { "id": { "type": "integer" } },
+        "required": ["id"],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "input": [
+    { "role": "user", "content": "Look up record 7." },
+    {
+      "type": "function_call",
+      "call_id": "call_demo_7",
+      "name": "lookup_record",
+      "arguments": "{\"id\":7}"
+    },
+    {
+      "type": "function_call_output",
+      "call_id": "call_demo_7",
+      "output": "Record 7 is ready."
+    }
+  ]
+}
+```
+
+## Replay tool results on Anthropic Messages
+
+On `POST /anthropic/v1/messages`, check for `stop_reason: "tool_use"` and read `tool_use` blocks from `content`. For the follow-up turn, keep the tool definitions, append the assistant turn's `content` blocks in wire order, and append a `user` turn containing `tool_result` blocks matched by `tool_use_id`:
+
+```json
+{
+  "model": "anthropic/claude-3-5-haiku",
+  "max_tokens": 128,
+  "tools": [
+    {
+      "name": "lookup_record",
+      "description": "Find the status of a synthetic record by ID.",
+      "input_schema": {
+        "type": "object",
+        "properties": { "id": { "type": "integer" } },
+        "required": ["id"]
+      }
+    }
+  ],
+  "messages": [
+    { "role": "user", "content": "Look up the status of record 7." },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "toolu_demo_7",
+          "name": "lookup_record",
+          "input": { "id": 7 }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_demo_7",
+          "content": "Record 7 is ready."
+        }
+      ]
+    }
+  ]
+}
+```
+
+Tool-replay safety practices:
+
+- Cap the maximum number of tool rounds per user request.
+- Include only the minimum data needed in tool outputs; never echo credentials or secrets back to the model.
+- Remember that each follow-up turn resends conversation history and counts as a separate metered request.
+
+## Structured JSON Schema output
+
+Use JSON Schema when your application expects fixed fields. O2 Router forwards the schema contract to the provider, but your application must always parse and validate the returned JSON before acting on it. Never put sensitive customer data inside schema definitions.
+
+### Chat Completions (`response_format`)
+
+Send `response_format` with `type: "json_schema"` to `POST /v1/chat/completions`:
+
+```json
+{
+  "model": "openai/gpt-4o-mini",
+  "max_completion_tokens": 128,
+  "messages": [
+    {
+      "role": "user",
+      "content": "It is 31 degrees Celsius in Doha. Return the city and temperature as JSON."
+    }
+  ],
+  "response_format": {
+    "type": "json_schema",
+    "json_schema": {
+      "name": "temperature",
+      "strict": true,
+      "schema": {
+        "type": "object",
+        "properties": {
+          "city": { "type": "string" },
+          "celsius": { "type": "integer" }
+        },
+        "required": ["city", "celsius"],
+        "additionalProperties": false
+      }
+    }
+  }
+}
+```
+
+Verify the saved response (`reply.json`) locally with `jq`:
+
+```bash
+jq -es '
+  select(length == 1)
+  | .[0].choices
+  | select(type == "array" and length == 1)
+  | .[0]
+  | select(.finish_reason == "stop" and .message.refusal == null)
+  | .message.content
+  | fromjson
+  | select(type == "object" and keys == ["celsius", "city"])
+  | select((.city | type == "string") and (.celsius | numbers | isfinite and . == floor))
+' reply.json
+```
+
+### Responses (`text.format`)
+
+On `POST /v1/responses`, declare the schema under `text.format`:
+
+```json
+{
+  "model": "openai/gpt-4o-mini",
+  "input": "It is 31 degrees Celsius in Doha. Return the city and temperature as JSON.",
+  "max_output_tokens": 128,
+  "text": {
+    "format": {
+      "type": "json_schema",
+      "name": "temperature",
+      "strict": true,
+      "schema": {
+        "type": "object",
+        "properties": {
+          "city": { "type": "string" },
+          "celsius": { "type": "integer" }
+        },
+        "required": ["city", "celsius"],
+        "additionalProperties": false
+      }
+    }
+  }
+}
+```
+
+Verify the saved response (`reply.json`) with `jq`, ignoring any `reasoning` items:
+
+```bash
+jq -es '
+  select(length == 1)
+  | .[0]
+  | select(.status == "completed")
+  | [.output[] | select(.type == "message")]
+  | select(length == 1 and (.[0].content | length) == 1 and .[0].content[0].type == "output_text")
+  | .[0].content[0].text
+  | fromjson
+  | select(type == "object" and keys == ["celsius", "city"])
+  | select((.city | type == "string") and (.celsius | numbers | isfinite and . == floor))
+' reply.json
+```
+
+If a reply stops with `finish_reason: "length"` or `status: "incomplete"`, treat the JSON as truncated and rerun with a higher bounded token cap within your model's limits. For streamed structured output, buffer deltas until the route's completion event before parsing JSON.

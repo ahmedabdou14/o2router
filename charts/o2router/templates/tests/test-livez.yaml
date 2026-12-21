@@ -1,0 +1,32 @@
+{{- if .Values.tests.enabled }}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "o2router.test.fullname" . | quote }}
+  labels:
+    {{- include "o2router.labels" . | nindent 4 }}
+    app.kubernetes.io/component: test
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  {{- with .Values.imagePullSecrets }}
+  imagePullSecrets:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  securityContext:
+    {{- toYaml .Values.podSecurityContext | nindent 4 }}
+  containers:
+    - name: livez
+      image: {{ include "o2router.image" (dict "image" .Values.gateway.image "ctx" .) | quote }}
+      imagePullPolicy: {{ .Values.gateway.image.pullPolicy | quote }}
+      securityContext:
+        {{- toYaml .Values.containerSecurityContext | nindent 8 }}
+      command: ["wget", "-qO-", "-T", "5", {{ printf "http://%s:%s/livez" (include "o2router.gateway.fullname" .) (include "o2router.int" .Values.gateway.service.port) | quote }}]
+      resources:
+        limits:
+          cpu: 100m
+          memory: 32Mi
+{{- end }}

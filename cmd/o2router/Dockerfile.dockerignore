@@ -1,0 +1,30 @@
+# Context is the repository root. Keep the dashboard bundle, Node sources and docs out so they
+# never invalidate a gateway layer.
+.git
+.github
+.tmp
+.task
+.claude/worktrees
+**/.DS_Store
+**/node_modules
+docs
+site
+# Test the published schema and the Go and YAML recipes shown in the docs.
+!site/public/o2router.schema.json
+!site/src/examples/**
+dashboard/web/overlay
+dashboard/web/build.mjs
+cmd/o2router-ui/ui/*
+!cmd/o2router-ui/ui/.gitkeep
+**/Dockerfile
+**/*.dockerignore
+docker-bake.hcl
+compose.yaml
+**/Taskfile.yml
+*.test
+*.out
+*.coverprofile
+**/.env
+**/data
+go.work
+go.work.sum

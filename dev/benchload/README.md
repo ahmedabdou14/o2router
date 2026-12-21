@@ -1,0 +1,17 @@
+# Local HTTP and SSE benchmark
+
+From the repository root, run `task bench:load`. It compares the development mock directly and through an isolated O2 Router gateway process for each of four cases: zero-config and [full-plugin](full-plugin.yaml.tmpl), each with Bifrost OTLP tracing off and on. The mock, trace collector and fault fixtures run locally. Use Linux or macOS with two distinct loopback addresses. The gateway tries `::1`, then `127.0.0.2`. No provider account, external collector or deployment is needed.
+
+The command writes `summary.json` and `summary.md` under `.tmp/bench-load/`. Use `task bench:load -- -samples 2001 -out-dir .tmp/bench-load-2001` to choose a sample count and output directory. Reports include the Git revision and dirty flag, Go version, OS, CPU architecture and logical CPU count. Temporary gateway state and the usage journal are removed; the summaries do not contain addresses, request IDs, credentials, or request and response text.
+
+Each protocol sends the same synthetic chat request to both listeners. The driver validates both addresses before dispatch and attaches the ephemeral model- and CIDR-scoped API key only to the full-plugin gateway. Preflight records both parser outcomes, compares content, and requires exactly one successful token-bearing journal entry per O2 Router request ID and none for the direct arm. A failed preflight publishes no timings for that case. For zero-config, the driver then restarts the worker on the same reserved socket without `o2router.yaml`, so the audit meter is absent during timing. Both protocols are warmed before measurement in all cases.
+
+The timed run alternates which arm goes first and uses one request at a time. Both arms use the same HTTP client, request body, and uncompressed response encoding. Every response must match the text seen at preflight. A failed or interrupted sample produces no latency summaries.
+
+Completion measures from dispatch through the full body read. SSE time to first token (TTFT) measures through the first event with text, ignoring role-only and usage-only events. HTTP returns one JSON completion and does not report TTFT. The reports use nearest-rank percentiles and include p99 only above 2,000 successful samples per arm and protocol. Use a quiet machine and compare runs with the same sample count. These are local latency measurements, not production capacity or saturation figures.
+
+RSS is the OS-reported lifetime high-water mark of the gateway worker, including startup and shutdown, excluding the mock and driver. The trace receiver decodes local OTLP/HTTP protobuf exports without retaining spans. Compare tracing-on and tracing-off rows within the same profile.
+
+The final probes are separate from latency samples. With a one-slot limit, one admitted request waits at the mock while a contender must receive HTTP 429. Next, a webhook returns 503 while HTTP and SSE requests complete. The driver checks the SQLite backlog, kills its gateway process, attempts the lost replica and retries against a warmed survivor. It starts a replacement on the lost replica's state, restores the receiver and measures until both request IDs are delivered and the disk backlog is empty. Failover measures this explicit client retry, not load-balancer detection or cluster convergence.
+
+These are uncalibrated local fixtures, not a basis for publishing production overhead or capacity. The suite uses Go's HTTP, subprocess and resource-usage APIs, the existing OpenAI SSE decoder, OTLP protobuf types and the repository's SQLite driver.

@@ -1,0 +1,4 @@
+cluster:
+  enabled: true
+  backend: valkey
+  valkey_url: env.O2ROUTER_VALKEY_URL

@@ -1,0 +1,25 @@
+meta {
+  name: Text completion
+  type: http
+  seq: 3
+}
+
+post {
+  url: {{baseUrl}}/v1/completions
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "model": "{{model}}",
+    "prompt": "Say hello.",
+    "max_tokens": 32
+  }
+}
+
+assert {
+  res.status: eq 200
+  res.body.object: eq text_completion
+  res.body.choices[0].text: isString
+}

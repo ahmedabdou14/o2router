@@ -1,0 +1,83 @@
+name: o2router
+
+# Dev-only services live under dev/ and stay off unless the "dev" (or a specific) profile is enabled.
+include:
+  - path: dev/gatus/compose.yaml
+  - path: dev/inference-sim/compose.yaml
+  - path: dev/mock-upstream/compose.yaml
+  - path: dev/openobserve/compose.yaml
+  - path: dev/presidio/compose.yaml
+  - path: dev/valkey/compose.yaml
+
+services:
+  o2router:
+    build:
+      context: .
+      dockerfile: cmd/o2router/Dockerfile
+      target: runtime
+    environment:
+      APP_DIR: ${APP_DIR:-/app/data}
+      APP_HOST: ${APP_HOST:-0.0.0.0}
+      APP_PORT: ${APP_PORT:-8080}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      O2ROUTER_SETUP_TOKEN: ${O2ROUTER_SETUP_TOKEN:-}
+      O2ROUTER_CONFIG: ${O2ROUTER_CONFIG:-}
+    ports:
+      - "127.0.0.1:${O2ROUTER_PORT:-8080}:${APP_PORT:-8080}"
+    volumes:
+      - o2router_data:/app/data
+    stop_grace_period: 60s
+    develop:
+      watch:
+        - action: rebuild
+          path: .
+          ignore:
+            - .git/
+            - .tmp/
+            - .task/
+            - docs/
+            - dev/
+            - examples/
+            - profiles/
+            - site/
+            - dashboard/
+            - cmd/o2router-ui/ui/
+
+  # Dashboard server, opt-in with the "ui" profile. It needs the gateway's admin
+  # listener reachable at O2ROUTER_API_URL; see dev/config for a working pair.
+  o2router-ui:
+    profiles: ["ui", "dev"]
+    build:
+      context: .
+      dockerfile: cmd/o2router-ui/Dockerfile
+      target: runtime
+    environment:
+      O2ROUTER_API_URL: ${O2ROUTER_API_URL:-http://o2router:8081}
+      O2ROUTER_UI_CONFIG: ${O2ROUTER_UI_CONFIG:-}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    ports:
+      - "127.0.0.1:${O2ROUTER_UI_PORT:-8082}:8082"
+    depends_on:
+      o2router:
+        condition: service_healthy
+    develop:
+      watch:
+        - action: rebuild
+          path: .
+          ignore:
+            - .git/
+            - .tmp/
+            - .task/
+            - docs/
+            - dev/
+            - examples/
+            - profiles/
+            - site/
+            - plugins/
+            - gateway/
+            - testkit/
+            - cluster/
+            - openapi/
+
+volumes:
+  o2router_data:

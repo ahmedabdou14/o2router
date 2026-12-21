@@ -1,0 +1,5 @@
+edge:
+  mode: allowlist
+  allowed_groups: [health, inference, anthropic]
+  harden_headers: true
+  max_body_bytes: 10485760

@@ -1,0 +1,61 @@
+version: '3'
+
+# Included by the root Taskfile.yml with dir: the repository root.
+
+tasks:
+  list:
+    desc: List the profiles under profiles/
+    silent: true
+    cmds:
+      - |
+        for d in profiles/*/; do
+          [ -f "${d}o2router.yaml" ] && basename "$d"
+        done
+
+  test:
+    desc: Check every profile decodes strictly and boot the runnable ones
+    cmds:
+      - go test -race -shuffle=on -count=1 ./profiles/...
+
+  run:
+    desc: 'Run a profile locally with the mock upstream (task profile:run PROFILE=minimal)'
+    vars:
+      PROFILE: '{{.PROFILE | default .CLI_ARGS | default "enterprise"}}'
+    cmds:
+      - bash profiles/run.sh "{{.PROFILE}}"
+
+  minimal:
+    desc: Run the minimal profile
+    cmds:
+      - task: run
+        vars: { PROFILE: minimal }
+
+  enterprise:
+    desc: Run the enterprise profile with its dashboard
+    cmds:
+      - task: run
+        vars: { PROFILE: enterprise }
+
+  sovereign:
+    desc: Run the sovereign profile with its dashboard
+    cmds:
+      - task: run
+        vars: { PROFILE: sovereign }
+
+  openrouter:
+    desc: Run the openrouter profile
+    cmds:
+      - task: run
+        vars: { PROFILE: openrouter }
+
+  hosted-seller:
+    desc: Run the hosted-seller profile
+    cmds:
+      - task: run
+        vars: { PROFILE: hosted-seller }
+
+  cluster:
+    desc: Run one cluster node (needs Postgres and Valkey on localhost)
+    cmds:
+      - task: run
+        vars: { PROFILE: cluster }

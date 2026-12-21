@@ -1,0 +1,8 @@
+admin_api:
+  enabled: true
+  listen: 127.0.0.1:8081
+  audit:
+    file_path: ./data/admin-audit.jsonl
+    webhook_url: https://audit.example.com/events
+    webhook_token: env.O2ROUTER_AUDIT_TOKEN
+    webhook_spool_path: ./data/admin-audit-spool.db

@@ -1,0 +1,84 @@
+---
+// O2 Router's own annual cost drawn to scale from costChart: the software fee and, when counted, your
+// infra and ops. No other gateway is drawn. With several presets it renders one figure per preset
+// and switches with CSS (:has) radios; `live` renders a single figure that TcoCalculator redraws.
+import { OPS, PRESETS, TRACK_UNITS, costChart, presetInputs, workloadCaption, type PresetKey } from '../data/gateways';
+
+interface Props {
+  id: string;
+  presets: PresetKey[];
+  defaultPreset: PresetKey;
+  live?: boolean;
+  includeOps?: boolean;
+  methodLink?: boolean;
+}
+
+const { id, presets, defaultPreset, live = false, includeOps = false, methodLink = false } = Astro.props;
+const figures = presets.map((key) => ({ key, chart: costChart(presetInputs(key)) }));
+// In live mode only one state is rendered; otherwise both render and CSS shows one.
+const showFee = !live || !includeOps;
+const showOps = !live || includeOps;
+const opsClass = live ? undefined : 'with-ops';
+const feeClass = live ? undefined : 'fee-only';
+---
+
+<div class="cost" id={id} data-cost-bars={live ? 'live' : undefined}>
+  {
+    !live && (
+      <div class="cost-controls">
+        {presets.length > 1 && (
+          <fieldset class="segmented">
+            <legend>Workload</legend>
+            {presets.map((key) => (
+              <label class="seg">
+                <input class="sr-only" type="radio" name={`${id}-workload`} value={key} data-preset={key} checked={key === defaultPreset} />
+                <span>{PRESETS[key].short}</span>
+              </label>
+            ))}
+          </fieldset>
+        )}
+        <label class="check">
+          <input type="checkbox" data-ops checked={includeOps} />
+          <span>
+            Add the cost of running O2 Router yourself (${OPS.replicaMonthly} per replica per month plus {OPS.hoursMonthly} engineer hours a month at ${OPS.hourlyRate})
+          </span>
+        </label>
+      </div>
+    )
+  }
+
+  {
+    figures.map(({ key, chart }) => (
+      <figure class="cost-figure" data-preset={key}>
+        <p class="cost-note" data-cost-note role={live ? 'status' : undefined} aria-live={live ? 'polite' : undefined}>
+          {showFee && <span class={feeClass}>{chart.noteFee}</span>}
+          {showOps && <span class={opsClass}>{chart.noteOps}</span>}
+        </p>
+        <ol class="bars" data-bars>
+          {chart.bars.map((b) => {
+            const ops = b.id === 'ops';
+            return (
+              <li class="bar-row is-o2router">
+                <span class="bar-name">{b.name}</span>
+                <svg class="bar-track" viewBox={`0 0 ${TRACK_UNITS} 12`} preserveAspectRatio="none" aria-hidden="true">
+                  {b.units !== null && (!ops || showOps) && (
+                    <rect class:list={[ops ? 'bar-ops' : 'bar-fill', ops && opsClass]} x="0" y="0" width={b.units} height="12" />
+                  )}
+                </svg>
+                <span class="bar-value">
+                  {!ops && b.value}
+                  {ops && showFee && <span class={feeClass}>Not counted</span>}
+                  {ops && showOps && <span class={opsClass}>{b.value}</span>}
+                </span>
+              </li>
+            );
+          })}
+        </ol>
+        <figcaption class="cost-caption">
+          USD per year for O2 Router only. Workload: <span data-cost-workload>{workloadCaption(chart.inputs)}</span>.
+          {methodLink && <>{' '}<a href="/pricing/#tco">Every input and the method</a>.</>}
+        </figcaption>
+      </figure>
+    ))
+  }
+</div>

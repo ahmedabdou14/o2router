@@ -1,0 +1,99 @@
+# Dev override layered on top of root compose.yaml by `task dev`.
+# Wires O2 Router to the inference simulator, the mock-upstream CloudEvents sink,
+# Valkey, OpenObserve, a dev O2ROUTER_SETUP_TOKEN, the o2router-ui dashboard server,
+# and config restart watching.
+services:
+  o2router:
+    depends_on:
+      inference-sim:
+        condition: service_started
+      mock-upstream:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+      openobserve:
+        condition: service_started
+    environment:
+      O2ROUTER_SETUP_TOKEN: ${O2ROUTER_SETUP_TOKEN:-o2router-dev-setup-token}
+      O2ROUTER_CONFIG: /etc/o2router-dev/o2router.yaml
+      O2ROUTER_VALKEY_URL: redis://valkey:6379/0
+      O2ROUTER_DEV_OTLP_AUTHORIZATION: ${O2ROUTER_DEV_OTLP_AUTHORIZATION:-Basic ZGV2QG8ycm91dGVyLmxvY2FsOk8yUm91dGVyLWRldi1vbmx5LTE=}
+      LOG_LEVEL: ${LOG_LEVEL:-debug}
+    volumes:
+      - otlp-trust:/etc/otlp-trust:ro
+      - ./dev/config/config.json:/app/data/config.json:ro
+      - ./dev/config/o2router.yaml:/etc/o2router-dev/o2router.yaml:ro
+    develop:
+      watch:
+        - action: rebuild
+          path: .
+          ignore:
+            - .git/
+            - .tmp/
+            - .task/
+            - docs/
+            - dev/
+            - examples/
+            - profiles/
+            - site/
+            - dashboard/
+            - cmd/o2router-ui/ui/
+        - action: restart
+          path: ./dev/config
+
+  o2router-ui:
+    environment:
+      O2ROUTER_UI_CONFIG: /etc/o2router-dev/o2router-ui.yaml
+      LOG_LEVEL: ${LOG_LEVEL:-debug}
+    volumes:
+      - ./dev/config/o2router-ui.yaml:/etc/o2router-dev/o2router-ui.yaml:ro
+    develop:
+      watch:
+        - action: rebuild
+          path: .
+          ignore:
+            - .git/
+            - .tmp/
+            - .task/
+            - docs/
+            - dev/
+            - examples/
+            - profiles/
+            - site/
+            - plugins/
+            - gateway/
+            - testkit/
+            - cluster/
+            - openapi/
+        - action: restart
+          path: ./dev/config
+
+  site:
+    profiles: ["dev"]
+    build:
+      context: ./site
+      dockerfile: Dockerfile
+      target: deps
+    command: ["npm", "run", "dev", "--", "--host", "0.0.0.0", "--port", "4321"]
+    environment:
+      O2ROUTER_PROFILES_DIR: /profiles
+      OPENAPI_SPEC_PATH: /openapi/o2router-public.yaml
+    ports:
+      - "127.0.0.1:${SITE_PORT:-4321}:4321"
+    volumes:
+      - ./site:/app
+      - ./profiles:/profiles:ro
+      - ./openapi:/openapi:ro
+      - /app/node_modules
+      - /app/.astro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4321/ >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    develop:
+      watch:
+        - action: rebuild
+          path: ./site/package.json
+        - action: rebuild
+          path: ./site/package-lock.json

@@ -1,0 +1,166 @@
+{{- $gw := .Values.gateway -}}
+{{- $multi := include "o2router.gateway.multiReplica" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "o2router.gateway.fullname" . | quote }}
+  labels:
+    {{- include "o2router.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+spec:
+  {{- if not $gw.autoscaling.enabled }}
+  replicas: {{ include "o2router.int" $gw.replicaCount }}
+  {{- end }}
+  {{- if $gw.strategy }}
+  strategy:
+    {{- toYaml $gw.strategy | nindent 4 }}
+  {{- else if $gw.persistence.enabled }}
+  # A ReadWriteOnce volume cannot attach to a second pod during a rolling update.
+  strategy:
+    type: Recreate
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "o2router.selectorLabels" (dict "ctx" . "component" "gateway") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "o2router.labels" . | nindent 8 }}
+        app.kubernetes.io/component: gateway
+        {{- with $gw.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- if or (not $gw.existingConfigMap.name) $gw.podAnnotations }}
+      annotations:
+        {{- if not $gw.existingConfigMap.name }}
+        checksum/config: {{ include (print $.Template.BasePath "/gateway-configmap.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with $gw.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "o2router.serviceAccountName" . | quote }}
+      automountServiceAccountToken: {{ include "o2router.bool" .Values.serviceAccount.automountServiceAccountToken }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $gw.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ include "o2router.int" $gw.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: gateway
+          image: {{ include "o2router.image" (dict "image" $gw.image "ctx" .) | quote }}
+          imagePullPolicy: {{ $gw.image.pullPolicy | quote }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          env:
+            - name: APP_DIR
+              value: /app/data
+            - name: APP_HOST
+              value: 0.0.0.0
+            - name: APP_PORT
+              value: "8080"
+            - name: LOG_LEVEL
+              value: {{ $gw.logLevel | quote }}
+            - name: O2ROUTER_CONFIG
+              value: /etc/o2router/o2router.yaml
+            {{- with $gw.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with $gw.envFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            {{- if include "o2router.adminEnabled" . }}
+            - name: admin
+              containerPort: {{ include "o2router.int" $gw.adminApi.port }}
+              protocol: TCP
+            {{- end }}
+          {{- with $gw.startupProbe }}
+          startupProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $gw.readinessProbe }}
+          readinessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $gw.livenessProbe }}
+          livenessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- $preStop := int64 (include "o2router.int" $gw.preStopSleepSeconds) }}
+          {{- if gt $preStop 0 }}
+          # Keeps serving while endpoints drop the pod, before the drain starts.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", {{ $preStop | toString | quote }}]
+          {{- end }}
+          {{- with $gw.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/o2router/o2router.yaml
+              subPath: o2router.yaml
+              readOnly: true
+            {{- if include "o2router.gateway.mountConfigJson" . }}
+            - name: config
+              mountPath: /app/data/config.json
+              subPath: config.json
+              readOnly: true
+            {{- end }}
+            - name: data
+              mountPath: /app/data
+            - name: tmp
+              mountPath: /tmp
+            {{- with $gw.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "o2router.gateway.configMapName" . | quote }}
+        - name: data
+          {{- if $gw.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ default (printf "%s-data" (include "o2router.gateway.fullname" .)) $gw.persistence.existingClaim | quote }}
+          {{- else }}
+          emptyDir:
+            sizeLimit: {{ $gw.persistence.emptyDirSizeLimit | quote }}
+          {{- end }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ $gw.tmpSizeLimit | quote }}
+        {{- with $gw.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with $gw.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $gw.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $gw.affinity }}
+      affinity:
+        {{- toYaml $gw.affinity | nindent 8 }}
+      {{- else if $multi }}
+      affinity:
+        {{- include "o2router.defaultAntiAffinity" (dict "ctx" . "component" "gateway") | nindent 8 }}
+      {{- end }}
+      {{- with $gw.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

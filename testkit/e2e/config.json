@@ -1,0 +1,55 @@
+{
+  "$schema": "https://www.getbifrost.ai/schema",
+  "disable_onboarding": true,
+  "client": {
+    "enable_logging": true,
+    "disable_content_logging": true,
+    "allow_direct_keys": false,
+    "enforce_auth_on_inference": false
+  },
+  "framework": {
+    "pricing": {
+      "pricing_url": "file://__APP_DIR__/pricing.json",
+      "model_parameters_url": "file://__APP_DIR__/pricing.json",
+      "mcp_library_sync_interval": 0,
+      "live_models_sync_interval": 0
+    }
+  },
+  "providers": {
+    "openai": {
+      "keys": [
+        {
+          "id": "e2e-mock-key",
+          "name": "e2e-mock-upstream",
+          "value": "sk-mock-e2e",
+          "models": ["mock-gpt-4o", "mock-fast"],
+          "weight": 1.0
+        }
+      ],
+      "network_config": {
+        "base_url": "http://127.0.0.1:__MOCK_PORT__",
+        "allow_private_network": true,
+        "default_request_timeout_in_seconds": 10,
+        "max_retries": 0
+      }
+    }
+  },
+  "governance": {
+    "auth_config": {
+      "is_enabled": true,
+      "admin_username": "admin",
+      "admin_password": "env.O2ROUTER_ADMIN_PASSWORD"
+    },
+    "teams": [{ "id": "team-e2e", "name": "E2E Team" }],
+    "virtual_keys": [
+      {
+        "id": "vk-e2e",
+        "name": "e2e-key",
+        "value": "sk-bf-e2e-test",
+        "is_active": true,
+        "allow_all_providers": true,
+        "team_id": "team-e2e"
+      }
+    ]
+  }
+}

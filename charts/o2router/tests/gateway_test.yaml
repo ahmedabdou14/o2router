@@ -1,0 +1,106 @@
+suite: gateway templates
+templates:
+  - gateway-deployment.yaml
+  - gateway-configmap.yaml
+  - gateway-service.yaml
+  - gateway-pdb.yaml
+tests:
+  - it: hardens the gateway pod and sets the 50s grace period with preStop sleep
+    template: gateway-deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 50
+      - equal:
+          path: spec.template.spec.securityContext.runAsNonRoot
+          value: true
+      - equal:
+          path: spec.template.spec.securityContext.runAsUser
+          value: 1000
+      - equal:
+          path: spec.template.spec.securityContext.seccompProfile.type
+          value: RuntimeDefault
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation
+          value: false
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.capabilities.drop
+          value:
+            - ALL
+      - equal:
+          path: spec.template.spec.containers[0].lifecycle.preStop.exec.command
+          value:
+            - sleep
+            - "5"
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.httpGet.path
+          value: /livez
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet.path
+          value: /readyz
+
+  - it: defaults to Recreate strategy when ReadWriteOnce persistence is enabled
+    template: gateway-deployment.yaml
+    values:
+      - ../ci/single-node-values.yaml
+    asserts:
+      - equal:
+          path: spec.strategy.type
+          value: Recreate
+
+  - it: preserves operator admin_api fields and never sets O2ROUTER_ADMIN_LISTEN
+    set:
+      gateway.adminApi.enabled: true
+      gateway.o2routerYaml.admin_api.bifrost_mcp: true
+      gateway.o2routerYaml.admin_api.listen: "0.0.0.0:8081"
+    asserts:
+      - template: gateway-configmap.yaml
+        matchRegex:
+          path: data["o2router.yaml"]
+          pattern: "bifrost_mcp: true"
+      - template: gateway-configmap.yaml
+        matchRegex:
+          path: data["o2router.yaml"]
+          pattern: "allow_non_loopback: true"
+      - template: gateway-deployment.yaml
+        notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: O2ROUTER_ADMIN_LISTEN
+          any: true
+      - template: gateway-service.yaml
+        hasDocuments:
+          count: 2
+      - template: gateway-service.yaml
+        documentIndex: 1
+        equal:
+          path: spec.type
+          value: ClusterIP
+
+  - it: renders percentage PDB maxUnavailable cleanly
+    template: gateway-pdb.yaml
+    set:
+      gateway.pdb.enabled: true
+      gateway.pdb.maxUnavailable: "50%"
+    asserts:
+      - equal:
+          path: spec.maxUnavailable
+          value: "50%"
+
+  - it: enables PDB and topology spread constraints on multi-replica cluster
+    values:
+      - ../ci/ha-cluster-values.yaml
+    asserts:
+      - template: gateway-pdb.yaml
+        equal:
+          path: spec.maxUnavailable
+          value: 1
+      - template: gateway-deployment.yaml
+        exists:
+          path: spec.template.spec.topologySpreadConstraints

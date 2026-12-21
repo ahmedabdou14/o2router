@@ -1,0 +1,695 @@
+{
+ "source": "Subset of https://github.com/C2SP/wycheproof/blob/e0df04e0c033f2d25c5051dd06230336c7822358/testvectors_v1/json_web_signature_test.json (Apache-2.0, see LICENSE). Private keys of asymmetric groups removed. The RFC 7520 P-521 groups are left out because their key names the unregistered alg ES521.",
+ "schema": "json_web_signature_schema_v1.json",
+ "notes": {
+  "JsonSerialization": {
+   "bugType": "BASIC",
+   "description": "The JWE/JWS is encoded with JSON serialization instead of compact serialization."
+  },
+  "ModifiedPadding": {
+   "bugType": "MODIFIED_PARAMETER",
+   "description": "The PKCS #1 padding of the signature has been modified."
+  },
+  "ModifiedSignature": {
+   "bugType": "MODIFIED_PARAMETER",
+   "description": "The signature has been modified."
+  },
+  "WrongPrimitive": {
+   "bugType": "WRONG_PRIMITIVE",
+   "description": "The signature uses a different algorithm than the algorithm specified in the key."
+  },
+  "AlgIsNone": {
+   "bugType": "KNOWN_BUG",
+   "description": "Algorithm none must not be accepted by default."
+  }
+ },
+ "numberOfTests": 52,
+ "testGroups": [
+  {
+   "type": "JsonWebSignature",
+   "source": {
+    "name": "google-wycheproof",
+    "version": "0.3"
+   },
+   "comment": "hs256",
+   "private": {
+    "alg": "HS256",
+    "use": "sig",
+    "k": "-ebuDNsVZ2iJtoZ-akfXTSCt4UO2cruLCsbWlBinggE",
+    "kid": "kid-aes-sign",
+    "kty": "oct"
+   },
+   "tests": [
+    {
+     "tcId": 1,
+     "comment": "acceptsValid",
+     "jws": "eyJhbGciOiJIUzI1NiIsImtpZCI6ImtpZC1hZXMtc2lnbiJ9.Zm9v.TD37p4c_0jmreSrBSDmE0F3mYSPtkZ3WrSyI5wb_KTg",
+     "result": "valid",
+     "flags": []
+    },
+    {
+     "tcId": 16,
+     "comment": "rejectsNoneAlgorithmAndMissingSignature",
+     "jws": "eyJhbGciOiJub25lIiwia2lkIjoia2lkLWFlcy1zaWduIn0.Zm9v.",
+     "result": "invalid",
+     "flags": []
+    },
+    {
+     "tcId": 17,
+     "comment": "rejectsValidJsonSerialization",
+     "jws": "{\"payload\":\"Zm9v\",\"signatures\":[{\"protected\":\"eyJhbGciOiJIUzI1NiIsImtpZCI6ImtpZC1hZXMtc2lnbiJ9\",\"header\":{\"unknown\":\"untrustworthy\"},\"signature\":\"TD37p4c_0jmreSrBSDmE0F3mYSPtkZ3WrSyI5wb_KTg\"}",
+     "result": "invalid",
+     "flags": [
+      "JsonSerialization"
+     ]
+    }
+   ]
+  },
+  {
+   "type": "JsonWebSignature",
+   "source": {
+    "name": "google-wycheproof",
+    "version": "0.3"
+   },
+   "comment": "es256",
+   "public": {
+    "alg": "ES256",
+    "use": "sig",
+    "x": "04N0xi21hshyvBp7I167sbE_bXqyqkAPfefdklMO7wY",
+    "y": "UI8exy-C06a7DUnjIdENkxeFtHM4-l_41LqEw9nVgmw",
+    "crv": "P-256",
+    "kid": "kid-ec-sign",
+    "kty": "EC"
+   },
+   "tests": [
+    {
+     "tcId": 18,
+     "comment": "acceptsValid",
+     "jws": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImtpZC1lYy1zaWduIn0.Zm9v.5cA0OHyMP7ezamUd5c9kV-FrGxdx4hbGXOdplQkutrqWrte5P-pAvsE3Ve6xSyU3YDQwUHjVVOtvcrEbbnZ8yA",
+     "result": "valid",
+     "flags": []
+    },
+    {
+     "tcId": 19,
+     "comment": "rejectsModifiedSignature",
+     "jws": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImtpZC1lYy1zaWduIn0.Zm9v.XcA0OHyMP7ezamUd5c9kV-FrGxdx4hbGXOdplQkutrqWrte5P-pAvsE3Ve6xSyU3YDQwUHjVVOtvcrEbbnZ8yA",
+     "result": "invalid",
+     "flags": []
+    },
+    {
+     "tcId": 20,
+     "comment": "rejectsMissingSignature",
+     "jws": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImtpZC1lYy1zaWduIn0.Zm9v.",
+     "result": "invalid",
+     "flags": []
+    },
+    {
+     "tcId": 21,
+     "comment": "rejectsMissingSignatureAndSeparator",
+     "jws": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImtpZC1lYy1zaWduIn0.Zm9v",
+     "result": "invalid",
+     "flags": []
+    },
+    {
+     "tcId": 22,
+     "comment": "rejectsModifiedPayload",
+     "jws": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImtpZC1lYy1zaWduIn0.WG9v.5cA0OHyMP7ezamUd5c9kV-FrGxdx4hbGXOdplQkutrqWrte5P-pAvsE3Ve6xSyU3YDQwUHjVVOtvcrEbbnZ8yA",
+     "result": "invalid",
+     "flags": []
+    },
+    {
+     "tcId": 23,
+     "comment": "rejectsMissingPayload",
+     "jws": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImtpZC1lYy1zaWduIn0..5cA0OHyMP7ezamUd5c9kV-FrGxdx4hbGXOdplQkutrqWrte5P-pAvsE3Ve6xSyU3YDQwUHjVVOtvcrEbbnZ8yA",
+     "result": "invalid",
+     "flags": []
+    },
+    {
+     "tcId": 24,
+     "comment": "rejectsMissingPayloadAndSeparator",
+     "jws": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImtpZC1lYy1zaWduIn0.5cA0OHyMP7ezamUd5c9kV-FrGxdx4hbGXOdplQkutrqWrte5P-pAvsE3Ve6xSyU3YDQwUHjVVOtvcrEbbnZ8yA",
+     "result": "invalid",
+     "flags": []
+    },
+    {
+     "tcId": 25,
+     "comment": "rejectsModifiedHeader",
+     "jws": "eyJhbGciOiJFUzI1NiIsImtpZCI6IlhpZC1lYy1zaWduIn0.Zm9v.5cA0OHyMP7ezamUd5c9kV-FrGxdx4hbGXOdplQkutrqWrte5P-pAvsE3Ve6xSyU3YDQwUHjVVOtvcrEbbnZ8yA",
+     "result": "invalid",
+     "flags": []
+    },
+    {
+     "tcId": 26,
+     "comment": "rejectsMissingHeader",
+     "jws": ".Zm9v.5cA0OHyMP7ezamUd5c9kV-FrGxdx4hbGXOdplQkutrqWrte5P-pAvsE3Ve6xSyU3YDQwUHjVVOtvcrEbbnZ8yA",
+     "result": "invalid",
+     "flags": []
+    },
+    {
+     "tcId": 27,
+     "comment": "rejectsMissingHeaderAndSeparator",
+     "jws": "Zm9v.5cA0OHyMP7ezamUd5c9kV-FrGxdx4hbGXOdplQkutrqWrte5P-pAvsE3Ve6xSyU3YDQwUHjVVOtvcrEbbnZ8yA",
+     "result": "invalid",
+     "flags": []
+    },
+    {
+     "tcId": 28,
+     "comment": "rejectsMissingHeaderAndSignature",
+     "jws": ".Zm9v.",
+     "result": "invalid",
+     "flags": []
+    },
+    {
+     "tcId": 29,
+     "comment": "rejectsMissingHeaderSignatureAndSeparators",
+     "jws": "Zm9v",
+     "result": "invalid",
+     "flags": []
+    },
+    {
+     "tcId": 30,
+     "comment": "rejectsEmptyString",
+     "jws": "",
+     "result": "invalid",
+     "flags": []
+    },
+    {
+     "tcId": 31,
+     "comment": "rejectsSymmetryConfusionAttacks_aesKeyFromEcVerificationKeyBytes",
+     "jws": "eyJhbGciOiJIUzI1NiIsImtpZCI6ImtpZC1lYy1zaWduIn0.Zm9v.TgWtz2FIRukBQ_mA5sgHa0Ybtgn7bl-YBPAi7Z0XdHU",
+     "result": "invalid",
+     "flags": []
+    },
+    {
+     "tcId": 32,
+     "comment": "rejectsAttackerProvidedEmbeddedJwk",
+     "jws": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImtpZC1lYy1zaWduIiwiandrIjp7Imt0eSI6IkVDIiwia2lkIjoia2lkLWVjLXNpZ24iLCJ1c2UiOiJzaWciLCJhbGciOiJFUzI1NiIsIngiOiJNZG5UWkRJaERKYmZBU2RGcWFtY3BPMkNoOUdOS0sybTBNUWxoNDAyU3BvIiwieSI6Ijdhdko0bHFfV3l4LW5MUERCUTJZcHl0dUh5TWlvMDdCVXl2bDNqYUMtMVkiLCJjcnYiOiJQLTI1NiJ9fQ.Zm9v.4jmsollQD8ZxvySzXYnIEYA4fwaZi2ZbC0aI1J4LYmW2Bn31NhKdjms2N6o51Dff5-InWXQF9m45VtTexl6yjg",
+     "result": "invalid",
+     "flags": []
+    }
+   ]
+  },
+  {
+   "type": "JsonWebSignature",
+   "source": {
+    "name": "google-wycheproof",
+    "version": "0.3"
+   },
+   "comment": "rs256",
+   "public": {
+    "alg": "RS256",
+    "use": "sig",
+    "n": "kqGboBfAWttWPCA-0cGRgsY6SaYoIARt0B_PkaEcIq9HPYNdu9n6UuWHuuTHrjF_ZoQW97r5HaAorNvrMEGTGdxCHZdEtkHvNVVmrtxTBLiQCbCozXhFoIrVcr3qUBrdGnNn_M3jJi7Wg7p_-x62nS5gNG875oyheRkutHsQXikFZwsN3q_TsPNOVlCiHy8mxzaFTUQGm-X8UYexFyAivlDSjgDJLAZSWfxd7k9Gxuwa3AUfQqQcVcegmgKGCaErQ3qQbh1x7WB6iopE3_-GZ8HMAVtR9AmrVscqYsnjhaCehfAI0iKKs8zXr8tISc0ORbaalrkk03H1ZrsEnDKEWQ",
+    "e": "AQAB",
+    "kid": "kid-rsa-sign",
+    "kty": "RSA"
+   },
+   "tests": [
+    {
+     "tcId": 33,
+     "comment": "acceptsValid",
+     "jws": "eyJhbGciOiJSUzI1NiIsImtpZCI6ImtpZC1yc2Etc2lnbiJ9.Zm9v.HUwxI1-cZrZgcuOgBQ7G7NE-GrqK79l6GV1KT4DKXnSMFwC8pfZCzE7pmLE7mYpLCIvzC87yuOjuhT0uW5oe6aaAEtR978cm-q8dfly45flqMrd_ifhi9GCsMlyi8dpQ42Ou1etZljFZuWjfyk8CN1c5DaHRwhqjScAPIFp6xmzKIRUJ_xdQfUSfSlujLaixtScU518EoNP4oo1v7E8RAz6ZO4g2N4Xqs8OvSxYydcoTEg42QnLHe9JnXgI37Q5gSwinwaPsG3Ry56UYiLoL8mCUa74S51y02VsIgVmmGWgaXjM-i_lCiKQDBiBnvWlka4XhVuvd6ZWibM9cbCPtPg",
+     "result": "valid",
+     "flags": []
+    },
+    {
+     "tcId": 34,
+     "comment": "rejectsModifiedSignature",
+     "jws": "eyJhbGciOiJSUzI1NiIsImtpZCI6ImtpZC1yc2Etc2lnbiJ9.Zm9v.XUwxI1-cZrZgcuOgBQ7G7NE-GrqK79l6GV1KT4DKXnSMFwC8pfZCzE7pmLE7mYpLCIvzC87yuOjuhT0uW5oe6aaAEtR978cm-q8dfly45flqMrd_ifhi9GCsMlyi8dpQ42Ou1etZljFZuWjfyk8CN1c5DaHRwhqjScAPIFp6xmzKIRUJ_xdQfUSfSlujLaixtScU518EoNP4oo1v7E8RAz6ZO4g2N4Xqs8OvSxYydcoTEg42QnLHe9JnXgI37Q5gSwinwaPsG3Ry56UYiLoL8mCUa74S51y02VsIgVmmGWgaXjM-i_lCiKQDBiBnvWlka4XhVuvd6ZWibM9cbCPtPg",
+     "result": "invalid",
+     "flags": []
+    },
+    {
+     "tcId": 37,
+     "comment": "rejectsModifiedPayload",
+     "jws": "eyJhbGciOiJSUzI1NiIsImtpZCI6ImtpZC1yc2Etc2lnbiJ9.WG9v.HUwxI1-cZrZgcuOgBQ7G7NE-GrqK79l6GV1KT4DKXnSMFwC8pfZCzE7pmLE7mYpLCIvzC87yuOjuhT0uW5oe6aaAEtR978cm-q8dfly45flqMrd_ifhi9GCsMlyi8dpQ42Ou1etZljFZuWjfyk8CN1c5DaHRwhqjScAPIFp6xmzKIRUJ_xdQfUSfSlujLaixtScU518EoNP4oo1v7E8RAz6ZO4g2N4Xqs8OvSxYydcoTEg42QnLHe9JnXgI37Q5gSwinwaPsG3Ry56UYiLoL8mCUa74S51y02VsIgVmmGWgaXjM-i_lCiKQDBiBnvWlka4XhVuvd6ZWibM9cbCPtPg",
+     "result": "invalid",
+     "flags": []
+    },
+    {
+     "tcId": 40,
+     "comment": "rejectsModifiedHeader",
+     "jws": "eyJhbGciOiJSUzI1NiIsImtpZCI6IlhpZC1yc2Etc2lnbiJ9.Zm9v.HUwxI1-cZrZgcuOgBQ7G7NE-GrqK79l6GV1KT4DKXnSMFwC8pfZCzE7pmLE7mYpLCIvzC87yuOjuhT0uW5oe6aaAEtR978cm-q8dfly45flqMrd_ifhi9GCsMlyi8dpQ42Ou1etZljFZuWjfyk8CN1c5DaHRwhqjScAPIFp6xmzKIRUJ_xdQfUSfSlujLaixtScU518EoNP4oo1v7E8RAz6ZO4g2N4Xqs8OvSxYydcoTEg42QnLHe9JnXgI37Q5gSwinwaPsG3Ry56UYiLoL8mCUa74S51y02VsIgVmmGWgaXjM-i_lCiKQDBiBnvWlka4XhVuvd6ZWibM9cbCPtPg",
+     "result": "invalid",
+     "flags": []
+    }
+   ]
+  },
+  {
+   "type": "JsonWebSignature",
+   "source": {
+    "name": "google-wycheproof",
+    "version": "0.3"
+   },
+   "comment": "rs256",
+   "public": {
+    "kty": "RSA",
+    "alg": "RS256",
+    "n": "orRRoH0KpfluRVZxUTVQUUqKW0YuvvcXCU-h_ugiJOY3-XRtP3yv0xh42AMltu9aFwD2WQO0aUKeidbqyIRQl7WrOTGJ25JRLtincRoSU_rNIPecFegkfz0-QuRuSMmOJUov6XZTE6A-_48X4aApOXofomqNzib0kO2BKZYV2YFMItphBCjgnH2WWFlCZvXAIdD87KCNlFoSvoLeTR7Oa0wDFFtdNJXU7VQR64eNrwX9evw-Ca2g8RJkIvWQl1oZaYFvSGmLy7obTZyuedRg2Pn4Xnl1AF2bwixOWsD3waRdElaaYoB9O5oC5aUw53MGb0U9H1tMLpz3ggKD90K51Q",
+    "e": "AQAB",
+    "kid": "RS256_2048"
+   },
+   "tests": [
+    {
+     "tcId": 262,
+     "comment": "normalPayload",
+     "flags": [],
+     "jws": "eyJhbGciOiJSUzI1NiIsImtpZCI6IlJTMjU2XzIwNDgifQ.VGVzdA.iYrSRSKuJ3UD3UnYswX6GSU9AjEEN0AB0ObJiiCY8A40tYGorEAycbg97V8_I8F_rouOdju2VMSisIzIUA4Grfc4xXcuc_AOrwrHAg-pOKU8v_I3b65RjJCAdodTs0OVYarKXcpwu9vFLsfCY23Pj-L621axMr5hwlIoDp_xJNdBAHFcym_4QU738h0bR8Gn9Ycb9SUggm7QILOvjrx7VxdUT3iV9DAO0R76mCaooX-Kdw1P5UUFGTcdzDRwU3Gl76EOCXqaTKRAFpOAmr9CNgmGHjiuZEgrwDdWRFoFS6fnOzHhCZdweqM1S75b_uJI2U1DQB_kNu1EnNE8Xzy6wA",
+     "result": "valid"
+    }
+   ]
+  },
+  {
+   "type": "JsonWebSignature",
+   "source": {
+    "name": "google-wycheproof",
+    "version": "0.3"
+   },
+   "comment": "rs384",
+   "public": {
+    "kty": "RSA",
+    "alg": "RS384",
+    "n": "zab6XKdr_gSS7Ffgo7__cnLcjR4lrR-zOKoFDwLBBOYxM9a1t8SYXruumsA2pbnAMHTWCuyOJbrzkqDEMP8FuI6UiAXT3XRRHYiFJQp7V0IVraAVxVkHZobiU8zJbAgVsSke54fMM2O0932TDrmY18WCskzqnOId6XInkZiYY6J-vICgDeW9L5Iod15aTOsFTVjJvjagVDNpcaE2Qt2VEN1paqJo2zqrIpnV2I-OViQ00UJwlNPfjnLR72m07TTRK6w3UiOyolzyJ_c1-BboXhcjkwR2mmCCFUzRWJn8Hq77abdIo-XtJNODcll94-TionuVHWrH2xgtaAnY_1Ebfw",
+    "e": "AQAB",
+    "kid": "RS384_2048"
+   },
+   "tests": [
+    {
+     "tcId": 267,
+     "comment": "normalPayload",
+     "flags": [],
+     "jws": "eyJhbGciOiJSUzM4NCIsImtpZCI6IlJTMzg0XzIwNDgifQ.4OHi4-Tl5ufo6err7O3u7_Dx8vP09fb3-Pn6-_z9_v8.zSKuuZ5iJp7YK7ZW3MNuwmWhvmDfik86V1VjlT9ieuwGpwLDGnnchuXFa1_NZLRlim4uQVmU7UF2RGPBFY1nxgmpS26AORczcwRM7GoqNb4YhA6rcYAKEY1TXX3NjJbzEHsOnsTcWPPm1Y4EJYToNPobBqJ10GAkJMd94wpGn7DPAI_nWVImVPpZvSRBgv07wYnsC3GzD74Di0TiR91SWPFAuTwRJErToiVYykQZV5EhQ_AONksuetq-G5hKQJ_C6sbkt9XVL6hdHczmKSB1jn-_T9Ox8e-6ClMY0XRxL9EvSRafn1BaOjiPYmUnvBLi3y0dZsWy5wxA_jLqEh7lww",
+     "result": "valid"
+    }
+   ]
+  },
+  {
+   "type": "JsonWebSignature",
+   "source": {
+    "name": "google-wycheproof",
+    "version": "0.3"
+   },
+   "comment": "rs512",
+   "public": {
+    "kty": "RSA",
+    "alg": "RS512",
+    "n": "wsSoYCNtPJCWoHbWulEH4Pe9geG6kW9zdXJL0rCwtjlWgTcVo0V6sEWLcfs1pFsn-e96w-V53qRd-_0HgZ7WtwIapTNsWEQqrdlsqe6dMkc-nZJ4VitNECWK3mqY-xx8_cOzcW713sWM9zs1nziVmbS1hlqYY1GesAHDJDh9p1VFDbNBMJNg44B8BWW44sRPvV5ujQTQBtfudouOhDYIKpD6DoN_MvRgh6tKDZviiqfaF5TOsBcqf1DtIPbfZB77y_0qrIl3XHYacxAJPGccl3-hiw1uAfsl96QytCxlNZeExokgVxnBz246Zdri2kNMMm3egbtv__vb9t5cFrunSQ",
+    "e": "AQAB",
+    "kid": "RS512_2048"
+   },
+   "tests": [
+    {
+     "tcId": 271,
+     "comment": "normalPayload",
+     "flags": [],
+     "jws": "eyJhbGciOiJSUzUxMiIsImtpZCI6IlJTNTEyXzIwNDgifQ.4OHi4-Tl5ufo6err7O3u7_Dx8vP09fb3-Pn6-_z9_v8.b9G2bMQiO8XXCh8jFrPfcFFpfKJB_FdM-ZWJDaVQUEkeNIEMxWh2XC5UhrEwRNZUavDyPlU82bzSIzBHIO9NKlTdkLX9CZkNnt3UTNCQNogV-RbD2BRTJg4nlG_Qty5ZRCW_QPhEsJaGsIu_2ZWfBxdXq9Tq2soiho3kCNt9ouYNONkXFp0YfCF5lRGmfGzPNESLn8EohhBUaiNmfaTDT5QcB_Xwx3im9KAufCpHoV2lCysQvdTo4et1NQP2YYfqoSi5WMDE3WG4AFynd-8bKZ7IHZ0nkT5DyvwS4r88F4IeIDsNd88W-xhe3nsrANh4DZOpGsuChvtWGSmrwXfauw",
+     "result": "valid"
+    }
+   ]
+  },
+  {
+   "type": "JsonWebSignature",
+   "source": {
+    "name": "google-wycheproof",
+    "version": "0.3"
+   },
+   "comment": "ps256",
+   "public": {
+    "kty": "RSA",
+    "use": "sig",
+    "alg": "PS256",
+    "n": "orRRoH0KpfluRVZxUTVQUUqKW0YuvvcXCU-h_ugiJOY3-XRtP3yv0xh42AMltu9aFwD2WQO0aUKeidbqyIRQl7WrOTGJ25JRLtincRoSU_rNIPecFegkfz0-QuRuSMmOJUov6XZTE6A-_48X4aApOXofomqNzib0kO2BKZYV2YFMItphBCjgnH2WWFlCZvXAIdD87KCNlFoSvoLeTR7Oa0wDFFtdNJXU7VQR64eNrwX9evw-Ca2g8RJkIvWQl1oZaYFvSGmLy7obTZyuedRg2Pn4Xnl1AF2bwixOWsD3waRdElaaYoB9O5oC5aUw53MGb0U9H1tMLpz3ggKD90K51Q",
+    "e": "AQAB",
+    "kid": "PS256_2048"
+   },
+   "tests": [
+    {
+     "tcId": 275,
+     "comment": "normalPayload",
+     "flags": [],
+     "jws": "eyJhbGciOiJQUzI1NiIsImtpZCI6IlBTMjU2XzIwNDgifQ.4OHi4-Tl5ufo6err7O3u7_Dx8vP09fb3-Pn6-_z9_v8.ALRJAfvHTz-uhHHrv7AvWCmmpMRXkhmY0WG1sLzYKf8gfnYb_wRlNIhwkwotUp3obhDPxPAm4DrDOdEMskuZeJo1nuefLya7Cgj8vaLEBVQEXwOu6x9TdUI0_PkVhEqsDkcKUvyNzx88fVbI19GSxDngl62vuXouJRu8sbUcspdZ043K43Z2LEZBlLjtygeor12g0G_oZO9zD4DWW7lk5BlwzdVhKy_1tBbMYxm-ULffWANmZM7vq7_FFprR-ZOswXlOTbR-KD1DxGNcu5ou6TG8uWiHh4owiagURyEzSLF8T1-JIKgsWL0-X5Ul74MEQrvofrl2BEz_Z78JkW1l1w",
+     "result": "valid"
+    }
+   ]
+  },
+  {
+   "type": "JsonWebSignature",
+   "source": {
+    "name": "google-wycheproof",
+    "version": "0.3"
+   },
+   "comment": "ps384",
+   "public": {
+    "kty": "RSA",
+    "use": "sig",
+    "alg": "PS384",
+    "n": "zab6XKdr_gSS7Ffgo7__cnLcjR4lrR-zOKoFDwLBBOYxM9a1t8SYXruumsA2pbnAMHTWCuyOJbrzkqDEMP8FuI6UiAXT3XRRHYiFJQp7V0IVraAVxVkHZobiU8zJbAgVsSke54fMM2O0932TDrmY18WCskzqnOId6XInkZiYY6J-vICgDeW9L5Iod15aTOsFTVjJvjagVDNpcaE2Qt2VEN1paqJo2zqrIpnV2I-OViQ00UJwlNPfjnLR72m07TTRK6w3UiOyolzyJ_c1-BboXhcjkwR2mmCCFUzRWJn8Hq77abdIo-XtJNODcll94-TionuVHWrH2xgtaAnY_1Ebfw",
+    "e": "AQAB",
+    "kid": "PS384_2048"
+   },
+   "tests": [
+    {
+     "tcId": 323,
+     "comment": "normalPayload",
+     "flags": [],
+     "jws": "eyJhbGciOiJQUzM4NCIsImtpZCI6IlBTMzg0XzIwNDgifQ.4OHi4-Tl5ufo6err7O3u7_Dx8vP09fb3-Pn6-_z9_v8.WogI6hwIbheHqWCcKXm5ZM1yIEwKUw5_e0XUScTWEzkE5A5jnRKxQJjIAe4AoP_pmNNVSfdowCAGt5mdyc7YIZ8aVrhxmR5Qfsh_KEuGj0I0oL7WnVS0OZxCn-DKFGhBkuYxcaQ4_3Tp7Ifn5T34M-NaMwNuB_hNwDHqjOtdxmw7fhPr_W8t0sggDzDqWjCUtW5PIf_UgEJF6j2fEhlOmCSOX2AHk03yQvz2-XeU24qYtVtszV17WAIbgDOqsZKKGemIXP-oHpsilRhjQ5r5reCUqwiK7AIBNkTBssuCONrBd7Qd4IcpxkJWEfN1pCNiY8FliRe_qv9l7mmmFa1fgA",
+     "result": "valid"
+    }
+   ]
+  },
+  {
+   "type": "JsonWebSignature",
+   "source": {
+    "name": "google-wycheproof",
+    "version": "0.3"
+   },
+   "comment": "ps512",
+   "public": {
+    "kty": "RSA",
+    "use": "sig",
+    "alg": "PS512",
+    "n": "wsSoYCNtPJCWoHbWulEH4Pe9geG6kW9zdXJL0rCwtjlWgTcVo0V6sEWLcfs1pFsn-e96w-V53qRd-_0HgZ7WtwIapTNsWEQqrdlsqe6dMkc-nZJ4VitNECWK3mqY-xx8_cOzcW713sWM9zs1nziVmbS1hlqYY1GesAHDJDh9p1VFDbNBMJNg44B8BWW44sRPvV5ujQTQBtfudouOhDYIKpD6DoN_MvRgh6tKDZviiqfaF5TOsBcqf1DtIPbfZB77y_0qrIl3XHYacxAJPGccl3-hiw1uAfsl96QytCxlNZeExokgVxnBz246Zdri2kNMMm3egbtv__vb9t5cFrunSQ",
+    "e": "AQAB",
+    "kid": "PS512_2048"
+   },
+   "tests": [
+    {
+     "tcId": 328,
+     "comment": "normalPayload",
+     "flags": [],
+     "jws": "eyJhbGciOiJQUzUxMiIsImtpZCI6IlBTNTEyXzIwNDgifQ.4OHi4-Tl5ufo6err7O3u7_Dx8vP09fb3-Pn6-_z9_v8.ObZ-CYTj-axV13Z_Q7O-eQq2K0OhqSxtJO1i3W6FPwOXQGyNXYDMTXo9TWv6L93Gqlipq-hteSrbvQqJlg5B7FsRNwwsxK-6We6fP1jYdab37u7N-oJDAxiUuAEYxv0Yhudi5QM1A-UkW6eqfM256MGx7Z9KwerdQrLwYDTavGHEaVesxHrbxd3OO0WTDV0Qs1-obxq1WO4FaFZ7aXCy-WmN01DkhBDO9AsGLhzeYrt9dakjMGVUPyQ_57VoAQ7m3-jItdrLku5gf3WJlKc3wu3gV96bt_g285asXDcdMKHXIUjQpCeNEMEJDRLzykEM9Uk5xVMLO8_AuI-IuY0qWg",
+     "result": "valid"
+    },
+    {
+     "tcId": 331,
+     "comment": "UsingRS256",
+     "flags": [
+      "WrongPrimitive"
+     ],
+     "jws": "eyJhbGciOiJQUzUxMiIsImtpZCI6IlBTNTEyXzIwNDgifQ.MTIzNDAw.nDvxwiTupdoHtkJ8ObX7O_39VwvsfraCy9yMIl48fPlqVbJNcGb4WiCzqTY7HJLCtw1HCkwfHFHEVeyxLlhNZlUJUVZjNrvxjP0yyqBkFo22hQnfAOb0jynFkB8XGKqeic8m1OLJ_YO8ldwX21UdgH1Z0b0fQlJdvJn41GdE_7BW0cGsI5qfmVH68-Tm3rCSLFGmUqr1MCowx_7SCVjjmNJlqnE9zRlY2gavOLty21ciRjl-wCCNu3TGfINW0SjD7O--xQdf1Nipnp6FODWPNr_s1KfzTL0tIvgJFPrxLXq7O0SqN6uiI3fesaiVav3HStKnJKkZqItIdEMFnuejng",
+     "result": "invalid"
+    },
+    {
+     "tcId": 332,
+     "comment": "UsingRS256",
+     "flags": [
+      "WrongPrimitive"
+     ],
+     "jws": "eyJhbGciOiJSUzI1NiIsImtpZCI6IlBTNTEyXzIwNDgifQ.MTIzNDAw.CYgbattOgzMkux7NbnnaNkzOIRHSPpMcuu6rWERmg6sSJoTn2cImMd0B8jQMxqR3xp8aIKrZj0ajWxDqL7TC2mivfiLJocMyb0_LQGn1whXOxkO9OhJWvFjhdXb58oF4b1KjxCm89qwngsbe_EZBQn44JO2igqZv_cu1SdS7hEWzrCG43Zp_aqw4-vhKIFSt08YnGhfv0EJWLN7x5pzFg_oZwLT3aam0PaTaRGAsPs0-IlBFcFxbXoB979GvMSXYj7maBNY_L60B8a78MJp4uy7xXAEMEzVjpGZ8tg8c-MqdZ1W-DU6T8w_bQoCPlDLdmIgRxVqyx5mJbP9iC70sHg",
+     "result": "invalid"
+    },
+    {
+     "tcId": 333,
+     "comment": "UsingRS384",
+     "flags": [
+      "WrongPrimitive"
+     ],
+     "jws": "eyJhbGciOiJQUzUxMiIsImtpZCI6IlBTNTEyXzIwNDgifQ.MTIzNDAw.Th4kpS04ed--frQaD4fK_57mNjcq0JKsJVm7zV_gLB_4APPlZHLjSAOIo0SoVYAhUPDdNgqYD5AOXU8akae0rHrPRIeBx4MK2QiTHt06Pq6eRqg9enOnNwbj24Drm3fmwbAD1vQXDw84pFiwZsPOpYzmjgAOgmbDeyvxtZ3x6WKcv0KopzViy9rSSE5BM7OD32ioiZrwrbLNu5cdhSR5OE8NSV6RA6fKu1pJfvnAc_sgOKm-zU4ciYLf5GkaNT8cv1YC4eLvInufxgf6JweUF0L2reAmD-SQhKLpEahjFqt0VCN7MFBjWi4b--iUmpJLEclXWnxa6_DWr8TgJf4J1w",
+     "result": "invalid"
+    },
+    {
+     "tcId": 334,
+     "comment": "UsingRS384",
+     "flags": [
+      "WrongPrimitive"
+     ],
+     "jws": "eyJhbGciOiJSUzM4NCIsImtpZCI6IlBTNTEyXzIwNDgifQ.MTIzNDAw.MiMy4bJuqxpreYL87NwnhV0U_-grZbsIbxmTsJKpaIFdn9eIh8u5qmb7ILaleHZre88TvBonuEKuQ35uUpKEK13oaSZ0c08WwZRFjjt--AkpNcsQpiAPLLm0Zz4TNWaFQIBr_821KZvfte5PV8pfX-Vxxmob13LKzeP5GTmCEMkSWBIMAh0pctEz0EBVtiQU3dhIujfNLrMq3owDm0t8JuRvsseD7N7PfKSqWaenLZ3tpcmdZn239v4XWs8rpOUIef3abnoCoaG52noFFZpMJNHUGcXklLKnO_7gJd7BtHdmxv7PwLNZrQ2FtjhQmxSosU1HUiDgoeohZnaiXC9SmQ",
+     "result": "invalid"
+    },
+    {
+     "tcId": 335,
+     "comment": "UsingRS512",
+     "flags": [
+      "WrongPrimitive"
+     ],
+     "jws": "eyJhbGciOiJQUzUxMiIsImtpZCI6IlBTNTEyXzIwNDgifQ.MTIzNDAw.C96gPMQf35aiUgQJ2P8IYzp_49tWR7s71lNUR0RigzW6S32P-g73d4ORmdYHZxWrQJwbLjPXVYyliqxTe-vSG2FDn6MoZHL6BnoJnutAf97cAB27IhwurieYLgISxjRhavd7g1oYzZmTUSDi8YYhOD_gRY7s9_S7MY9WwTdCF6JvW2vx5tQlswFC074HM5iYORrK6NvjKHPnWD3hP4XK0HYfqeZ1FvAAMrv0ewByPkPbt8GEZdLbcmKDV7QALjkxIlqhSMe84e4mVwPPYMXt2vS0hcmXpMSKTxFPh6LQ5GTP46873lrLGD4S1GEj-vS8RhiZdHmI_HaFCoGEV6jo8Q",
+     "result": "invalid"
+    },
+    {
+     "tcId": 336,
+     "comment": "UsingRS512",
+     "flags": [
+      "WrongPrimitive"
+     ],
+     "jws": "eyJhbGciOiJSUzUxMiIsImtpZCI6IlBTNTEyXzIwNDgifQ.MTIzNDAw.PpweOn-F9eOrrDB_PCftWh_uY0cvuQk4RIow4AzAWoQ2QPG7Ac1T7KEvKS_qlKO9w9u-iq8Jzx6Ue7y480RSRGdcfQoOOawktBghdCnnR0mtwGiwQsUESIrX977IvRKyKorfxEiKuP6f-UwrBRSLpIvbEBYaG-27lqOjXNHNpwCB4W39U0kHZ1Wwpn31_kERsvQAnPKN8Tl6yCPM5Qi-ZN0EdzEQpv9__88tm2-PSXTcrf8hbLQVdxfCbMhMmGXMwrddcrTfHl10U51IJE7EfbrSHuDgruPFGE4BQpYOpShpQAyz0v82jHFriPgBOI4lH4rYQmVZQlVC6VHBmBATGg",
+     "result": "invalid"
+    },
+    {
+     "tcId": 337,
+     "comment": "UsingPS256",
+     "flags": [
+      "WrongPrimitive"
+     ],
+     "jws": "eyJhbGciOiJQUzUxMiIsImtpZCI6IlBTNTEyXzIwNDgifQ.MTIzNDAw.u7CVLPR-KVNIMXKoFjvJtsC-FrcIf363GRo2swZ7ahSpFRhyl54oUBiFXkh5vduw5iBDzXLhPUMptIIYzNDVqzg5MHt-nHtTry94a9knMGCI57VyGnwGAcwKE9GHxweEv8WYDH-H1CnBFFoFSiwKJoELjZfjJsonRTu_1JhMmHv2sBwZAdyrSGmgh9Ki6Xv7MxvaMaCuuBu4Ku7AKh7M4EVeS_ZX3x7XEM90amTl5RIG0M0QoE5rFQyAY-FiNLbmLlmbJ3ytPz_-O8_nJ47kYBhB-5F5Mpe738vNj0lA2WPjC5lHOcuvZdbivtYlwM9swD7AQZHIY9xzxqQE3xR6GQ",
+     "result": "invalid"
+    },
+    {
+     "tcId": 338,
+     "comment": "UsingPS256",
+     "flags": [
+      "WrongPrimitive"
+     ],
+     "jws": "eyJhbGciOiJQUzI1NiIsImtpZCI6IlBTNTEyXzIwNDgifQ.MTIzNDAw.Yk1k6riF89zxONuvKXxQRim5ST7jwcy3HM-aHTK5oFl7cgJdBmneItg8Zj7tf_YV7GYdXCILryPFDQsvulEnritHx8bcRYxkMMb6rHnDJonQP5QWzi4MZIsp2gPb-B5fvUjATZhRq9VkBiLySlOg_ovuhegnmBGjARxq8oEt94-x_bX3anIzwUFyhpGJzx-9a_SIlNMbQjs2ITq4YWVbVjwT4FoVCpe6SSGBmiUi_LMx9k7jZw9KbvL2QfJLTzvRumWw97qLFa5JTdWcm1NleZAttBx5CB-7_ch1cFanr5o659FFijtNqiYAoQuNx5lR0FYEf6u8K_VHpjnj9UuNuw",
+     "result": "invalid"
+    },
+    {
+     "tcId": 339,
+     "comment": "UsingPS384",
+     "flags": [
+      "WrongPrimitive"
+     ],
+     "jws": "eyJhbGciOiJQUzUxMiIsImtpZCI6IlBTNTEyXzIwNDgifQ.MTIzNDAw.EPioyLAZwtfRLBaQXafvZHfzzx7x8gjr57nNnMNRYG5EqfYPawLQoT8bA4jJJGTXIuYyv7r68iVUSnWcWm0AprmVs8dNWtNBN2Z_-Gizawqf5kI0wcVlJVjccem0yyP3alqYUKQhuMsyCxfK2HKi564rTUt_LnCIVHkPlJ9_muoCeuWzeo7i_laIZh6TnnsV1Ijd8E2qP69NaYeZNYXmLVrGivzgXiCDhl4WXZY5nX0VNKE3ToQSIenpQ4hA55e8LtGsr_35utxxesv1bfI3xwcw6Ycr6fvPnWzGkSqwccDgH43VGg4uTad1bsAXcIvAIK0BfRbTZocEYLRyrRpp5Q",
+     "result": "invalid"
+    },
+    {
+     "tcId": 340,
+     "comment": "UsingPS384",
+     "flags": [
+      "WrongPrimitive"
+     ],
+     "jws": "eyJhbGciOiJQUzM4NCIsImtpZCI6IlBTNTEyXzIwNDgifQ.MTIzNDAw.rOE2cjXHEG4KCKarTlkjQwMb1t2lI7PYdTtYewZsn-C_BE67D-ZVRzUoRt4sgArGFBvS1cxp56nqNW624rHtBDjRI-O58m0WmQN8NeHdd52M5Bf2LdV60DemdfClslo7A3b2SJk5y5Of7ANbM9nYIBuTS2AKC-zoY9cVVk02E_Ds-84svsiwXQ7dXORRzhnkJYLKaW-zhTxnfoQgNNO8tMIOMFjqltbXHw5jpkHji-8-RoZ3_g_xDiQMWBza62cakvgxZW6PiI38Bsx1OSJIg78efZ3_HECo0bMgihEEOvGpS9pPAABpmmhYYB1esY2KTGBDXX0NH7oZPKWBMerAww",
+     "result": "invalid"
+    },
+    {
+     "tcId": 341,
+     "comment": "algIsNone",
+     "flags": [
+      "AlgIsNone"
+     ],
+     "jws": "eyJhbGciOiJub25lIn0.MTIzNDAw.",
+     "result": "invalid"
+    },
+    {
+     "tcId": 342,
+     "comment": "algIsNone",
+     "flags": [
+      "AlgIsNone"
+     ],
+     "jws": "eyJhbGciOiJOT05FIn0.MTIzNDAw.",
+     "result": "invalid"
+    },
+    {
+     "tcId": 343,
+     "comment": "algIsNone",
+     "flags": [
+      "AlgIsNone"
+     ],
+     "jws": "eyJhbGciOiJub25lIiwia2lkIjoibm9uZSJ9.MTIzNDAw.",
+     "result": "invalid"
+    },
+    {
+     "tcId": 344,
+     "comment": "algIsNone",
+     "flags": [
+      "AlgIsNone"
+     ],
+     "jws": "eyJhbGciOiJub25lIiwia2lkIjoiUFM1MTJfMjA0OCJ9.MTIzNDAw.",
+     "result": "invalid"
+    }
+   ]
+  },
+  {
+   "type": "JsonWebSignature",
+   "source": {
+    "name": "google-wycheproof",
+    "version": "0.3"
+   },
+   "comment": "rfc7520WithKeyOps",
+   "public": {
+    "kty": "RSA",
+    "alg": "RS256",
+    "kid": "bilbo.baggins@hobbiton.example",
+    "key_ops": [
+     "verify"
+    ],
+    "n": "n4EPtAOCc9AlkeQHPzHStgAbgs7bTZLwUBZdR8_KuKPEHLd4rHVTeT-O-XV2jRojdNhxJWTDvNd7nqQ0VEiZQHz_AJmSCpMaJMRBSFKrKb2wqVwGU_NsYOYL-QtiWN2lbzcEe6XC0dApr5ydQLrHqkHHig3RBordaZ6Aj-oBHqFEHYpPe7Tpe-OfVfHd1E6cS6M1FZcD1NNLYD5lFHpPI9bTwJlsde3uhGqC0ZCuEHg8lhzwOHrtIQbS0FVbb9k3-tVTU4fg_3L_vniUFAKwuCLqKnS2BYwdq_mzSnbLY7h_qixoR7jig3__kRhuaxwUkRz5iaiQkqgc5gHdrNP5zw",
+    "e": "AQAB"
+   },
+   "tests": [
+    {
+     "tcId": 349,
+     "comment": "Figure13",
+     "flags": [],
+     "jws": "eyJhbGciOiJSUzI1NiIsImtpZCI6ImJpbGJvLmJhZ2dpbnNAaG9iYml0b24uZXhhbXBsZSJ9.SXTigJlzIGEgZGFuZ2Vyb3VzIGJ1c2luZXNzLCBGcm9kbywgZ29pbmcgb3V0IHlvdXIgZG9vci4gWW91IHN0ZXAgb250byB0aGUgcm9hZCwgYW5kIGlmIHlvdSBkb24ndCBrZWVwIHlvdXIgZmVldCwgdGhlcmXigJlzIG5vIGtub3dpbmcgd2hlcmUgeW91IG1pZ2h0IGJlIHN3ZXB0IG9mZiB0by4.MRjdkly7_-oTPTS3AXP41iQIGKa80A0ZmTuV5MEaHoxnW2e5CZ5NlKtainoFmKZopdHM1O2U4mwzJdQx996ivp83xuglII7PNDi84wnB-BDkoBwA78185hX-Es4JIwmDLJK3lfWRa-XtL0RnltuYv746iYTh_qHRD68BNt1uSNCrUCTJDt5aAE6x8wW1Kt9eRo4QPocSadnHXFxnt8Is9UzpERV0ePPQdLuW3IS_de3xyIrDaLGdjluPxUAhb6L2aXic1U12podGU0KLUQSE_oI-ZnmKJ3F4uOZDnd6QZWJushZ41Axf_fcIe8u9ipH84ogoree7vjbU5y18kDquDg",
+     "result": "valid"
+    }
+   ]
+  },
+  {
+   "type": "JsonWebSignature",
+   "source": {
+    "name": "google-wycheproof",
+    "version": "0.3"
+   },
+   "comment": "rsa_encryption",
+   "public": {
+    "use": "enc",
+    "n": "kqGboBfAWttWPCA-0cGRgsY6SaYoIARt0B_PkaEcIq9HPYNdu9n6UuWHuuTHrjF_ZoQW97r5HaAorNvrMEGTGdxCHZdEtkHvNVVmrtxTBLiQCbCozXhFoIrVcr3qUBrdGnNn_M3jJi7Wg7p_-x62nS5gNG875oyheRkutHsQXikFZwsN3q_TsPNOVlCiHy8mxzaFTUQGm-X8UYexFyAivlDSjgDJLAZSWfxd7k9Gxuwa3AUfQqQcVcegmgKGCaErQ3qQbh1x7WB6iopE3_-GZ8HMAVtR9AmrVscqYsnjhaCehfAI0iKKs8zXr8tISc0ORbaalrkk03H1ZrsEnDKEWQ",
+    "e": "AQAB",
+    "kid": "kid-rsa-sign",
+    "kty": "RSA"
+   },
+   "tests": [
+    {
+     "tcId": 353,
+     "comment": "rejectWrongUse",
+     "jws": "eyJhbGciOiJSUzI1NiIsImtpZCI6ImtpZC1yc2Etc2lnbiJ9.Zm9v.HUwxI1-cZrZgcuOgBQ7G7NE-GrqK79l6GV1KT4DKXnSMFwC8pfZCzE7pmLE7mYpLCIvzC87yuOjuhT0uW5oe6aaAEtR978cm-q8dfly45flqMrd_ifhi9GCsMlyi8dpQ42Ou1etZljFZuWjfyk8CN1c5DaHRwhqjScAPIFp6xmzKIRUJ_xdQfUSfSlujLaixtScU518EoNP4oo1v7E8RAz6ZO4g2N4Xqs8OvSxYydcoTEg42QnLHe9JnXgI37Q5gSwinwaPsG3Ry56UYiLoL8mCUa74S51y02VsIgVmmGWgaXjM-i_lCiKQDBiBnvWlka4XhVuvd6ZWibM9cbCPtPg",
+     "result": "invalid",
+     "flags": []
+    }
+   ]
+  },
+  {
+   "type": "JsonWebSignature",
+   "source": {
+    "name": "google-wycheproof",
+    "version": "0.3"
+   },
+   "comment": "ec_key_for_encryption",
+   "public": {
+    "use": "enc",
+    "x": "04N0xi21hshyvBp7I167sbE_bXqyqkAPfefdklMO7wY",
+    "y": "UI8exy-C06a7DUnjIdENkxeFtHM4-l_41LqEw9nVgmw",
+    "crv": "P-256",
+    "kid": "kid-ec-sign",
+    "kty": "EC"
+   },
+   "tests": [
+    {
+     "tcId": 354,
+     "comment": "rejectWrongUse",
+     "jws": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImtpZC1lYy1zaWduIn0.Zm9v.5cA0OHyMP7ezamUd5c9kV-FrGxdx4hbGXOdplQkutrqWrte5P-pAvsE3Ve6xSyU3YDQwUHjVVOtvcrEbbnZ8yA",
+     "result": "invalid",
+     "flags": []
+    }
+   ]
+  },
+  {
+   "type": "JsonWebSignature",
+   "source": {
+    "name": "google-wycheproof",
+    "version": "0.3"
+   },
+   "comment": "rsa_encryption",
+   "public": {
+    "key_ops": [
+     "encrypt"
+    ],
+    "n": "kqGboBfAWttWPCA-0cGRgsY6SaYoIARt0B_PkaEcIq9HPYNdu9n6UuWHuuTHrjF_ZoQW97r5HaAorNvrMEGTGdxCHZdEtkHvNVVmrtxTBLiQCbCozXhFoIrVcr3qUBrdGnNn_M3jJi7Wg7p_-x62nS5gNG875oyheRkutHsQXikFZwsN3q_TsPNOVlCiHy8mxzaFTUQGm-X8UYexFyAivlDSjgDJLAZSWfxd7k9Gxuwa3AUfQqQcVcegmgKGCaErQ3qQbh1x7WB6iopE3_-GZ8HMAVtR9AmrVscqYsnjhaCehfAI0iKKs8zXr8tISc0ORbaalrkk03H1ZrsEnDKEWQ",
+    "e": "AQAB",
+    "kid": "kid-rsa-sign",
+    "kty": "RSA"
+   },
+   "tests": [
+    {
+     "tcId": 355,
+     "comment": "rejectWrongKeyOps",
+     "jws": "eyJhbGciOiJSUzI1NiIsImtpZCI6ImtpZC1yc2Etc2lnbiJ9.Zm9v.HUwxI1-cZrZgcuOgBQ7G7NE-GrqK79l6GV1KT4DKXnSMFwC8pfZCzE7pmLE7mYpLCIvzC87yuOjuhT0uW5oe6aaAEtR978cm-q8dfly45flqMrd_ifhi9GCsMlyi8dpQ42Ou1etZljFZuWjfyk8CN1c5DaHRwhqjScAPIFp6xmzKIRUJ_xdQfUSfSlujLaixtScU518EoNP4oo1v7E8RAz6ZO4g2N4Xqs8OvSxYydcoTEg42QnLHe9JnXgI37Q5gSwinwaPsG3Ry56UYiLoL8mCUa74S51y02VsIgVmmGWgaXjM-i_lCiKQDBiBnvWlka4XhVuvd6ZWibM9cbCPtPg",
+     "result": "invalid",
+     "flags": []
+    }
+   ]
+  },
+  {
+   "type": "JsonWebSignature",
+   "source": {
+    "name": "google-wycheproof",
+    "version": "0.3"
+   },
+   "comment": "ec_key_for_encryption",
+   "public": {
+    "key_ops": [
+     "encrypt"
+    ],
+    "x": "04N0xi21hshyvBp7I167sbE_bXqyqkAPfefdklMO7wY",
+    "y": "UI8exy-C06a7DUnjIdENkxeFtHM4-l_41LqEw9nVgmw",
+    "crv": "P-256",
+    "kid": "kid-ec-sign",
+    "kty": "EC"
+   },
+   "tests": [
+    {
+     "tcId": 356,
+     "comment": "rejectWrongKeyOps",
+     "jws": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImtpZC1lYy1zaWduIn0.Zm9v.5cA0OHyMP7ezamUd5c9kV-FrGxdx4hbGXOdplQkutrqWrte5P-pAvsE3Ve6xSyU3YDQwUHjVVOtvcrEbbnZ8yA",
+     "result": "invalid",
+     "flags": []
+    }
+   ]
+  },
+  {
+   "type": "JsonWebSignature",
+   "source": {
+    "name": "google-wycheproof",
+    "version": "0.3"
+   },
+   "comment": "SpecialCaseEs256",
+   "public": {
+    "alg": "ES256",
+    "use": "sig",
+    "x": "04N0xi21hshyvBp7I167sbE_bXqyqkAPfefdklMO7wY",
+    "y": "UI8exy-C06a7DUnjIdENkxeFtHM4-l_41LqEw9nVgmw",
+    "crv": "P-256",
+    "kid": "kid-ec-sign",
+    "kty": "EC"
+   },
+   "tests": [
+    {
+     "tcId": 378,
+     "comment": "valid",
+     "jws": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImtpZC1lYy1zaWduIn0.Zm9v.5cA0OHyMP7ezamUd5c9kV-FrGxdx4hbGXOdplQkutrppUShFwBW_Qj7IqhFOtNrIXLLKXS5CSZmERxmnjeyoiQ",
+     "result": "valid",
+     "flags": []
+    },
+    {
+     "tcId": 379,
+     "comment": "SignatureTooLong",
+     "jws": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImtpZC1lYy1zaWduIn0.Zm9v.AOXANDh8jD-3s2plHeXPZFfhaxsXceIWxlznaZUJLra6AJau17k_6kC-wTdV7rFLJTdgNDBQeNVU629ysRtudnzI",
+     "result": "invalid",
+     "flags": []
+    },
+    {
+     "tcId": 380,
+     "comment": "TrailingZeros",
+     "jws": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImtpZC1lYy1zaWduIn0.Zm9v.5cA0OHyMP7ezamUd5c9kV-FrGxdx4hbGXOdplQkutroAlq7XuT_qQL7BN1XusUslN2A0MFB41VTrb3KxG252fMgA",
+     "result": "invalid",
+     "flags": []
+    },
+    {
+     "tcId": 386,
+     "comment": "rIsZero_sIsZero",
+     "jws": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImtpZC1lYy1zaWduIn0.Zm9v.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "result": "invalid",
+     "flags": []
+    },
+    {
+     "tcId": 401,
+     "comment": "rIsN_sIsN",
+     "jws": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImtpZC1lYy1zaWduIn0.Zm9v._____wAAAAD__________7zm-q2nF56E87nKwvxjJVH_____AAAAAP__________vOb6racXnoTzucrC_GMlUQ",
+     "result": "invalid",
+     "flags": []
+    }
+   ]
+  }
+ ]
+}

@@ -1,0 +1,4 @@
+egress:
+  ca_file: /etc/o2router/trust/org-ca.pem
+  proxy_url: https://proxy.example.com:8443
+  proxy_bypass: [login.internal.example.com, .svc.cluster.local]

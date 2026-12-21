@@ -1,0 +1,29 @@
+# Configuration and secrets managed outside the chart, with workload identity
+# on the service account.
+serviceAccount:
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/o2router
+gateway:
+  existingConfigMap:
+    name: o2router-config
+    configJson: true
+  envFrom:
+    - secretRef:
+        name: o2router-secrets
+  env:
+    - name: TLS_CA_FILE
+      value: /etc/o2router-ca/ca.pem
+  extraVolumes:
+    - name: o2router-ca
+      configMap:
+        name: o2router-ca
+  extraVolumeMounts:
+    - name: o2router-ca
+      mountPath: /etc/o2router-ca
+      readOnly: true
+dashboard:
+  enabled: true
+  existingConfigMap: o2router-ui-config
+  envFrom:
+    - secretRef:
+        name: o2router-dashboard-secrets
