@@ -235,9 +235,9 @@ The tagger above implements `plugin.PolicyCompiler`, so its `environment` can ch
 - `PolicyFields` lists the top-level keys that can change. Any other change to the section rejects the reload, and `enabled` cannot be listed. Never list a key that can hold a credential, because the private status endpoint shows a hash of these values.
 - `CompilePolicy` receives only the listed keys, validates them and returns an immutable value. It must not change the plugin, because the gateway discards the result if any other section is invalid.
 
-`plugin.PolicyFrom(ctx, p, p.env)` returns the value for the request's own revision, or the startup value when live policy is off. It works in every hook, and a request keeps its revision until its response ends, so both hooks of the tagger always agree. Each turn on an open WebSocket takes the revision active when it starts.
+`plugin.PolicyFrom(ctx, p, p.env)` returns the value for the request's own revision, or the startup value when live policy is off. It works in every hook, and a request keeps its revision until its response ends, so both hooks of the tagger always agree. Each turn on an open WebSocket, and each step that sets up a Realtime or Live session, takes the revision active when it starts.
 
-Ask for the exact type `CompilePolicy` returns. `PolicyFrom` panics on any other type instead of quietly using the startup value.
+Ask for the exact type `CompilePolicy` returns. `PolicyFrom` panics on any other type instead of quietly using the startup value. The engine does not recover panics in every MCP hook, so [test a reload](#testing) before you ship.
 
 If you attach the plugin with `WithPlugin`, the configuration you pass to `gateway.WithPolicyProvider` still needs its section with `enabled: true`.
 

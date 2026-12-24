@@ -91,7 +91,7 @@ func (p *policyReload) addCompiler(bp schemas.BasePlugin) error {
 	switch impl := bp.(type) {
 	case plugin.PolicyCompiler:
 		section = impl.PolicySection()
-		c = sectionCompiler{key: livepolicy.SectionKey(section), compile: impl.CompilePolicy, external: true, fields: impl.PolicyFields()}
+		c = sectionCompiler{key: livepolicy.SectionKey(section), compile: impl.CompilePolicy, external: true, fields: slices.Clone(impl.PolicyFields())}
 		// The switch must stay in the restart-only hash. Otherwise a reload that
 		// turns the section off would drop its policy while the plugin still runs.
 		if section == "" || slices.Contains(c.fields, "enabled") {

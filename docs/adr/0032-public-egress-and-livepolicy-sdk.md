@@ -30,7 +30,7 @@ All new API is in `plugin`, which stays off Bifrost transports and framework.
 - `plugin.PolicyCompiler` is an optional interface on the plugin, so it works the same through a `Factory` and `WithPlugin`. It names the config section, lists the top-level fields that may change, and compiles them.
 - `ReloadPolicy` compiles external and built-in sections into one snapshot and publishes only when all of them succeed. Startup runs the same path, so an invalid policy stops `New`.
 - `plugin.PolicyFrom` returns the policy pinned to the request. It takes the plugin itself rather than a section name, so a typo cannot silently select the startup policy.
-- With live policy on, the gateway registers `o2router.policy` ahead of every other plugin. It copies the request's pin onto transport hook contexts, and pins the active revision for a WebSocket turn when the turn starts. Its response hooks do nothing.
+- With live policy on, the gateway registers `o2router.policy` ahead of every other plugin. It copies the request's pin onto transport hook contexts, and pins the active revision on a context that Bifrost builds without the request's values. Its response hooks do nothing.
 
 ## Invariants
 
@@ -41,7 +41,7 @@ All new API is in `plugin`, which stays off Bifrost transports and framework.
 - Snapshot keys of external sections have their own prefix. A section named `edge` cannot replace the public listener's address policy.
 - Two plugins cannot claim one section.
 - A compiler that panics, or returns nil or a nil pointer, rejects the revision. A nil slice or map is a valid empty policy.
-- `PolicyFrom` panics when the compiled type differs from the requested type. Falling back would keep enforcing the startup policy after a reload that reported success. The gateway cannot know the requested type, so the check runs on the first read and not at publication. Bifrost recovers the panic: the request fails in a request hook, and the rest of the hook is skipped in `PostLLMHook`.
+- `PolicyFrom` panics when the compiled type differs from the requested type. Falling back would keep enforcing the startup policy after a reload that reported success. The gateway cannot know the requested type, so the check runs on the first read and not at publication. Bifrost recovers a panic in HTTP, LLM and WebSocket hooks: the request fails, or the rest of a `PostLLMHook` is skipped. It does not recover one in the goroutines of parallel MCP tool calls or of MCP event streams, where the panic ends the process. Plugin authors therefore need to test a reload through the gateway.
 - `mcpguard` keeps its own address and host lists for tenant-supplied URLs. `WithEgress` cannot widen them.
 - `NewHTTPClient` is for endpoints that the operator or the plugin chooses. For a caller-supplied URL a plugin first clears `AllowPrivate`, `AllowCIDRs` and `ProxyURL`. A proxy resolves the name again, so the address the gateway checked is not necessarily the one dialed.
 - Egress options guide trusted compiled-in code. They are not a sandbox: a plugin can still open its own sockets.
@@ -68,6 +68,8 @@ All new API is in `plugin`, which stays off Bifrost transports and framework.
 ## Consequences
 
 The change is backwards compatible. A gateway without a policy provider behaves as before, and built-in sections keep their keys and hashes. With live policy on, WebSocket turns now follow reloads for built-in plugins too.
+
+Bifrost builds separate contexts for each WebSocket turn and for the setup steps of Realtime and Live sessions, and carries no pin into them. Each one takes the revision active when it starts, so a reload in the middle of session setup can give two steps different revisions. Every step enforces a complete revision that is at least as new as the one before it. Carrying the pin over would also freeze the policy of an open socket.
 
 `PolicyFrom` returns the startup policy only on a context that belongs to no request, such as background work, or when live policy is off.
 

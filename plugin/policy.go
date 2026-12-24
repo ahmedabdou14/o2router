@@ -29,11 +29,13 @@ type PolicyCompiler interface {
 
 // PolicyFrom returns the policy c compiled for the revision pinned to this
 // request, or startup when ctx carries no revision, as when live policy is off.
-// Every hook of a request sees the same revision. A WebSocket turn counts as a
-// request.
+// Every hook of a request sees the same revision. Each WebSocket turn, and each
+// step that sets up a Realtime or Live session, takes the revision active when
+// it starts.
 //
 // It panics if CompilePolicy returned a type other than T, because falling back
-// would keep enforcing the startup policy after a successful reload.
+// would keep enforcing the startup policy after a successful reload. Bifrost does
+// not recover panics in every MCP hook, so test the plugin through the gateway.
 func PolicyFrom[T any](ctx context.Context, c PolicyCompiler, startup T) T {
 	section := c.PolicySection()
 	compiled, ok := livepolicy.From(ctx).Lookup(livepolicy.SectionKey(section))

@@ -16,7 +16,8 @@ import (
 	"github.com/ahmedabdou14/o2router/plugin"
 )
 
-// EgressConfig is the o2router.yaml egress section.
+// EgressConfig is the o2router.yaml egress section: CAFile, ProxyURL and
+// ProxyBypass, with the meaning they have in plugin.EgressOptions.
 type EgressConfig = egress.Config
 
 // FileConfig is the declarative o2router.yaml schema. When no o2router.yaml is

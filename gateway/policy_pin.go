@@ -36,8 +36,9 @@ func (p policyPin) pinTransport(ctx *schemas.BifrostContext) {
 	ctx.SetValue(livepolicy.Key, s)
 }
 
-// pinTurn covers WebSocket turns, which Bifrost starts without the values of the
-// upgrade request. Each turn runs under the revision active when it starts.
+// pinTurn covers contexts that Bifrost builds without the values of the HTTP
+// request: WebSocket turns, and the setup steps of Realtime and Live sessions.
+// Each one runs under the revision active when it starts.
 func (p policyPin) pinTurn(ctx *schemas.BifrostContext) {
 	if livepolicy.From(ctx) == nil {
 		ctx.SetValue(livepolicy.Key, p.active.Current())

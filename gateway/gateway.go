@@ -257,7 +257,10 @@ func (o *options) initDependencies() error {
 }
 
 func newGateway(o options) (*Gateway, error) {
-	names := make(map[string]bool, len(o.plugins))
+	names := make(map[string]bool, len(o.plugins)+1)
+	if o.policy != nil {
+		names[policyPin{}.GetName()] = true
+	}
 	for _, entry := range o.plugins {
 		name := entry.plugin.GetName()
 		if names[name] {

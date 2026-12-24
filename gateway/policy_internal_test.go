@@ -199,6 +199,7 @@ func TestExternalPolicyDeclaration(t *testing.T) {
 		{"no reloadable fields", false, nil},
 		{"a section of another external plugin", true, &externalPlugin{"acme.twin", "rules", nil, compileRule}},
 		{"a section of a built-in plugin", true, &externalPlugin{"acme.limits", "limits", nil, compileRule}},
+		{"the name of the gateway's own policy hook", true, &externalPlugin{"o2router.policy", "other", nil, compileRule}},
 		{"no section name", true, &externalPlugin{"acme.unnamed", "", nil, compileRule}},
 		{"a reloadable switch", true, &externalPlugin{"acme.switch", "switch", []string{"enabled"}, compileRule}},
 	} {
