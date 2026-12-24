@@ -677,7 +677,7 @@ func newLocalEchoMCPServer() http.Handler {
 	return mcpserver.NewStreamableHTTPServer(mcpSrv)
 }
 
-func newSplitBootMCPGateway(t *testing.T, clientID, clientName, upstreamURL string, plug schemas.BasePlugin) (*Gateway, context.Context) {
+func newSplitBootMCPGateway(t *testing.T, clientID, clientName, upstreamURL string, plug schemas.BasePlugin) (*Gateway, context.Context, func()) {
 	t.Helper()
 
 	appDir := t.TempDir()
@@ -751,7 +751,25 @@ func newSplitBootMCPGateway(t *testing.T, clientID, clientName, upstreamURL stri
 	if err != nil {
 		t.Fatalf("bootstrapServer: %v", err)
 	}
-	return g, ctx
+	var refreshWorkerStarted chan struct{}
+	if g.srv != nil && g.srv.Config != nil && g.srv.Config.OAuthTokenRefreshWorker != nil {
+		refreshWorkerStarted = make(chan struct{})
+		var once sync.Once
+		g.srv.Config.OAuthTokenRefreshWorker.SetShouldRefreshGate(func(context.Context) bool {
+			once.Do(func() { close(refreshWorkerStarted) })
+			return false
+		})
+	}
+	waitRefreshWorker := func() {
+		if refreshWorkerStarted == nil || t.Failed() {
+			return
+		}
+		select {
+		case <-refreshWorkerStarted:
+		case <-time.After(5 * time.Second):
+		}
+	}
+	return g, ctx, waitRefreshWorker
 }
 
 func execTestEchoTool(ctx context.Context, g *Gateway, toolName, msg string) (*schemas.ChatMessage, *schemas.BifrostError) {
@@ -798,7 +816,7 @@ func TestBootHangingClientDeleteAndRecreateSameName(t *testing.T) {
 	}))
 	t.Cleanup(workingUpstream.Close)
 
-	g, ctx := newSplitBootMCPGateway(t, "hang-old", "hang", hangingUpstream.URL, headerMarkerConnectionPlugin{})
+	g, ctx, _ := newSplitBootMCPGateway(t, "hang-old", "hang", hangingUpstream.URL, headerMarkerConnectionPlugin{})
 	select {
 	case <-dialEntered:
 	case <-time.After(5 * time.Second):
@@ -907,7 +925,8 @@ func TestBootHangingClientClusterDisableThenReenable(t *testing.T) {
 		upstream.Close()
 	})
 
-	g, ctx := newSplitBootMCPGateway(t, "dis-id", "dis", upstream.URL, headerMarkerConnectionPlugin{})
+	g, ctx, waitRefreshWorker := newSplitBootMCPGateway(t, "dis-id", "dis", upstream.URL, headerMarkerConnectionPlugin{})
+	defer waitRefreshWorker()
 	select {
 	case <-dialEntered:
 	case <-time.After(5 * time.Second):
@@ -978,8 +997,14 @@ func TestBootHangingClientClusterDisableThenReenable(t *testing.T) {
 func TestBootUnclosedClientRenameStaysGatedUntilClosed(t *testing.T) {
 	var leakedCalls atomic.Int32
 	var relayedCalls atomic.Int32
+	releaseBoot := make(chan struct{})
 	streamable := newLocalEchoMCPServer()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-releaseBoot:
+		case <-r.Context().Done():
+			return
+		}
 		if r.Method == http.MethodPost && r.Body != nil {
 			body, _ := io.ReadAll(r.Body)
 			r.Body = io.NopCloser(bytes.NewReader(body))
@@ -996,9 +1021,18 @@ func TestBootUnclosedClientRenameStaysGatedUntilClosed(t *testing.T) {
 		}
 		streamable.ServeHTTP(w, r)
 	}))
-	t.Cleanup(upstream.Close)
+	t.Cleanup(func() {
+		select {
+		case <-releaseBoot:
+		default:
+			close(releaseBoot)
+		}
+		upstream.Close()
+	})
 
-	g, ctx := newSplitBootMCPGateway(t, "ren-id", "ren", upstream.URL, headerMarkerConnectionPlugin{})
+	g, ctx, waitRefreshWorker := newSplitBootMCPGateway(t, "ren-id", "ren", upstream.URL, headerMarkerConnectionPlugin{})
+	close(releaseBoot)
+	defer waitRefreshWorker()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		if st, found := g.mcpClientState("ren-id"); found && st == schemas.MCPConnectionStateHealthy {
@@ -1073,11 +1107,28 @@ func (shortCircuitConnectPlugin) PostMCPConnectionHook(
 }
 
 func TestBootConnectSuccessShortCircuitOpensGate(t *testing.T) {
+	releaseBoot := make(chan struct{})
 	streamable := newLocalEchoMCPServer()
-	upstream := httptest.NewServer(streamable)
-	t.Cleanup(upstream.Close)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-releaseBoot:
+		case <-r.Context().Done():
+			return
+		}
+		streamable.ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() {
+		select {
+		case <-releaseBoot:
+		default:
+			close(releaseBoot)
+		}
+		upstream.Close()
+	})
 
-	g, ctx := newSplitBootMCPGateway(t, "sc-id", "sc", upstream.URL, shortCircuitConnectPlugin{})
+	g, ctx, waitRefreshWorker := newSplitBootMCPGateway(t, "sc-id", "sc", upstream.URL, shortCircuitConnectPlugin{})
+	close(releaseBoot)
+	defer waitRefreshWorker()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		if st, found := g.mcpClientState("sc-id"); found && st == schemas.MCPConnectionStateHealthy {

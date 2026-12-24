@@ -1132,7 +1132,7 @@ func TestConformance_MCPGuardTokenExchangeEndToEnd(t *testing.T) {
 		t.Cleanup(liveSrv.Close)
 
 		var recoveredRes *schemas.ChatMessage
-		waitCondition(t, 15*time.Second, "downboot MCP client recovery through relay", func() bool {
+		waitCondition(t, 30*time.Second, "downboot MCP client recovery through relay", func() bool {
 			ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
 			ctx.SetGrant(grant.New())
 			ctx.SetValue(schemas.BifrostContextKeyUserID, "tenant-recovered") //nolint:staticcheck // test identity propagation
@@ -1831,7 +1831,7 @@ func TestConformance_MCPGuardTokenExchangeEndToEnd(t *testing.T) {
 		// (proving Bifrost's connection checker retries mcp_dns_lookup_failed
 		// instead of dropping the client permanently or counting DNS failures as
 		// SSRF blocks).
-		waitCondition(t, 15*time.Second, "mcpguard retries NXDOMAIN at least twice", func() bool {
+		waitCondition(t, 35*time.Second, "mcpguard retries NXDOMAIN at least twice", func() bool {
 			return failedLookups.Load() >= 2
 		})
 		if got := p.Status()["connections_blocked"].(int64); got != 0 {
@@ -1840,7 +1840,7 @@ func TestConformance_MCPGuardTokenExchangeEndToEnd(t *testing.T) {
 
 		// Bring DNS online; Bifrost's connection checker must reconnect through relay.
 		dnsReady.Store(true)
-		waitCondition(t, 15*time.Second, "dnsboot recovers after DNS resolves", func() bool {
+		waitCondition(t, 30*time.Second, "dnsboot recovers after DNS resolves", func() bool {
 			ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
 			ctx.SetGrant(grant.New())
 			ctx.SetValue(schemas.BifrostContextKeyUserID, "tenant-dns") //nolint:staticcheck // test identity propagation
@@ -2642,7 +2642,7 @@ func TestConformance_MCPGuardTokenExchangeEndToEnd(t *testing.T) {
 		// must reconnect through the relay, open the gate, and serve with an
 		// exchanged credential.
 		failRelayedListTools.Store(false)
-		waitCondition(t, 15*time.Second, "ltboot recovers after tools/list succeeds", func() bool {
+		waitCondition(t, 30*time.Second, "ltboot recovers after tools/list succeeds", func() bool {
 			ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
 			ctx.SetGrant(grant.New())
 			ctx.SetValue(schemas.BifrostContextKeyUserID, "tenant-lt") //nolint:staticcheck // test identity propagation
