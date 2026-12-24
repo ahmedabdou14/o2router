@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 
@@ -49,9 +51,10 @@ type policyReload struct {
 type sectionCompiler struct {
 	key     string
 	compile func(context.Context, any) (any, error)
-	// fields is set for a plugin.PolicyCompiler, whose input keeps its env.*
-	// references for Deps.DecodeSection. Nil means a built-in plugin.
-	fields []string
+	// external marks a plugin.PolicyCompiler. It lists its own fields, and its
+	// input keeps env.* references for Deps.DecodeSection to resolve.
+	external bool
+	fields   []string
 }
 
 func newPolicyReload(src *policySource, entries []pluginEntry) (*policyReload, error) {
@@ -88,7 +91,12 @@ func (p *policyReload) addCompiler(bp schemas.BasePlugin) error {
 	switch impl := bp.(type) {
 	case plugin.PolicyCompiler:
 		section = impl.PolicySection()
-		c = sectionCompiler{livepolicy.SectionKey(section), impl.CompilePolicy, append([]string{}, impl.PolicyFields()...)}
+		c = sectionCompiler{key: livepolicy.SectionKey(section), compile: impl.CompilePolicy, external: true, fields: impl.PolicyFields()}
+		// The switch must stay in the restart-only hash. Otherwise a reload that
+		// turns the section off would drop its policy while the plugin still runs.
+		if section == "" || slices.Contains(c.fields, "enabled") {
+			return fmt.Errorf("o2router: plugin %q: a policy section needs a name and cannot reload \"enabled\"", bp.GetName())
+		}
 	case livepolicy.Compiler:
 		name, builtin := strings.CutPrefix(bp.GetName(), "o2router.")
 		if !builtin {
@@ -207,7 +215,7 @@ func (p *policyReload) compilePlugins(ctx context.Context, rawPlugins, parts, in
 // restart-only ones, and returns the compiled policy with its fingerprint input.
 func (c sectionCompiler) compileSection(ctx context.Context, name string, section map[string]any) (any, json.RawMessage, error) {
 	var raw any
-	if c.fields != nil {
+	if c.external {
 		raw = takeFields(section, c.fields)
 	} else {
 		raw = splitPolicy(name, section)
@@ -222,17 +230,30 @@ func (c sectionCompiler) compileSection(ctx context.Context, name string, sectio
 	if err != nil {
 		return nil, nil, err
 	}
-	if c.fields == nil {
+	if !c.external {
 		raw = resolved
 	}
-	part, err := c.compile(ctx, raw)
+	part, err := c.safeCompile(ctx, raw)
 	if err != nil {
 		return nil, nil, err
 	}
-	if part == nil {
+	// A nil slice or map is an empty policy, but a nil pointer is a mistake that
+	// PolicyFrom would hand to every request.
+	if v := reflect.ValueOf(part); part == nil || v.Kind() == reflect.Pointer && v.IsNil() {
 		return nil, nil, errors.New("compiled to a nil policy")
 	}
 	return part, input, nil
+}
+
+// safeCompile turns a panic into a rejected revision. A reload runs outside any
+// request, so nothing else would stop the panic from ending the process.
+func (c sectionCompiler) safeCompile(ctx context.Context, raw any) (part any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			part, err = nil, fmt.Errorf("compiler panicked: %v", r)
+		}
+	}()
+	return c.compile(ctx, raw)
 }
 
 func (g *Gateway) moduleStatus() map[string]any {

@@ -200,11 +200,20 @@ go build -o custom-o2router ./examples/custom-image
 
 Build the client in the factory with `deps.NewHTTPClient`. It trusts the gateway's CA bundle, uses its explicit proxy, ignores `HTTP_PROXY`, refuses redirects, and refuses private, loopback and cloud metadata addresses.
 
-`deps` is a copy, so adjust it for the endpoint you call. Set `AllowPrivate` only when the operator chooses the URL, never for a URL from a request:
+`deps` belongs to your factory, so adjust it for the endpoint you call. Set `AllowPrivate` only when the operator chooses the URL:
 
 ```go
 deps.Egress.Timeout = 5 * time.Second
 deps.Egress.AllowPrivate = true
+client, err := deps.NewHTTPClient()
+```
+
+The gateway's policy can permit private ranges, or send requests through a proxy that resolves names itself. For a URL that comes from a request, drop those exceptions first:
+
+```go
+deps.Egress.AllowPrivate = false
+deps.Egress.AllowCIDRs = nil
+deps.Egress.ProxyURL = ""
 client, err := deps.NewHTTPClient()
 ```
 
@@ -223,18 +232,19 @@ gw, err := o2router.New(ctx, o2router.WithEgress(o2router.EgressOptions{
 The tagger above implements `plugin.PolicyCompiler`, so its `environment` can change through [`-reload-policy` or `ReloadPolicy`](/docs/settings/process-and-egress/#reload-policy-without-restarting):
 
 - `PolicySection` is the plugin's key under `plugins:`.
-- `PolicyFields` lists the top-level keys that can change. Any other change to the section rejects the reload. Never list a key that can hold a credential, because the private status endpoint shows a hash of these values.
-- `CompilePolicy` validates those keys and returns an immutable value. It must not change the plugin, because the gateway discards the result if any other section is invalid.
+- `PolicyFields` lists the top-level keys that can change. Any other change to the section rejects the reload, and `enabled` cannot be listed. Never list a key that can hold a credential, because the private status endpoint shows a hash of these values.
+- `CompilePolicy` receives only the listed keys, validates them and returns an immutable value. It must not change the plugin, because the gateway discards the result if any other section is invalid.
 
-`plugin.PolicyFrom(ctx, p, p.env)` returns the value for the request's own revision, or the startup value when live policy is off. A request keeps its revision until its response ends, so both hooks of the tagger always agree. Ask for the exact type `CompilePolicy` returns. `PolicyFrom` panics on any other type instead of quietly using the startup value.
+`plugin.PolicyFrom(ctx, p, p.env)` returns the value for the request's own revision, or the startup value when live policy is off. It works in every hook, and a request keeps its revision until its response ends, so both hooks of the tagger always agree. Each turn on an open WebSocket takes the revision active when it starts.
 
-`PreRequestHook`, `PreLLMHook`, `PostLLMHook` and `HTTPTransportStreamChunkHook` can use `ctx` directly. In the other transport hooks `ctx` does not carry the revision, so `PolicyFrom` returns the startup value:
+Ask for the exact type `CompilePolicy` returns. `PolicyFrom` panics on any other type instead of quietly using the startup value.
 
-- In `HTTPTransportPreAuthHook` and `HTTPTransportPreHook`, pass `ctx.Root().GetParentCtxWithUserValues()` instead, and do not keep it after the hook returns.
-- For `HTTPTransportResponseHeadersHook` and `HTTPTransportPostHook`, save the policy in the pre hook with `ctx.SetValue` and read it back.
+If you attach the plugin with `WithPlugin`, the configuration you pass to `gateway.WithPolicyProvider` still needs its section with `enabled: true`.
 
 A status callback has no request, so report counters and fixed settings there. `modules.policy.hash` on the private status endpoint identifies the active revision.
 
 ## Testing
 
 Unit test the plugin directly with a fake `plugin.Deps` (a discard logger and `plugin.NewStatusRegistry()`). Hold any clock, HTTP client, or store as a constructor argument so tests stay deterministic, and run `go test -race`.
+
+A unit test has no pinned revision, so it cannot catch a type mismatch between `CompilePolicy` and `PolicyFrom`. Test a reload through the gateway with `testkit.Start` and `gateway.WithPolicyProvider`, as `examples/custom-image/main_test.go` does.

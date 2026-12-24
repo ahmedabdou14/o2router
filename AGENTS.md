@@ -57,6 +57,7 @@ Never violate these invariants:
 2. **Never create `app/enterprise/` in the UI overlay.** Keep `IS_ENTERPRISE=false` in the UI build and place O2 Router UI views only in Bifrost's `_fallbacks/enterprise` overlay slots via `dashboard/web/build.mjs`, outputting to `cmd/o2router-ui/ui/`.
 3. **Register compiled-in plugins via `SyncLoadedPlugin`.** Keep them out of Bifrost's `PluginConfigs` so `loadCustomPlugins` never tries to open them as `.so` files.
 4. **Preserve plugin placement and order.** Bifrost runs `PreLLMHook` in ascending order and `PostLLMHook` in reverse (onion) order across `PreBuiltin` -> built-in Bifrost plugins -> `PostBuiltin`:
+   - `o2router.policy` (in `gateway/`, only with live policy): `PluginPlacementPreBuiltin`, `math.MinInt`, registered first so every hook sees the pinned revision. Its response hooks must stay empty.
    - `plugins/scrub`: `PluginPlacementPreBuiltin`, `math.MinInt` (outermost `PostLLMHook` so error scrubbing runs last).
    - `plugins/jwtauth`: `PluginPlacementPreBuiltin`, `-1000` (`HTTPTransportPreAuthHook` before Bifrost auth).
    - `plugins/apikeys`: `PluginPlacementPreBuiltin`, `-950` (authenticates `sk-inl-` keys after `jwtauth`, and installs the key's Grant before built-in governance reads it).

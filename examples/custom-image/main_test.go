@@ -40,6 +40,8 @@ func TestPluginHTTPClientFollowsGatewayEgress(t *testing.T) {
 	}))
 	defer server.Close()
 	loopback := []string{"127.0.0.0/8"}
+	// WithEgress must replace this proxy, or no allowed request reaches the server.
+	const config = `{egress: {proxy_url: "http://127.0.0.1:1"}, plugins: {notifier: {enabled: true}}}`
 
 	for _, tc := range []struct {
 		name string
@@ -56,7 +58,7 @@ func TestPluginHTTPClientFollowsGatewayEgress(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			hits.Store(0)
 			dir := t.TempDir()
-			if err := os.WriteFile(filepath.Join(dir, "o2router.yaml"), []byte("plugins: {notifier: {enabled: true}}"), 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(dir, "o2router.yaml"), []byte(config), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			var client *http.Client
@@ -105,7 +107,7 @@ func (e *environments) Handle(_ context.Context, r slog.Record) error {
 func (e *environments) take() []string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	out := slices.Compact(e.seen)
+	out := e.seen
 	e.seen = nil
 	return out
 }
@@ -173,8 +175,8 @@ func checkPolicyReload(t *testing.T, stream bool) {
 		if status, body := send(false, "hello"); status != http.StatusOK {
 			t.Fatalf("clean request: %d %s", status, body)
 		}
-		if got := logged.take(); !slices.Equal(got, []string{environment}) {
-			t.Fatalf("external policy: hooks saw %v, want only %s", got, environment)
+		if got := logged.take(); !slices.Equal(got, []string{environment, environment}) {
+			t.Fatalf("external policy: request and response hooks saw %v, want %s", got, environment)
 		}
 	}
 
@@ -222,7 +224,7 @@ func checkPolicyReload(t *testing.T, stream bool) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("held request did not finish")
 	}
-	if got := logged.take(); !slices.Equal(got, []string{"staging"}) {
+	if got := slices.Compact(logged.take()); !slices.Equal(got, []string{"staging"}) {
 		t.Fatalf("response hook of the held request saw %v, want its admitted staging policy", got)
 	}
 }

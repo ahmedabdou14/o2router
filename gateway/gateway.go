@@ -276,6 +276,9 @@ func newGateway(o options) (*Gateway, error) {
 		return nil, err
 	}
 	o.policy = nil
+	if policy != nil {
+		o.plugins = slices.Concat([]pluginEntry{policyPin{&policy.active}.entry()}, o.plugins)
+	}
 	admin, err := newAdminBind(o.adminCfg, o.host, o.port, o.logger)
 	if err != nil {
 		return nil, err

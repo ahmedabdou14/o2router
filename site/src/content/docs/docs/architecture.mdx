@@ -55,6 +55,8 @@ Plugins run in ascending order inside each placement on the way in, and in rever
 | 9 | `plugins.mcpguard` | `PostBuiltin` | `-400` | Routes MCP connections through the SSRF relay and applies tool allowlists |
 | 10 | `plugins.usage` | `PostBuiltin` | `math.MaxInt` | Innermost, so it sees resolved model names and final token usage |
 
+With [live policy](/docs/settings/process-and-egress/#reload-policy-without-restarting) on, the gateway also runs its own `o2router.policy` hook before `scrub`. It fixes the policy revision for each request and never touches a response.
+
 Custom plugins built with [`plugin`](/docs/guides/extend-with-go/) choose their own placement and priority and slot into the same order.
 
 ## Single settlement
