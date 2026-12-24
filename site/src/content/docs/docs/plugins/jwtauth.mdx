@@ -36,6 +36,7 @@ A single issuer can omit the prefix to keep existing IDs. Choose prefixes that w
 | `passthrough_non_jwt` | `false` | Let bearer values that are not JWTs, such as `sk-inl-` or `sk-bf-` keys, continue to the next auth step. When off, they are refused. |
 | `strip_bearer` | `true` | Remove the `Authorization` header after verification. |
 | `verify_timeout` | `5s` | Upper bound for one verification, including a first discovery. |
+| `mtls_binding` | `off` | Default RFC 8705 `cnf["x5t#S256"]` client-certificate binding mode (`off`, `optional`, or `required`). Requires `edge.client_cert.enabled: true` when enforcing certificates. |
 | `issuers[].allowed_algs` | issuer's advertised asymmetric algorithms | Accepted signing algorithms. |
 | `issuers[].vk_claim`, `claim_to_vk_claim` with `claim_to_vk`, `static_vk` | none | How the virtual key is chosen, tried in that order. |
 | `issuers[].user_claim`, `email_claim` | `sub`, `email` | Claims recorded as the caller's user ID and email. Dotted paths read nested claims. |
@@ -44,6 +45,7 @@ A single issuer can omit the prefix to keep existing IDs. Choose prefixes that w
 | `issuers[].max_token_lifetime` | off | Refuse tokens whose `exp` minus `iat` is longer, so a removed user's tokens stop within this window. |
 | `issuers[].jwks_refresh_interval`, `unknown_kid_cooldown` | `15m`, `30s` | How often keys are refreshed, and how soon an unknown key ID may trigger a refetch. |
 | `issuers[].jwks_cache_path` | off | Keep the last good keys on disk so verification survives an issuer outage across restarts. Cannot be combined with `static_jwks_path`. |
+| `issuers[].mtls_binding` | inherits `mtls_binding` | Per-issuer override for RFC 8705 `cnf["x5t#S256"]` enforcement (`off`, `optional`, or `required`). |
 
 To accept O2 Router API keys and JWTs on the same gateway, enable [`apikeys`](/docs/plugins/apikeys/) in `hybrid` mode and set `passthrough_non_jwt: true` here. `jwtauth` runs first.
 
@@ -81,6 +83,7 @@ Every refusal is `401` with `type: authentication_error` and a `WWW-Authenticate
 | `unknown_issuer` | The token's `iss` matches no configured `issuer`. |
 | `token_lifetime_exceeded` | The token has no `iat` or `exp`, or lives longer than `max_token_lifetime`. |
 | `subject_lookup_failed` | For an issuer with `subject_claim` set, strict claim decoding failed or the claim was missing, invalid, or did not resolve to a valid budget subject. A store failure returns the same code. |
+| `mtls_binding_failed` | RFC 8705 `cnf["x5t#S256"]` verification failed: the confirmation claim was missing (in `required` mode) or malformed, the peer presented no trusted client certificate, or the certificate thumbprint did not match. |
 
 For verification failures logged as `jwtauth: bearer token verification failed`, the gateway includes the issuer but omits the detailed cause when budget subject mapping is enabled, since the cause can include claim values. Budget subject store failures are logged without backend details.
 

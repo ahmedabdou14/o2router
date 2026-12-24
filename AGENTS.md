@@ -29,6 +29,7 @@ Only the public SDK entry point [o2router.go](o2router.go) lives at the reposito
   - `dashboard/web/`: zero-fork Bifrost UI overlay builder (`build.mjs`), pinned upstream UI (`upstream.json`), and overlay components. It builds into `cmd/o2router-ui/ui/`.
 - `testkit/` and `testkit/conformance/`: embedded gateway seam harness and multi-protocol conformance, stream chaos, sovereign zero-retention, and cross-plugin test suite.
 - `internal/identity/`, `internal/oidcutil/`, `internal/egress/`, and `internal/providerrelay/`: shared internal helpers for Bifrost identity resolution, OIDC/JWKS verification, the hardened outbound HTTP client, and the opt-in loopback provider send-boundary relay ([ADR-0033](docs/adr/0033-provider-send-boundary-relay.md)).
+- `internal/clientcert/`: Bifrost-free RFC 8705 client certificate SHA-256 thumbprint (`x5t#S256`), PEM, and Envoy XFCC parsing and constant-time comparison helpers shared by `edge/`, `internal/identity/`, and `plugins/jwtauth/`.
 - `internal/cfgutil/` and `internal/version/`: Bifrost-free strict config decoding (`encoding/json/v2`, case-sensitive keys, `time.Duration` from `"30s"` or nanoseconds) with `env.*` resolution, and the build version stamped via `-ldflags`.
 - `internal/netutil/` and `internal/routetree/`: Bifrost-free loopback-host and client-CIDR helpers, and the radix route table (the tree behind Bifrost's own router) that `edge/` and `internal/adminrbac/` match raw paths with.
 - `internal/valkey/`: the Bifrost-free go-redis client setup every Valkey user shares, for a standalone server or Valkey Cluster.
@@ -59,6 +60,7 @@ Never violate these invariants:
 4. **Preserve plugin placement and order.** Bifrost runs `PreLLMHook` in ascending order and `PostLLMHook` in reverse (onion) order across `PreBuiltin` -> built-in Bifrost plugins -> `PostBuiltin`:
    - `o2router.policy` (in `gateway/`, only with live policy): `PluginPlacementPreBuiltin`, `math.MinInt`, registered first so every hook sees the pinned revision. Its response hooks must stay empty.
    - `plugins/scrub`: `PluginPlacementPreBuiltin`, `math.MinInt` (outermost `PostLLMHook` so error scrubbing runs last).
+   - `o2router.mcp_policy` (internal `gateway/` plugin, registered when any `MCPConnectionPlugin` is installed): `PluginPlacementPreBuiltin`, `math.MinInt+1` (enforces token-exchange `allowed_extra_headers` rules on every connect path, gates pre-plugin boot dials, and reports typed connection outcomes to boot recovery and cluster sync).
    - `plugins/jwtauth`: `PluginPlacementPreBuiltin`, `-1000` (`HTTPTransportPreAuthHook` before Bifrost auth).
    - `plugins/apikeys`: `PluginPlacementPreBuiltin`, `-950` (authenticates `sk-inl-` keys after `jwtauth`, and installs the key's Grant before built-in governance reads it).
    - `plugins/routing`: `PluginPlacementPreBuiltin`, `-300` (rewrites targets and fallback chains before downstream plugins).

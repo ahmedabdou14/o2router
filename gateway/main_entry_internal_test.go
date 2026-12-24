@@ -84,15 +84,22 @@ func (stubPlugin) Cleanup() error  { return nil }
 
 func TestLoadPluginsEmitsClientIPOnlyForAPIKeys(t *testing.T) {
 	newStub := func(context.Context, any, plugin.Deps) (schemas.BasePlugin, error) { return stubPlugin{}, nil }
-	factories := []plugin.Factory{{Name: "apikeys", New: newStub}, {Name: "mcpguard", New: newStub}}
+	factories := []plugin.Factory{{Name: "apikeys", New: newStub}, {Name: "jwtauth", New: newStub}, {Name: "mcpguard", New: newStub}}
 	on := map[string]any{"enabled": true}
-	for name, want := range map[string]bool{"apikeys": true, "mcpguard": false} {
+	for name, want := range map[string]struct{ ip, cert bool }{
+		"apikeys":  {ip: true, cert: false},
+		"jwtauth":  {ip: false, cert: true},
+		"mcpguard": {ip: false, cert: false},
+	} {
 		var o options
 		if err := o.loadPlugins(t.Context(), map[string]any{name: on}, "o2router.yaml", factories); err != nil {
 			t.Fatal(err)
 		}
-		if got := o.edgeCfg != nil && o.edgeCfg.EmitClientIPHeader; got != want {
-			t.Errorf("%s: EmitClientIPHeader = %v, want %v", name, got, want)
+		if got := o.edgeCfg != nil && o.edgeCfg.EmitClientIPHeader; got != want.ip {
+			t.Errorf("%s: EmitClientIPHeader = %v, want %v", name, got, want.ip)
+		}
+		if got := o.edgeCfg != nil && o.edgeCfg.EmitClientCertHeader; got != want.cert {
+			t.Errorf("%s: EmitClientCertHeader = %v, want %v", name, got, want.cert)
 		}
 	}
 }

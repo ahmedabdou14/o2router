@@ -58,8 +58,9 @@ func configSchema(t *testing.T) []byte {
 		Description: "Go duration such as 30s or 1h30m, or integer nanoseconds",
 	}
 	opts := &jsonschema.ForOptions{TypeSchemas: map[reflect.Type]*jsonschema.Schema{
-		reflect.TypeFor[time.Duration](): duration,
-		reflect.TypeFor[edge.Mode]():     {Type: "string", Enum: []any{edge.ModePassthrough, edge.ModeAllowlist}},
+		reflect.TypeFor[time.Duration]():               duration,
+		reflect.TypeFor[edge.Mode]():                   {Type: "string", Enum: []any{edge.ModePassthrough, edge.ModeAllowlist}},
+		reflect.TypeFor[edge.ClientCertHeaderFormat](): {Type: "string", Enum: []any{edge.ClientCertHeaderThumbprint, edge.ClientCertHeaderPEM, edge.ClientCertHeaderXFCC}},
 	}}
 	root, err := jsonschema.For[gateway.FileConfig](opts)
 	if err != nil {
@@ -77,6 +78,10 @@ func configSchema(t *testing.T) []byte {
 		plugins.PropertyOrder = append(plugins.PropertyOrder, f.Name)
 	}
 	root.Properties["plugins"] = plugins
+	mtlsEnum := []any{jwtauth.MTLSBindingOff, jwtauth.MTLSBindingOptional, jwtauth.MTLSBindingRequired}
+	jwtProps := plugins.Properties["jwtauth"].Properties
+	jwtProps["mtls_binding"].Enum = mtlsEnum
+	jwtProps["issuers"].Items.Properties["mtls_binding"].Enum = mtlsEnum
 	clusterProps := root.Properties["cluster"].Properties
 	clusterProps["backend"].Enum = []any{cluster.BackendValkey, cluster.BackendNoop}
 	clusterProps["on_non_scalable"].Enum = []any{cluster.OnNonScalableFail, cluster.OnNonScalableWarn}

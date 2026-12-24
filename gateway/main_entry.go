@@ -272,7 +272,7 @@ func (o *options) loadPlugins(ctx context.Context, sections map[string]any, cfgP
 	for _, f := range factories {
 		byName[f.Name] = f
 	}
-	var emitClientIP bool
+	var emitClientIP, emitClientCert bool
 	for name, raw := range sections {
 		if !sectionEnabled(raw) {
 			warnMissingEnabled(deps.Logger, name, raw)
@@ -288,19 +288,28 @@ func (o *options) loadPlugins(ctx context.Context, sections map[string]any, cfgP
 			return fmt.Errorf("o2router: build plugin %q: %w", name, err)
 		}
 		if p != nil {
-			if name == "apikeys" {
+			switch name {
+			case "apikeys":
 				emitClientIP = true
+			case "jwtauth":
+				emitClientCert = true
 			}
 			WithPlugin(p, f.Placement, f.Order)(o)
 		}
 	}
-	// Only apikeys consumes and blanks this header before it reaches a provider.
-	if emitClientIP {
+	// Only apikeys and jwtauth consume and blank these headers before they can
+	// reach a provider or an MCP server with wildcard allowed_extra_headers.
+	if emitClientIP || emitClientCert {
 		var cfg edge.Config
 		if o.edgeCfg != nil {
 			cfg = *o.edgeCfg
 		}
-		cfg.EmitClientIPHeader = true
+		if emitClientIP {
+			cfg.EmitClientIPHeader = true
+		}
+		if emitClientCert {
+			cfg.EmitClientCertHeader = true
+		}
 		o.edgeCfg = &cfg
 	}
 	return nil

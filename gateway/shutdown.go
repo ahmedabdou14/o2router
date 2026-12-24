@@ -26,6 +26,7 @@ func (g *Gateway) stopEmbeddedServer() error {
 	if s.Client != nil {
 		s.Client.Shutdown()
 	}
+	g.bootMCPWG.Wait()
 	g.stopWorkers(ctx)
 	if s.Config != nil {
 		s.Config.Close(ctx)

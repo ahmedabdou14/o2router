@@ -21,7 +21,7 @@ Allow one server and its `docs/search_*` tools. Other tools are denied.
 
 ## Native authentication limits
 
-Do not configure `client_credentials` or `aws_sigv4` MCP clients in deployments that require O2 Router's egress policy. The installed connection hook refuses both modes. It cannot prevent issuer discovery or token requests during configuration or admin saves. Bifrost also starts connecting stored clients before O2 Router finishes installing the hook, so enabling the guard does not protect the first dial or an already open connection.
+Do not configure `client_credentials`, `aws_sigv4`, or `token_exchange` MCP clients in deployments that require O2 Router's egress policy. The installed connection hook refuses all three modes. It cannot prevent issuer discovery or token requests during configuration or admin saves. At startup, O2 Router closes every pre-plugin persistent MCP handle synchronously before the gateway accepts traffic, then reconnects stored persistent clients (`http`, `sse`, `stdio`, and `openapi`) close-first through `mcpguard`: HTTP and SSE sessions reconnect through the relay (including gzip-compressed SSE `event: endpoint` rewriting), policy-blocked clients are removed, and unreachable upstreams or transient DNS lookup failures (`mcp_dns_lookup_failed`) keep retrying in the background through the plugin hooks. Because unforked `BifrostHTTPServer.Bootstrap` starts `DialBootMCPClients` before compiled-in plugins register via `SyncLoadedPlugin`, do not pre-store untrusted `stdio` or `openapi` clients in `config.json` or the config database if `block_stdio: true` or `allow_openapi: false` must prevent their initial boot-time execution before teardown.
 
 `allowed_hosts` and `allowed_cidrs` apply to the relay, not to the native OAuth client. There is no opt-in for guarded token acquisition.
 
@@ -34,12 +34,20 @@ Do not configure `client_credentials` or `aws_sigv4` MCP clients in deployments 
 | `allow_http` | `false` | Permits plain `http://` targets. Otherwise only `https://` is accepted. |
 | `allowed_hosts`, `allowed_cidrs`, `denied_cidrs` | empty | Host allowlist and address ranges. Loopback, private, carrier-grade NAT, link-local and cloud metadata addresses are blocked unless a range in `allowed_cidrs` unlocks them. Startup fails on `0.0.0.0/0`, `::/0`, `169.254.0.0/16` or `100.64.0.0/10`. |
 | `dial_timeout`, `tool_timeout` | `5s`, `30s` | Connect timeout and the limit for one tool call. |
+| `token_exchange_timeout` | `5s` | Upper bound for one per-call `TokenExchanger.Exchange` call when wired via Go SDK `mcpguard.WithTokenExchanger`. |
+| `strip_caller_headers` | `false` (`true` when `WithTokenExchanger` is set) | Strips caller `Authorization`, `Proxy-Authorization`, and `Cookie` headers before forwarding MCP calls. When left unset with a `TokenExchanger`, operator static or OAuth credentials stay intact on maintenance calls (`initialize`, `tools/list`) and are replaced by exchanged credentials on caller-driven tool calls. |
 | `default_tool_policy` | `allow` | `allow` or `deny`, used when no rule with an allowlist matches the caller. |
 | `rules[]` | none | `scope` (`global`, `customer`, `team`, `vk`, `user`), `id` (required except for `global`, `*` matches any), and `allow_clients`, `deny_clients`, `allow_tools`, `deny_tools`. |
 
 Patterns are shell-style globs. A tool pattern with a `/` matches `client/tool`, and one without matches the tool name on any client.
 
 A deny in any matching rule wins. Otherwise, if any matching rule has an allowlist, one of them must allow the call. Only when no matching rule has an allowlist does `default_tool_policy` decide. Connection health checks and tool listing by the gateway itself are never blocked.
+
+## Per-call MCP credential exchange (Go SDK)
+
+Go embedders can attach an opt-in `mcpguard.TokenExchanger` (or the reference `mcpguard.NewRFC8693Exchanger` client) with `mcpguard.WithTokenExchanger`. For each caller-driven HTTP or SSE MCP call (`tools/call`, `prompts/get`, `resources/read`, `completion/complete`), `mcpguard` issues a short-lived ticket on `x-o2router-mcp-call-ticket` (`mcpguard.CallTicketHeader`). The loopback relay strips the ticket, runs `TokenExchanger.Exchange` against the live sanitized target URL, removes `Authorization`, `Proxy-Authorization`, and `Cookie`, and injects only that call's credentials. Per-call exchange failures and upstream `401`/`403` rejections fail only that caller's request without tearing down shared sticky MCP connections. Relay-time exchange and missing-ticket failures surface as HTTP `403` (`mcp_token_exchange_failed`) with `allowed=false` in the tool audit log; upstream `401`/`403` rejections after a successful exchange are rewritten to a call-scoped error (stripping upstream headers and trailers such as `WWW-Authenticate` and `Set-Cookie`) while recording the completed `mcpguard` authorization.
+
+Include `x-o2router-mcp-call-ticket` in each target MCP client's `allowed_extra_headers`, and do not include `*`, `Authorization`, `Proxy-Authorization`, `Cookie`, or any `regex:` entry that matches them. Clients missing the ticket header fail closed with `mcp_token_exchange_failed` (`403`). Stored clients with forbidden `allowed_extra_headers` are withheld from the runtime at startup and during cluster sync (while keeping their config store and live store records intact so operators can fix or disable them via `PUT /api/mcp/client/{id}`), blocked on every connect or reconnect path by the connection hook, and refused on admin API writes or reconnects with HTTP `400` (`mcp_exchanger_forbidden_extra_header`).
 
 ## Check the result
 
@@ -68,9 +76,11 @@ If a tool is missing, check `GET /api/mcp/clients` privately. Find the client by
 | `mcp_stdio_blocked` | A `stdio` client while `block_stdio` is on. |
 | `mcp_connection_blocked` | An `openapi` client while `allow_openapi` is off, or a connection using an unsupported native auth mode. |
 | `mcp_ssrf_blocked` | The target is missing, uses a refused scheme or host, or resolves to a blocked address. |
+| `mcp_dns_lookup_failed` | Transient DNS lookup failure (`502`, retried during boot recovery rather than permanently removing the client). |
 | `mcp_tool_denied` | The caller's rules do not allow that client or tool. |
+| `mcp_token_exchange_failed` | Per-call ticket registration or `TokenExchanger` execution failed closed. |
 
-Each is raised with status `403`. How a refused tool call appears to an MCP client depends on its transport, so rely on the status counters and the audit log when you verify a policy.
+Policy denials are raised with status `403`, and transient DNS or relay errors use `502`/`503`. How a refused tool call appears to an MCP client depends on its transport, so rely on the status counters and the audit log when you verify a policy.
 
 ## Related
 
