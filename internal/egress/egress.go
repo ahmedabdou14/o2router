@@ -45,6 +45,11 @@ var (
 	// ErrBlocked is returned when a host or resolved address fails the SSRF policy.
 	ErrBlocked = errors.New("egress: address blocked")
 
+	// ErrLookupFailed is returned when DNS resolution fails or returns no
+	// addresses. Callers can retry it as a transient lookup error instead of
+	// treating it as a permanent SSRF policy block.
+	ErrLookupFailed = errors.New("egress: dns lookup failed")
+
 	// ErrResponseTooLarge is returned when a body is larger than the read limit.
 	ErrResponseTooLarge = errors.New("egress: response exceeds size limit")
 )

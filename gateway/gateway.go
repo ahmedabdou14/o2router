@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"os"
 	"os/signal"
@@ -206,6 +207,8 @@ type Gateway struct {
 
 	adminHandler fasthttp.RequestHandler
 	draining     atomic.Bool
+	bootMCPWG    sync.WaitGroup
+	mcpPolicy    *mcpBootPolicyPlugin
 
 	runMu  sync.Mutex
 	bootMu sync.Mutex
@@ -389,6 +392,7 @@ func (g *Gateway) bootstrap(ctx context.Context) error {
 	if err := g.registerPlugins(); err != nil {
 		return err
 	}
+	g.prepareMCPConnections(ctx)
 
 	if err := g.installHandlers(); err != nil {
 		return err
@@ -431,6 +435,13 @@ func (g *Gateway) registerPlugins() error {
 		placement, order := schemas.PluginPlacementPostBuiltin, providerRelayOrder
 		if err := g.srv.SyncLoadedPlugin(g.srv.PluginInitContext(), g.providerRelay.plugin.GetName(), g.providerRelay.plugin, &placement, &order); err != nil {
 			return fmt.Errorf("o2router: register plugin %q: %w", g.providerRelay.plugin.GetName(), err)
+		}
+	}
+	if g.hasMCPConnectionPlugin() {
+		g.mcpPolicy = newMCPBootPolicyPlugin(g)
+		placement, order := schemas.PluginPlacementPreBuiltin, math.MinInt+1
+		if err := g.srv.SyncLoadedPlugin(g.srv.PluginInitContext(), g.mcpPolicy.GetName(), g.mcpPolicy, &placement, &order); err != nil {
+			return fmt.Errorf("o2router: register plugin %q: %w", g.mcpPolicy.GetName(), err)
 		}
 	}
 	return nil
@@ -572,6 +583,7 @@ func (g *Gateway) cleanup(bifrostStopped bool) error {
 			errs = append(errs, g.stopEmbeddedServer())
 		}
 	}
+	g.bootMCPWG.Wait()
 	for _, entry := range slices.Backward(g.opts.plugins) {
 		if entry.coreOwned {
 			continue
@@ -641,6 +653,9 @@ func (g *Gateway) installHandlers() error {
 		return err
 	}
 	bifrost := withRelayHeaderStrip(g.withUsageLabels(g.srv.Server.Handler))
+	if g.mcpTokenExchangeEnabled() {
+		bifrost = g.mcpExchangerHeaderGuard(bifrost)
+	}
 	routes := g.srv.Router.List()
 
 	publicCfg := edge.Config{Mode: edge.ModePassthrough}
@@ -652,6 +667,13 @@ func (g *Gateway) installHandlers() error {
 	var adminCfg edge.Config
 	if g.admin != nil && g.admin.cfg.Edge != nil {
 		adminCfg = *g.admin.cfg.Edge
+	}
+	if g.hasPlugin(jwtauthPluginName) {
+		publicCfg.EmitClientCertHeader = true
+		adminCfg.EmitClientCertHeader = true
+		if g.jwtauthRequiresMTLS() && !publicCfg.ClientCert.Enabled {
+			g.log.Warn("o2router: jwtauth requires mTLS binding but edge.client_cert.enabled is false; bearer tokens will fail mTLS binding")
+		}
 	}
 
 	pub, err := edge.NewForSurface(

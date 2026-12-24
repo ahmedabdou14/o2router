@@ -152,6 +152,8 @@ func TestLeafPackagesStayOffBifrostRuntime(t *testing.T) {
 		"dashboard":              noBifrost,
 		"cluster":                noBifrost,
 		"internal/cfgutil":       noBifrost,
+		"internal/clientcert":    noBifrost,
+		"internal/clientip":      noBifrost,
 		"internal/version":       noBifrost,
 		"internal/oidcutil":      noBifrost,
 		"internal/adminrbac":     noBifrost,

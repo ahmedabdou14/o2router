@@ -33,26 +33,30 @@ const (
 	defaultDialTimeout = 5 * time.Second
 	defaultToolTimeout = 30 * time.Second
 
-	errCodeStdioBlocked = "mcp_stdio_blocked"
-	errCodeConnBlocked  = "mcp_connection_blocked"
-	errCodeSSRFBlocked  = "mcp_ssrf_blocked"
-	errCodeToolDenied   = "mcp_tool_denied"
+	errCodeStdioBlocked     = "mcp_stdio_blocked"
+	errCodeConnBlocked      = "mcp_connection_blocked"
+	errCodeSSRFBlocked      = "mcp_ssrf_blocked"
+	errCodeDNSLookupFailed  = "mcp_dns_lookup_failed"
+	errCodeRelayUnavailable = "mcp_relay_unavailable"
+	errCodeToolDenied       = "mcp_tool_denied"
 )
 
 // Config configures the mcpguard plugin.
 type Config struct {
-	Enabled           bool          `json:"enabled,omitempty" yaml:"enabled,omitempty"`
-	BlockStdio        *bool         `json:"block_stdio,omitempty" yaml:"block_stdio,omitempty"`
-	AllowOpenAPI      bool          `json:"allow_openapi,omitempty" yaml:"allow_openapi,omitempty"`
-	AllowHTTP         bool          `json:"allow_http,omitempty" yaml:"allow_http,omitempty"`
-	AllowedCIDRs      []string      `json:"allowed_cidrs,omitempty" yaml:"allowed_cidrs,omitempty"`
-	AllowedHosts      []string      `json:"allowed_hosts,omitempty" yaml:"allowed_hosts,omitempty"`
-	DeniedCIDRs       []string      `json:"denied_cidrs,omitempty" yaml:"denied_cidrs,omitempty"`
-	DialTimeout       time.Duration `json:"dial_timeout,omitempty" yaml:"dial_timeout,omitempty"`
-	ToolTimeout       time.Duration `json:"tool_timeout,omitempty" yaml:"tool_timeout,omitempty"`
-	MaxRedirects      int           `json:"max_redirects,omitempty" yaml:"max_redirects,omitempty"`
-	DefaultToolPolicy string        `json:"default_tool_policy,omitempty" yaml:"default_tool_policy,omitempty"`
-	Rules             []ToolRule    `json:"rules,omitempty" yaml:"rules,omitempty"`
+	Enabled              bool          `json:"enabled,omitempty" yaml:"enabled,omitempty"`
+	BlockStdio           *bool         `json:"block_stdio,omitempty" yaml:"block_stdio,omitempty"`
+	AllowOpenAPI         bool          `json:"allow_openapi,omitempty" yaml:"allow_openapi,omitempty"`
+	AllowHTTP            bool          `json:"allow_http,omitempty" yaml:"allow_http,omitempty"`
+	AllowedCIDRs         []string      `json:"allowed_cidrs,omitempty" yaml:"allowed_cidrs,omitempty"`
+	AllowedHosts         []string      `json:"allowed_hosts,omitempty" yaml:"allowed_hosts,omitempty"`
+	DeniedCIDRs          []string      `json:"denied_cidrs,omitempty" yaml:"denied_cidrs,omitempty"`
+	DialTimeout          time.Duration `json:"dial_timeout,omitempty" yaml:"dial_timeout,omitempty"`
+	ToolTimeout          time.Duration `json:"tool_timeout,omitempty" yaml:"tool_timeout,omitempty"`
+	TokenExchangeTimeout time.Duration `json:"token_exchange_timeout,omitempty" yaml:"token_exchange_timeout,omitempty"`
+	MaxRedirects         int           `json:"max_redirects,omitempty" yaml:"max_redirects,omitempty"`
+	StripCallerHeaders   *bool         `json:"strip_caller_headers,omitempty" yaml:"strip_caller_headers,omitempty"`
+	DefaultToolPolicy    string        `json:"default_tool_policy,omitempty" yaml:"default_tool_policy,omitempty"`
+	Rules                []ToolRule    `json:"rules,omitempty" yaml:"rules,omitempty"`
 }
 
 // ToolRule defines per-scope MCP client and tool allowlists and denylists.
@@ -66,9 +70,11 @@ type ToolRule struct {
 }
 
 type pluginOptions struct {
-	egress    egress.Options
-	maxRoutes int
-	meter     metric.Meter
+	egress     egress.Options
+	maxRoutes  int
+	maxTickets int
+	exchanger  TokenExchanger
+	meter      metric.Meter
 }
 
 // Option customizes a Plugin constructed by New.
@@ -84,6 +90,19 @@ func WithEgress(opts egress.Options) Option {
 // WithMaxRoutes bounds the maximum number of active route tokens kept by the relay.
 func WithMaxRoutes(n int) Option {
 	return func(o *pluginOptions) { o.maxRoutes = n }
+}
+
+// WithMaxCallTickets bounds the maximum number of concurrent per-call credential
+// tickets held in the relay.
+func WithMaxCallTickets(n int) Option {
+	return func(o *pluginOptions) { o.maxTickets = n }
+}
+
+// WithTokenExchanger enables opt-in per-call MCP credential injection via ex.
+// When configured, StripCallerHeaders defaults to true (unless explicitly set
+// in Config) and the loopback relay rejects unticketed non-maintenance calls.
+func WithTokenExchanger(ex TokenExchanger) Option {
+	return func(o *pluginOptions) { o.exchanger = ex }
 }
 
 // WithMeter records MCP connection and tool call allow/block metrics on m.
@@ -122,10 +141,61 @@ type mcpCallState struct {
 	timedOut  atomic.Bool
 	logged    atomic.Bool
 
-	stopMu     sync.Mutex
-	timer      *time.Timer
-	stopCancel func() bool
-	stopped    bool
+	stopMu       sync.Mutex
+	timer        *time.Timer
+	stopCancel   func() bool
+	stopTicket   func() bool
+	revokeTicket func()
+	ticketEntry  *callTicket
+	baseExtras   map[string][]string
+	ticketSet    bool
+	stopped      bool
+}
+
+func (s *mcpCallState) setTicket(ctx *schemas.BifrostContext, base map[string][]string, entry *callTicket, revoke func()) {
+	s.stopMu.Lock()
+	if s.stopped {
+		s.stopMu.Unlock()
+		if revoke != nil {
+			revoke()
+		}
+		return
+	}
+	s.ticketEntry = entry
+	s.revokeTicket = revoke
+	s.baseExtras = base
+	s.ticketSet = true
+	if ctx != nil && revoke != nil {
+		if root := ctx.Root(); root != nil {
+			s.stopTicket = context.AfterFunc(root, func() {
+				s.revokeCallTicket()
+			})
+		}
+	}
+	s.stopMu.Unlock()
+}
+
+func (s *mcpCallState) getTicketEntry() *callTicket {
+	s.stopMu.Lock()
+	entry := s.ticketEntry
+	s.stopMu.Unlock()
+	return entry
+}
+
+func (s *mcpCallState) revokeCallTicket() {
+	s.stopMu.Lock()
+	revoke := s.revokeTicket
+	stopTicket := s.stopTicket
+	s.revokeTicket = nil
+	s.stopTicket = nil
+	s.stopMu.Unlock()
+
+	if stopTicket != nil {
+		stopTicket()
+	}
+	if revoke != nil {
+		revoke()
+	}
 }
 
 func (s *mcpCallState) armTimeout(root *schemas.BifrostContext, d time.Duration) {
@@ -159,8 +229,12 @@ func (s *mcpCallState) stopTimeout() {
 	s.stopped = true
 	timer := s.timer
 	stopCancel := s.stopCancel
+	revoke := s.revokeTicket
+	stopTicket := s.stopTicket
 	s.timer = nil
 	s.stopCancel = nil
+	s.revokeTicket = nil
+	s.stopTicket = nil
 	s.stopMu.Unlock()
 
 	if timer != nil {
@@ -169,6 +243,24 @@ func (s *mcpCallState) stopTimeout() {
 	if stopCancel != nil {
 		stopCancel()
 	}
+	if stopTicket != nil {
+		stopTicket()
+	}
+	if revoke != nil {
+		revoke()
+	}
+}
+
+func (s *mcpCallState) takeBaseExtras() (map[string][]string, bool) {
+	s.stopMu.Lock()
+	defer s.stopMu.Unlock()
+	if !s.ticketSet {
+		return nil, false
+	}
+	base := s.baseExtras
+	s.baseExtras = nil
+	s.ticketSet = false
+	return base, true
 }
 
 type mcpConnKey struct{}
@@ -184,20 +276,28 @@ type mcpConnState struct {
 
 // Plugin implements Bifrost BasePlugin, MCPConnectionPlugin, and MCPPlugin.
 type Plugin struct {
-	blockStdio   bool
-	allowOpenAPI bool
-	dialTimeout  time.Duration
-	toolTimeout  time.Duration
-	validator    *ssrfValidator
-	policy       *toolPolicy
-	relay        *relay
-	log          *slog.Logger
-	metrics      mcpguardMetrics
+	blockStdio         bool
+	allowOpenAPI       bool
+	stripCallerHeaders bool
+	dialTimeout        time.Duration
+	toolTimeout        time.Duration
+	exchangeTimeout    time.Duration
+	exchanger          TokenExchanger
+	validator          *ssrfValidator
+	policy             *toolPolicy
+	relay              *relay
+	log                *slog.Logger
+	metrics            mcpguardMetrics
 
-	connectionsAllowed atomic.Int64
-	connectionsBlocked atomic.Int64
-	toolsAllowed       atomic.Int64
-	toolsBlocked       atomic.Int64
+	nonRelayedMu sync.RWMutex
+	nonRelayed   map[string]bool
+
+	connectionsAllowed   atomic.Int64
+	connectionsBlocked   atomic.Int64
+	toolsAllowed         atomic.Int64
+	toolsBlocked         atomic.Int64
+	tokenExchangesTotal  atomic.Int64
+	tokenExchangesFailed atomic.Int64
 }
 
 func (p *Plugin) recordConnAllowed() {
@@ -246,7 +346,7 @@ func New(cfg Config, log *slog.Logger, opts ...Option) (*Plugin, error) {
 		}
 	}
 
-	dialTimeout, toolTimeout, err := validateDurationsAndRedirects(cfg)
+	dialTimeout, toolTimeout, exchangeTimeout, err := validateDurationsAndRedirects(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -268,26 +368,44 @@ func New(cfg Config, log *slog.Logger, opts ...Option) (*Plugin, error) {
 	if cfg.BlockStdio != nil {
 		blockStdio = *cfg.BlockStdio
 	}
-
-	p := &Plugin{
-		blockStdio:   blockStdio,
-		allowOpenAPI: cfg.AllowOpenAPI,
-		dialTimeout:  dialTimeout,
-		toolTimeout:  toolTimeout,
-		validator:    validator,
-		policy:       policy,
-		log:          log,
-		metrics:      newMCPGuardMetrics(o.meter),
+	stripCaller := o.exchanger != nil
+	if cfg.StripCallerHeaders != nil {
+		stripCaller = *cfg.StripCallerHeaders
 	}
 
-	r, err := newRelay(
-		validator,
-		transport,
-		cfg.MaxRedirects,
-		o.maxRoutes,
-		log,
-		p.recordConnBlocked,
-	)
+	p := &Plugin{
+		blockStdio:         blockStdio,
+		allowOpenAPI:       cfg.AllowOpenAPI,
+		stripCallerHeaders: stripCaller,
+		dialTimeout:        dialTimeout,
+		toolTimeout:        toolTimeout,
+		exchangeTimeout:    exchangeTimeout,
+		exchanger:          o.exchanger,
+		validator:          validator,
+		policy:             policy,
+		log:                log,
+		metrics:            newMCPGuardMetrics(o.meter),
+		nonRelayed:         make(map[string]bool),
+	}
+
+	stripMaintenanceAlways := cfg.StripCallerHeaders != nil && *cfg.StripCallerHeaders
+	stripMaintenanceIfNoAuth := o.exchanger != nil && cfg.StripCallerHeaders == nil
+
+	r, err := newRelay(relayConfig{
+		validator:                validator,
+		transport:                transport,
+		maxRedirects:             cfg.MaxRedirects,
+		maxRoutes:                o.maxRoutes,
+		maxTickets:               o.maxTickets,
+		stripMaintenanceAlways:   stripMaintenanceAlways,
+		stripMaintenanceIfNoAuth: stripMaintenanceIfNoAuth,
+		exchanger:                o.exchanger,
+		exchangeTimeout:          exchangeTimeout,
+		log:                      log,
+		onBlocked:                p.recordConnBlocked,
+		onExchangeStart:          func() { p.tokenExchangesTotal.Add(1) },
+		onExchangeFail:           p.onRelayExchangeFailure,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -295,10 +413,43 @@ func New(cfg Config, log *slog.Logger, opts ...Option) (*Plugin, error) {
 	return p, nil
 }
 
-func validateDurationsAndRedirects(cfg Config) (dialTimeout, toolTimeout time.Duration, err error) {
+func (p *Plugin) setNonRelayed(clientName string, nonRelayed bool) {
+	if clientName == "" {
+		return
+	}
+	p.nonRelayedMu.Lock()
+	if nonRelayed {
+		p.nonRelayed[clientName] = true
+	} else {
+		delete(p.nonRelayed, clientName)
+	}
+	p.nonRelayedMu.Unlock()
+}
+
+func (p *Plugin) isNonRelayed(clientName string) bool {
+	if clientName == "" {
+		return false
+	}
+	p.nonRelayedMu.RLock()
+	v := p.nonRelayed[clientName]
+	p.nonRelayedMu.RUnlock()
+	return v
+}
+
+func (p *Plugin) onRelayExchangeFailure(client, tool, scope, reason string) {
+	p.tokenExchangesFailed.Add(1)
+	p.log.Warn("mcpguard: token exchange failed",
+		"client", client,
+		"tool", tool,
+		"scope", scope,
+		"reason", reason,
+	)
+}
+
+func validateDurationsAndRedirects(cfg Config) (dialTimeout, toolTimeout, exchangeTimeout time.Duration, err error) {
 	dialTimeout = cfg.DialTimeout
 	if dialTimeout < 0 {
-		return 0, 0, errors.New("mcpguard: dial_timeout must be non-negative")
+		return 0, 0, 0, errors.New("mcpguard: dial_timeout must be non-negative")
 	}
 	if dialTimeout == 0 {
 		dialTimeout = defaultDialTimeout
@@ -306,16 +457,24 @@ func validateDurationsAndRedirects(cfg Config) (dialTimeout, toolTimeout time.Du
 
 	toolTimeout = cfg.ToolTimeout
 	if toolTimeout < 0 {
-		return 0, 0, errors.New("mcpguard: tool_timeout must be non-negative")
+		return 0, 0, 0, errors.New("mcpguard: tool_timeout must be non-negative")
 	}
 	if toolTimeout == 0 {
 		toolTimeout = defaultToolTimeout
 	}
 
-	if cfg.MaxRedirects < 0 {
-		return 0, 0, errors.New("mcpguard: max_redirects must be non-negative")
+	exchangeTimeout = cfg.TokenExchangeTimeout
+	if exchangeTimeout < 0 {
+		return 0, 0, 0, errors.New("mcpguard: token_exchange_timeout must be non-negative")
 	}
-	return dialTimeout, toolTimeout, nil
+	if exchangeTimeout == 0 {
+		exchangeTimeout = defaultExchangeTimeout
+	}
+
+	if cfg.MaxRedirects < 0 {
+		return 0, 0, 0, errors.New("mcpguard: max_redirects must be non-negative")
+	}
+	return dialTimeout, toolTimeout, exchangeTimeout, nil
 }
 
 // Factory returns the plugin.Factory registering mcpguard at PostBuiltin (-400)
@@ -353,12 +512,18 @@ func (p *Plugin) Cleanup() error {
 // Status returns a secret-free runtime snapshot for /api/o2router/status.
 func (p *Plugin) Status() map[string]any {
 	return map[string]any{
-		"enabled":             true,
-		"connections_allowed": p.connectionsAllowed.Load(),
-		"connections_blocked": p.connectionsBlocked.Load(),
-		"tools_allowed":       p.toolsAllowed.Load(),
-		"tools_blocked":       p.toolsBlocked.Load(),
-		"relay_active":        p.relay != nil && p.relay.Active(),
+		"enabled":                true,
+		"block_stdio":            p.blockStdio,
+		"allow_openapi":          p.allowOpenAPI,
+		"connections_allowed":    p.connectionsAllowed.Load(),
+		"connections_blocked":    p.connectionsBlocked.Load(),
+		"tools_allowed":          p.toolsAllowed.Load(),
+		"tools_blocked":          p.toolsBlocked.Load(),
+		"token_exchange_enabled": p.exchanger != nil,
+		"strip_caller_headers":   p.stripCallerHeaders,
+		"token_exchanges_total":  p.tokenExchangesTotal.Load(),
+		"token_exchanges_failed": p.tokenExchangesFailed.Load(),
+		"relay_active":           p.relay != nil && p.relay.Active(),
 	}
 }
 
@@ -382,35 +547,16 @@ func (p *Plugin) PreMCPConnectionHook(
 		ctx.SetValue(mcpConnKey{}, st)
 	}
 
-	// The relay cannot set the OAuth token transport or sign for the final
-	// upstream URL. This gate covers the MCP dial, not config-time discovery.
-	if req.AuthType == schemas.MCPAuthTypeClientCredentials || req.AuthType == schemas.MCPAuthTypeAWSSigV4 {
+	// The relay cannot set the OAuth token transport, sign for the final
+	// upstream URL, or compose with Bifrost's native token_exchange auth mode.
+	// This gate covers the MCP dial, not config-time discovery.
+	if isUnsupportedRelayAuthType(req.AuthType) {
 		return p.blockConnection(req, st, errCodeConnBlocked, "MCP authentication mode is not supported by the relay.")
 	}
 
-	if req.ConnectionType == schemas.MCPConnectionTypeSTDIO {
-		if p.blockStdio {
-			return p.blockConnection(req, st, errCodeStdioBlocked, "MCP stdio connections are blocked by policy.")
-		}
-		st.allowed = true
-		p.recordConnAllowed()
-		return req, nil, nil
-	}
-
-	if req.ConnectionType == schemas.MCPConnectionTypeOpenAPI {
-		if !p.allowOpenAPI {
-			return p.blockConnection(req, st, errCodeConnBlocked, "MCP openapi connections are blocked by policy.")
-		}
-		st.allowed = true
-		p.recordConnAllowed()
-		return req, nil, nil
-	}
-
 	hasTarget := req.ConnectionString != nil && strings.TrimSpace(*req.ConnectionString) != ""
-	if req.ConnectionType == schemas.MCPConnectionTypeInProcess && !hasTarget {
-		st.allowed = true
-		p.recordConnAllowed()
-		return req, nil, nil
+	if handled, outReq, sc := p.handleNonRelayedConnection(req, st, hasTarget); handled {
+		return outReq, sc, nil
 	}
 	if !hasTarget {
 		return p.blockConnection(req, st, errCodeSSRFBlocked, "MCP connection string is required.")
@@ -418,18 +564,58 @@ func (p *Plugin) PreMCPConnectionHook(
 
 	target, err := p.validator.parseAndValidateURL(ctxOrBackground(ctx), *req.ConnectionString)
 	if err != nil {
+		if errors.Is(err, egress.ErrLookupFailed) {
+			return p.failConnectionTransient(req, st, http.StatusBadGateway, errCodeDNSLookupFailed, "MCP connection target DNS lookup failed.")
+		}
 		return p.blockConnection(req, st, errCodeSSRFBlocked, "MCP connection target blocked by SSRF policy.")
 	}
 	st.targetHost = target.Hostname()
 
-	relayURL, err := p.relay.Register(req.ClientName, target)
+	preserveAuth := (req.AuthType != "" && req.AuthType != schemas.MCPAuthTypeNone) || hasAnyCallerAuthHeader(req.Headers)
+	relayURL, err := p.relay.Register(req.ClientName, target, preserveAuth)
 	if err != nil {
-		return p.blockConnection(req, st, errCodeSSRFBlocked, "MCP relay unavailable.")
+		return p.failConnectionTransient(req, st, http.StatusServiceUnavailable, errCodeRelayUnavailable, "MCP relay unavailable.")
 	}
+	p.setNonRelayed(req.ClientName, false)
 	*req.ConnectionString = relayURL
 	st.allowed = true
 	p.recordConnAllowed()
 	return req, nil, nil
+}
+
+func isUnsupportedRelayAuthType(authType schemas.MCPAuthType) bool {
+	return authType == schemas.MCPAuthTypeClientCredentials ||
+		authType == schemas.MCPAuthTypeAWSSigV4 ||
+		authType == schemas.MCPAuthTypeTokenExchange
+}
+
+func (p *Plugin) handleNonRelayedConnection(
+	req *schemas.BifrostMCPConnectRequest,
+	st *mcpConnState,
+	hasTarget bool,
+) (bool, *schemas.BifrostMCPConnectRequest, *schemas.MCPConnectionShortCircuit) {
+	switch req.ConnectionType {
+	case schemas.MCPConnectionTypeSTDIO:
+		if p.blockStdio {
+			out, sc, _ := p.blockConnection(req, st, errCodeStdioBlocked, "MCP stdio connections are blocked by policy.")
+			return true, out, sc
+		}
+	case schemas.MCPConnectionTypeOpenAPI:
+		if !p.allowOpenAPI {
+			out, sc, _ := p.blockConnection(req, st, errCodeConnBlocked, "MCP openapi connections are blocked by policy.")
+			return true, out, sc
+		}
+	case schemas.MCPConnectionTypeInProcess:
+		if hasTarget {
+			return false, nil, nil
+		}
+	default:
+		return false, nil, nil
+	}
+	p.setNonRelayed(req.ClientName, true)
+	st.allowed = true
+	p.recordConnAllowed()
+	return true, req, nil
 }
 
 func (p *Plugin) blockConnection(
@@ -450,6 +636,27 @@ func (p *Plugin) blockConnection(
 	}
 	return req, &schemas.MCPConnectionShortCircuit{
 		Error: newBifrostError(http.StatusForbidden, code, msg),
+	}, nil
+}
+
+func (p *Plugin) failConnectionTransient(
+	req *schemas.BifrostMCPConnectRequest,
+	st *mcpConnState,
+	status int,
+	code, msg string,
+) (*schemas.BifrostMCPConnectRequest, *schemas.MCPConnectionShortCircuit, error) {
+	st.allowed = false
+	if st.logged.CompareAndSwap(false, true) {
+		p.log.Warn("mcpguard: connection audit",
+			"client", st.client,
+			"connection_type", st.connectionType,
+			"allowed", false,
+			"duration_ms", time.Since(st.startedAt).Milliseconds(),
+			"error_type", code,
+		)
+	}
+	return req, &schemas.MCPConnectionShortCircuit{
+		Error: newBifrostError(status, code, msg),
 	}, nil
 }
 
@@ -479,7 +686,8 @@ func (p *Plugin) PostMCPConnectionHook(
 }
 
 // PreMCPHook enforces per-scope client and tool allowlist/denylist rules across
-// MCP requests and bounds the per-tool-call context deadline.
+// MCP requests, runs the optional per-call TokenExchanger, and bounds the
+// per-tool-call context deadline.
 func (p *Plugin) PreMCPHook(
 	ctx *schemas.BifrostContext,
 	req *schemas.BifrostMCPRequest,
@@ -488,27 +696,13 @@ func (p *Plugin) PreMCPHook(
 		return nil, nil, nil
 	}
 
-	isTool := isToolExecutionRequest(req)
-	var clientName, bareTool, rawTool, displayTool string
-	if isTool {
-		clientName, bareTool, rawTool = extractClientAndTool(req)
-		displayTool = bareTool
-		if displayTool == "" {
-			displayTool = rawTool
-		}
-	} else {
-		// Bifrost sends ping and list_* discovery calls without caller identity during
-		// client connect and health checks; exempt maintenance traffic so default-deny
-		// does not break MCP connections, while keeping client rules on caller-driven
-		// prompts/get, resources/read, and completion/complete.
-		if isMaintenanceMCPRequest(req.RequestType) {
-			return req, nil, nil
-		}
-		clientName = strings.TrimSpace(req.ClientName)
-		if clientName == "" {
-			return req, nil, nil
-		}
-		displayTool = string(req.RequestType)
+	// Always strip any caller-supplied relay ticket header (and caller auth
+	// headers when strip_caller_headers is active) before early returns.
+	baseExtras := sanitizeMCPExtraHeaders(ctx, p.stripCallerHeaders)
+
+	clientName, bareTool, rawTool, displayTool, isTool, skip := resolveMCPRequestTarget(req)
+	if skip {
+		return req, nil, nil
 	}
 
 	id := identity.FromContext(ctx)
@@ -526,35 +720,127 @@ func (p *Plugin) PreMCPHook(
 	}
 
 	if !decision.allowed {
-		p.recordToolBlocked()
-		if st.logged.CompareAndSwap(false, true) {
-			p.log.Warn("mcpguard: tool audit",
-				"client", st.client,
-				"tool", st.tool,
-				"scope", st.scope,
-				"allowed", false,
-				"duration_ms", int64(0),
-				"error_type", errCodeToolDenied,
-			)
-		}
-		msg := "MCP tool call denied by policy."
-		if !isTool {
-			msg = "MCP request denied by policy."
-		}
-		return req, &schemas.MCPPluginShortCircuit{
-			Error: newBifrostError(http.StatusForbidden, errCodeToolDenied, msg),
-		}, nil
+		return req, p.denyMCPRequest(st, isTool), nil
 	}
 
-	p.recordToolAllowed()
+	ticketAttached := false
+	if p.exchanger != nil && st.client != "" && !p.isNonRelayed(st.client) {
+		if sc := p.prepareCallTicket(ctx, st, id, req, isTool, baseExtras); sc != nil {
+			return req, sc, nil
+		}
+		ticketAttached = true
+	}
+
+	if !ticketAttached {
+		p.recordToolAllowed()
+	}
 	if isTool && ctx != nil && p.toolTimeout > 0 {
 		st.armTimeout(ctx.Root(), p.toolTimeout)
 	}
 	return req, nil, nil
 }
 
-// PostMCPHook clears any per-call timeout timer and emits a structured
-// secret-free audit log for the tool call.
+func resolveMCPRequestTarget(req *schemas.BifrostMCPRequest) (clientName, bareTool, rawTool, displayTool string, isTool, skip bool) {
+	if isToolExecutionRequest(req) {
+		clientName, bareTool, rawTool = extractClientAndTool(req)
+		displayTool = bareTool
+		if displayTool == "" {
+			displayTool = rawTool
+		}
+		return clientName, bareTool, rawTool, displayTool, true, false
+	}
+	// Bifrost sends ping and list_* discovery calls without caller identity during
+	// client connect and health checks; exempt maintenance traffic so default-deny
+	// does not break MCP connections, while keeping client rules on caller-driven
+	// prompts/get, resources/read, and completion/complete.
+	if isMaintenanceMCPRequest(req.RequestType) {
+		return "", "", "", "", false, true
+	}
+	clientName = strings.TrimSpace(req.ClientName)
+	if clientName == "" {
+		return "", "", "", "", false, true
+	}
+	return clientName, "", "", string(req.RequestType), false, false
+}
+
+func (p *Plugin) denyMCPRequest(st *mcpCallState, isTool bool) *schemas.MCPPluginShortCircuit {
+	p.recordToolBlocked()
+	if st.logged.CompareAndSwap(false, true) {
+		p.log.Warn("mcpguard: tool audit",
+			"client", st.client,
+			"tool", st.tool,
+			"scope", st.scope,
+			"allowed", false,
+			"duration_ms", int64(0),
+			"error_type", errCodeToolDenied,
+		)
+	}
+	msg := "MCP tool call denied by policy."
+	if !isTool {
+		msg = "MCP request denied by policy."
+	}
+	return &schemas.MCPPluginShortCircuit{
+		Error: newBifrostError(http.StatusForbidden, errCodeToolDenied, msg),
+	}
+}
+
+func (p *Plugin) prepareCallTicket(
+	ctx *schemas.BifrostContext,
+	st *mcpCallState,
+	id identity.Info,
+	req *schemas.BifrostMCPRequest,
+	isTool bool,
+	baseExtras map[string][]string,
+) *schemas.MCPPluginShortCircuit {
+	authReq := CallAuthRequest{
+		ClientName:  st.client,
+		RequestType: string(req.RequestType),
+		Caller:      callerIdentityFromContext(ctx, id),
+	}
+	if isTool {
+		authReq.ToolName = st.tool
+	}
+	if req.BifrostMCPGetPromptRequest != nil {
+		authReq.PromptName = req.BifrostMCPGetPromptRequest.Name
+	}
+	if req.BifrostMCPReadResourceRequest != nil {
+		authReq.ResourceURI = req.URI
+	}
+
+	maxTTL := defaultMaxTicketTTL
+	if p.toolTimeout > 0 {
+		maxTTL = p.toolTimeout + ticketTTLSlack
+	}
+	ticket, entry, revoke, err := p.relay.RegisterCall(st.client, st.tool, st.scope, authReq, maxTTL)
+	if err != nil {
+		return p.failTokenExchange(st)
+	}
+	st.setTicket(ctx, baseExtras, entry, revoke)
+	attachCallTicketHeader(ctx, baseExtras, ticket)
+	return nil
+}
+
+func (p *Plugin) failTokenExchange(st *mcpCallState) *schemas.MCPPluginShortCircuit {
+	st.allowed = false
+	p.tokenExchangesFailed.Add(1)
+	p.recordToolBlocked()
+	if st.logged.CompareAndSwap(false, true) {
+		p.log.Warn("mcpguard: tool audit",
+			"client", st.client,
+			"tool", st.tool,
+			"scope", st.scope,
+			"allowed", false,
+			"duration_ms", time.Since(st.startedAt).Milliseconds(),
+			"error_type", errCodeTokenExchangeFailed,
+		)
+	}
+	return &schemas.MCPPluginShortCircuit{
+		Error: newBifrostError(http.StatusForbidden, errCodeTokenExchangeFailed, "MCP credential exchange failed."),
+	}
+}
+
+// PostMCPHook clears any per-call timeout timer, revokes per-call relay
+// credentials, and emits a structured secret-free audit log for the tool call.
 func (p *Plugin) PostMCPHook(
 	ctx *schemas.BifrostContext,
 	resp *schemas.BifrostMCPResponse,
@@ -568,9 +854,14 @@ func (p *Plugin) PostMCPHook(
 		return resp, bifrostErr, nil
 	}
 	st.stopTimeout()
+	if baseExtras, ticketSet := st.takeBaseExtras(); ticketSet {
+		restoreMCPExtraHeaders(ctx, baseExtras)
+	}
 	if !st.logged.CompareAndSwap(false, true) {
 		return resp, bifrostErr, nil
 	}
+
+	resp, bifrostErr = p.reconcileTicketOutcome(st, resp, bifrostErr)
 
 	errType := ""
 	if st.timedOut.Load() {
@@ -587,6 +878,38 @@ func (p *Plugin) PostMCPHook(
 		"error_type", errType,
 	)
 	return resp, bifrostErr, nil
+}
+
+func (p *Plugin) reconcileTicketOutcome(
+	st *mcpCallState,
+	resp *schemas.BifrostMCPResponse,
+	bifrostErr *schemas.BifrostError,
+) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
+	entry := st.getTicketEntry()
+	if entry == nil {
+		return resp, bifrostErr
+	}
+	resolved, failed, _ := entry.outcome()
+	if failed && !resolved {
+		st.allowed = false
+		p.recordToolBlocked()
+		return nil, newBifrostError(http.StatusForbidden, errCodeTokenExchangeFailed, "MCP credential exchange failed.")
+	}
+	if !resolved && bifrostErr != nil && strings.Contains(bifrostErrorMessage(bifrostErr), "mcp call credential required") {
+		st.allowed = false
+		p.tokenExchangesFailed.Add(1)
+		p.recordToolBlocked()
+		return nil, newBifrostError(http.StatusForbidden, errCodeTokenExchangeFailed, "MCP credential exchange failed.")
+	}
+	p.recordToolAllowed()
+	return resp, bifrostErr
+}
+
+func bifrostErrorMessage(bifrostErr *schemas.BifrostError) string {
+	if bifrostErr == nil {
+		return ""
+	}
+	return strings.ToLower(bifrostErr.GetErrorString())
 }
 
 func ctxOrBackground(ctx *schemas.BifrostContext) context.Context {

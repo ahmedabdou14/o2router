@@ -60,6 +60,8 @@ type IssuerMapping struct {
 	JWKSCachePath       string        `json:"jwks_cache_path,omitempty" yaml:"jwks_cache_path,omitempty"`
 	// MaxTokenLifetime bounds exp-iat so a revoked user's tokens expire within it.
 	MaxTokenLifetime time.Duration `json:"max_token_lifetime,omitempty" yaml:"max_token_lifetime,omitempty"`
+	// MTLSBinding overrides Config.MTLSBinding for this issuer ("off", "optional", or "required").
+	MTLSBinding string `json:"mtls_binding,omitempty" yaml:"mtls_binding,omitempty"`
 }
 
 // Config configures the multi-issuer jwtauth plugin.
@@ -70,11 +72,15 @@ type Config struct {
 	PassthroughNonJWT bool            `json:"passthrough_non_jwt,omitempty" yaml:"passthrough_non_jwt,omitempty"`
 	StripBearer       *bool           `json:"strip_bearer,omitempty" yaml:"strip_bearer,omitempty"`
 	VerifyTimeout     time.Duration   `json:"verify_timeout,omitempty" yaml:"verify_timeout,omitempty"`
+	// MTLSBinding sets the default RFC 8705 cnf["x5t#S256"] validation mode across
+	// issuers: "off" (default), "optional", or "required".
+	MTLSBinding string `json:"mtls_binding,omitempty" yaml:"mtls_binding,omitempty"`
 }
 
 type issuerEntry struct {
-	cfg      IssuerMapping
-	verifier *oidcutil.Verifier
+	cfg         IssuerMapping
+	mtlsBinding string
+	verifier    *oidcutil.Verifier
 }
 
 // SubjectStore looks up a non-secret budget subject ID by verified issuer and
@@ -109,6 +115,7 @@ func WithMeter(m metric.Meter) Option {
 			"unknown_issuer":          metric.WithAttributes(attribute.String("reason", "unknown_issuer")),
 			"token_lifetime_exceeded": metric.WithAttributes(attribute.String("reason", "token_lifetime_exceeded")),
 			"subject_lookup_failed":   metric.WithAttributes(attribute.String("reason", "subject_lookup_failed")),
+			"mtls_binding_failed":     metric.WithAttributes(attribute.String("reason", "mtls_binding_failed")),
 		}
 		p.metrics.reasonOtherOpt = metric.WithAttributes(attribute.String("reason", "other"))
 	}
@@ -131,6 +138,7 @@ type Plugin struct {
 	passthroughNonJWT bool
 	stripBearer       bool
 	verifyTimeout     time.Duration
+	mtlsBinding       string
 	subjects          SubjectStore
 	log               *slog.Logger
 	metrics           jwtMetrics
@@ -165,6 +173,11 @@ func New(cfg Config, client *http.Client, log *slog.Logger, opts ...Option) (*Pl
 		timeout = 5 * time.Second
 	}
 
+	mtlsBinding, err := normalizeMTLSBinding(cfg.MTLSBinding, MTLSBindingOff)
+	if err != nil {
+		return nil, err
+	}
+
 	p := &Plugin{
 		issuers:           make(map[string]*issuerEntry, len(cfg.Issuers)),
 		issuerURLs:        make([]string, 0, len(cfg.Issuers)),
@@ -172,6 +185,7 @@ func New(cfg Config, client *http.Client, log *slog.Logger, opts ...Option) (*Pl
 		passthroughNonJWT: cfg.PassthroughNonJWT,
 		stripBearer:       strip,
 		verifyTimeout:     timeout,
+		mtlsBinding:       mtlsBinding,
 		log:               log,
 	}
 	for _, fn := range opts {
@@ -214,6 +228,10 @@ func (p *Plugin) addIssuer(im IssuerMapping, client *http.Client) error {
 	if im.EmailClaim == "" {
 		im.EmailClaim = "email"
 	}
+	issuerMTLS, err := normalizeMTLSBinding(im.MTLSBinding, p.mtlsBinding)
+	if err != nil {
+		return err
+	}
 	ver, err := oidcutil.NewVerifier(oidcutil.IssuerConfig{
 		Issuer:              iss,
 		ClientID:            im.ClientID,
@@ -229,7 +247,7 @@ func (p *Plugin) addIssuer(im IssuerMapping, client *http.Client) error {
 	if err != nil {
 		return fmt.Errorf("jwtauth: init issuer %q: %w", iss, err)
 	}
-	p.issuers[iss] = &issuerEntry{cfg: im, verifier: ver}
+	p.issuers[iss] = &issuerEntry{cfg: im, mtlsBinding: issuerMTLS, verifier: ver}
 	p.issuerURLs = append(p.issuerURLs, iss)
 	return nil
 }
@@ -271,13 +289,24 @@ func (p *Plugin) Cleanup() error {
 
 // Status returns a secret-free runtime summary for /api/o2router/status.
 func (p *Plugin) Status() map[string]any {
+	issuerModes := make(map[string]string, len(p.issuers))
+	mtlsRequired := p.mtlsBinding == MTLSBindingRequired
+	for iss, entry := range p.issuers {
+		issuerModes[iss] = entry.mtlsBinding
+		if entry.mtlsBinding == MTLSBindingRequired {
+			mtlsRequired = true
+		}
+	}
 	return map[string]any{
-		"enabled":        true,
-		"require_auth":   p.requireAuth,
-		"issuer_count":   len(p.issuerURLs),
-		"issuers":        p.issuerURLs,
-		"verified_total": p.verifiedTotal.Load(),
-		"rejected_total": p.rejectedTotal.Load(),
+		"enabled":               true,
+		"require_auth":          p.requireAuth,
+		"mtls_binding":          p.mtlsBinding,
+		"mtls_binding_required": mtlsRequired,
+		"mtls_binding_issuers":  issuerModes,
+		"issuer_count":          len(p.issuerURLs),
+		"issuers":               p.issuerURLs,
+		"verified_total":        p.verifiedTotal.Load(),
+		"rejected_total":        p.rejectedTotal.Load(),
 	}
 }
 
@@ -286,6 +315,8 @@ func (p *Plugin) HTTPTransportPreAuthHook(ctx *schemas.BifrostContext, req *sche
 	if req == nil {
 		return nil, nil
 	}
+	peerThumb, peerOK := extractAndBlankClientCert(ctx, req)
+
 	authHeaderKey, token := extractBearer(req.Headers)
 	if token == "" {
 		if p.requireAuth {
@@ -309,22 +340,14 @@ func (p *Plugin) HTTPTransportPreAuthHook(ctx *schemas.BifrostContext, req *sche
 
 	verifyCtx, cancel := context.WithTimeout(ctx, p.verifyTimeout)
 	defer cancel()
-	mapping := entry.cfg.SubjectClaim != ""
-	verify := entry.verifier.Verify
-	if mapping {
-		verify = entry.verifier.VerifyStrictClaims
+	claims, rejectResp := p.verifyToken(verifyCtx, entry, unverifiedIss, token)
+	if rejectResp != nil {
+		return rejectResp, nil
 	}
-	claims, err := verify(verifyCtx, token)
-	if errors.Is(err, oidcutil.ErrTokenLifetime) {
-		return p.reject("token_lifetime_exceeded", "Bearer token lifetime is missing or exceeds the allowed maximum."), nil
-	}
-	if errors.Is(err, oidcutil.ErrInvalidClaimEncoding) {
-		return p.rejectSubjectMapping(), nil
-	}
-	if err != nil {
-		// Upstream verification errors can quote registered claim values.
-		p.log.Warn("jwtauth: bearer token verification failed", "issuer", unverifiedIss)
-		return p.reject("invalid_token", "Bearer token verification failed."), nil
+
+	if reason, ok := verifyMTLSBinding(entry.mtlsBinding, claims, peerThumb, peerOK); !ok {
+		p.log.Warn("jwtauth: mTLS token binding failed", "issuer", unverifiedIss, "reason", reason)
+		return p.reject("mtls_binding_failed", "Client certificate does not match token confirmation."), nil
 	}
 
 	subject, ok := p.budgetSubject(verifyCtx, entry.cfg, claims)
@@ -340,6 +363,30 @@ func (p *Plugin) HTTPTransportPreAuthHook(ctx *schemas.BifrostContext, req *sche
 		p.metrics.requests.Add(context.Background(), 1, p.metrics.verifiedOpt)
 	}
 	return nil, nil
+}
+
+func (p *Plugin) verifyToken(ctx context.Context, entry *issuerEntry, issuer, token string) (oidcutil.Claims, *schemas.HTTPResponse) {
+	strictClaims := entry.cfg.SubjectClaim != "" || entry.mtlsBinding != MTLSBindingOff
+	verify := entry.verifier.Verify
+	if strictClaims {
+		verify = entry.verifier.VerifyStrictClaims
+	}
+	claims, err := verify(ctx, token)
+	if errors.Is(err, oidcutil.ErrTokenLifetime) {
+		return oidcutil.Claims{}, p.reject("token_lifetime_exceeded", "Bearer token lifetime is missing or exceeds the allowed maximum.")
+	}
+	if errors.Is(err, oidcutil.ErrInvalidClaimEncoding) {
+		if entry.cfg.SubjectClaim != "" {
+			return oidcutil.Claims{}, p.rejectSubjectMapping()
+		}
+		return oidcutil.Claims{}, p.reject("invalid_token", "Bearer token claims are malformed.")
+	}
+	if err != nil {
+		// Upstream verification errors can quote registered claim values.
+		p.log.Warn("jwtauth: bearer token verification failed", "issuer", issuer)
+		return oidcutil.Claims{}, p.reject("invalid_token", "Bearer token verification failed.")
+	}
+	return claims, nil
 }
 
 func (p *Plugin) rejectSubjectMapping() *schemas.HTTPResponse {

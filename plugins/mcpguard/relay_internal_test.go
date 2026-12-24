@@ -36,7 +36,7 @@ func TestRelayRegisterCloseRaceNoOrphanRoutes(t *testing.T) {
 						Scheme: target.Scheme,
 						Host:   target.Host,
 						Path:   target.Path + "/" + string(rune('a'+w)) + "/" + string(rune('a'+(j%26))),
-					})
+					}, false)
 					if wasClosed && regErr == nil {
 						t.Errorf("iter %d worker %d: Register succeeded after Close returned (url=%q)", iter, w, routeURL)
 					}
@@ -68,7 +68,7 @@ func TestRelayRegisterCloseRaceNoOrphanRoutes(t *testing.T) {
 			t.Fatalf("iter %d: leaked route state after Close: closed=%v byToken=%d byKey=%d lru=%d",
 				iter, closed, byTokenLen, byKeyLen, lruLen)
 		}
-		if routeURL, regErr := r.Register("post-close", target); regErr == nil {
+		if routeURL, regErr := r.Register("post-close", target, false); regErr == nil {
 			t.Fatalf("iter %d: expected Register after Close to fail, got %q", iter, routeURL)
 		}
 	}
@@ -96,7 +96,7 @@ func TestRelayUnexpectedServeExitClearsActive(t *testing.T) {
 		t.Fatal("expected Active() to become false after unexpected Serve exit")
 	}
 	target, _ := url.Parse("https://mcp.example.com/v1")
-	if routeURL, regErr := r.Register("after-exit", target); regErr == nil {
+	if routeURL, regErr := r.Register("after-exit", target, false); regErr == nil {
 		t.Fatalf("expected Register to fail after Serve exit, got %q", routeURL)
 	}
 }

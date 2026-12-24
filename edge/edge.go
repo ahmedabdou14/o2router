@@ -30,6 +30,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"golang.org/x/sync/semaphore"
 
+	"github.com/ahmedabdou14/o2router/internal/clientcert"
 	"github.com/ahmedabdou14/o2router/internal/clientip"
 	"github.com/ahmedabdou14/o2router/internal/livepolicy"
 	"github.com/ahmedabdou14/o2router/internal/netutil"
@@ -111,6 +112,17 @@ type Config struct {
 	// Only code that enables a consumer which blanks the header in its pre-auth hook
 	// may set it; otherwise passthrough routes would send the client IP upstream.
 	EmitClientIPHeader bool `json:"-" yaml:"-"`
+
+	// EmitClientCertHeader makes Wrap stamp the verified peer certificate
+	// thumbprint into clientcert.Header for an in-process pre-auth consumer
+	// (jwtauth) after stripping inbound headers. Only the gateway sets this when
+	// jwtauth is installed; otherwise MCP clients with wildcard AllowedExtraHeaders
+	// could forward the header upstream.
+	EmitClientCertHeader bool `json:"-" yaml:"-"`
+
+	// ClientCert enables opt-in RFC 8705 peer TLS client certificate thumbprint
+	// extraction from direct mTLS connections or a trusted-proxy header.
+	ClientCert ClientCertConfig `json:"client_cert,omitzero" yaml:"client_cert,omitempty"`
 
 	// RestrictCORS, when true, strips Access-Control-Allow-Credentials and any CORS
 	// response headers for origins not listed in AllowedOrigins (closing Bifrost's
@@ -223,20 +235,23 @@ func newEdgeMetrics(m metric.Meter, listener string) edgeMetrics {
 
 // Middleware wraps a fasthttp.RequestHandler with edge protections.
 type Middleware struct {
-	cfg          Config
-	routes       *routeTable
-	budget       *semaphore.Weighted
-	trusted      []netip.Prefix
-	hops         int
-	allowedCIDRs []netip.Prefix
-	origins      map[string]struct{}
-	stripExact   []string
-	preserveBF   map[string]struct{}
-	maxHeaders   int
-	log          *slog.Logger
-	readyCheck   ReadyFunc
-	metrics      edgeMetrics
-	refusedCount atomic.Int64
+	cfg              Config
+	routes           *routeTable
+	budget           *semaphore.Weighted
+	trusted          []netip.Prefix
+	hops             int
+	allowedCIDRs     []netip.Prefix
+	origins          map[string]struct{}
+	stripExact       []string
+	preserveBF       map[string]struct{}
+	clientCertHeader string
+	clientCertFormat ClientCertHeaderFormat
+	clientCertHops   int
+	maxHeaders       int
+	log              *slog.Logger
+	readyCheck       ReadyFunc
+	metrics          edgeMetrics
+	refusedCount     atomic.Int64
 }
 
 var corsResponseHeaders = []string{
@@ -321,6 +336,9 @@ func validateEdgeConfig(cfg *Config) error {
 	if cfg.TrustedProxyHops > 0 && len(cfg.TrustedProxies) == 0 {
 		return errors.New("edge: trusted_proxy_hops requires trusted_proxies")
 	}
+	if err := validateClientCertConfig(cfg); err != nil {
+		return err
+	}
 	return validateRouteConfig(cfg)
 }
 
@@ -347,15 +365,18 @@ func validateRouteConfig(cfg *Config) error {
 
 func buildMiddleware(cfg Config, trusted, allowedCIDRs []netip.Prefix, log *slog.Logger) *Middleware {
 	m := &Middleware{
-		cfg:          cfg,
-		trusted:      trusted,
-		hops:         max(cfg.TrustedProxyHops, 1),
-		allowedCIDRs: allowedCIDRs,
-		origins:      make(map[string]struct{}, len(cfg.AllowedOrigins)),
-		stripExact:   append([]string(nil), cfg.StripHeaders...),
-		preserveBF:   map[string]struct{}{"x-bf-vk": {}},
-		maxHeaders:   cfg.MaxHeaders,
-		log:          log,
+		cfg:              cfg,
+		trusted:          trusted,
+		hops:             max(cfg.TrustedProxyHops, 1),
+		allowedCIDRs:     allowedCIDRs,
+		origins:          make(map[string]struct{}, len(cfg.AllowedOrigins)),
+		stripExact:       append([]string(nil), cfg.StripHeaders...),
+		preserveBF:       map[string]struct{}{"x-bf-vk": {}},
+		clientCertHeader: cfg.ClientCert.Header,
+		clientCertFormat: cfg.ClientCert.HeaderFormat,
+		clientCertHops:   cfg.ClientCert.HeaderHops,
+		maxHeaders:       cfg.MaxHeaders,
+		log:              log,
 	}
 	if m.maxHeaders <= 0 {
 		m.maxHeaders = 100
@@ -444,12 +465,13 @@ func (m *Middleware) Wrap(next fasthttp.RequestHandler) fasthttp.RequestHandler 
 		}
 
 		ctx.Request.Header.Del(clientip.Header)
+		ctx.Request.Header.Del(clientcert.Header)
 
 		var start time.Time
 		if m.metrics.duration != nil {
 			start = time.Now()
 		}
-		client, clientOK, admitted := m.admit(ctx, method, rawPath)
+		client, clientOK, thumbprint, certOK, admitted := m.admit(ctx, method, rawPath)
 		if !admitted {
 			m.recordRequest(ctx.Response.StatusCode(), start)
 			return
@@ -457,6 +479,7 @@ func (m *Middleware) Wrap(next fasthttp.RequestHandler) fasthttp.RequestHandler 
 
 		m.stripInboundHeaders(ctx)
 		m.forwardClientIP(ctx, client, clientOK)
+		m.forwardClientCert(ctx, thumbprint, certOK)
 
 		originAllowed := m.isAllowedOrigin(ctx)
 		next(ctx)
@@ -518,24 +541,31 @@ func (m *Middleware) recordRequest(status int, start time.Time) {
 }
 
 // admit runs every refusal check in order, reading the body last, and returns the
-// resolved client address. A false admitted means the request was already refused.
-func (m *Middleware) admit(ctx *fasthttp.RequestCtx, method, rawPath string) (client netip.Addr, clientOK, admitted bool) {
+// resolved client address and optional peer certificate thumbprint. A false
+// admitted means the request was already refused.
+func (m *Middleware) admit(ctx *fasthttp.RequestCtx, method, rawPath string) (client netip.Addr, clientOK bool, thumbprint string, certOK, admitted bool) {
 	if invalidPath(rawPath) {
 		m.refuse(ctx, fasthttp.StatusBadRequest, "invalid_path", "The request path is not valid.")
-		return client, false, false
+		return client, false, "", false, false
 	}
 
 	if m.cfg.HardenHeaders && !m.checkHeaders(ctx) {
-		return client, false, false
+		return client, false, "", false, false
 	}
 
 	client, clientOK = m.ClientIP(ctx)
 	if clientOK {
 		ctx.SetUserValue(clientip.Key, client)
 	}
+	if m.cfg.ClientCert.Enabled {
+		thumbprint, certOK = m.ClientCertThumbprint(ctx)
+		if certOK {
+			ctx.SetUserValue(clientcert.Key, thumbprint)
+		}
+	}
 	nets := livepolicy.Part(livepolicy.From(ctx), "edge", m.allowedCIDRs)
 	if len(nets) > 0 && !m.checkClientCIDR(ctx, nets, client, clientOK) {
-		return client, clientOK, false
+		return client, clientOK, thumbprint, certOK, false
 	}
 
 	takesBody := true
@@ -544,25 +574,26 @@ func (m *Middleware) admit(ctx *fasthttp.RequestCtx, method, rawPath string) (cl
 		takesBody = tb
 		if !allowed {
 			m.refuse(ctx, fasthttp.StatusNotFound, "route_not_found", "This route is not exposed.")
-			return client, clientOK, false
+			return client, clientOK, thumbprint, certOK, false
 		}
 	}
 
 	if (m.cfg.MaxBody > 0 || m.budget != nil) && !m.readBody(ctx, takesBody) {
-		return client, clientOK, false
+		return client, clientOK, thumbprint, certOK, false
 	}
-	return client, clientOK, true
+	return client, clientOK, thumbprint, certOK, true
 }
 
 // Status returns a secret-free summary of edge configuration and counters.
 func (m *Middleware) Status() map[string]any {
 	return map[string]any{
-		"mode":           string(m.cfg.Mode),
-		"allowed_groups": m.cfg.AllowedGroups,
-		"harden_headers": m.cfg.HardenHeaders,
-		"restrict_cors":  m.cfg.RestrictCORS,
-		"max_body_bytes": m.cfg.MaxBody,
-		"refused_total":  m.refusedCount.Load(),
+		"mode":                string(m.cfg.Mode),
+		"allowed_groups":      m.cfg.AllowedGroups,
+		"harden_headers":      m.cfg.HardenHeaders,
+		"restrict_cors":       m.cfg.RestrictCORS,
+		"max_body_bytes":      m.cfg.MaxBody,
+		"client_cert_enabled": m.cfg.ClientCert.Enabled,
+		"refused_total":       m.refusedCount.Load(),
 	}
 }
 
@@ -702,6 +733,9 @@ func (m *Middleware) stripInboundHeaders(ctx *fasthttp.RequestCtx) {
 	// Bifrost takes x-request-id as the request id, so a caller could reuse one to
 	// collide log, trace, and usage records.
 	ctx.Request.Header.Del("x-request-id")
+	if m.clientCertHeader != "" {
+		ctx.Request.Header.Del(m.clientCertHeader)
+	}
 	for _, h := range m.stripExact {
 		ctx.Request.Header.Del(h)
 	}

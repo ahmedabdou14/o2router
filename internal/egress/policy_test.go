@@ -223,6 +223,49 @@ func TestResolveParsesTrailingDotLiteralsWithoutDNS(t *testing.T) {
 	}
 }
 
+type stubResolver func(ctx context.Context, network, host string) ([]netip.Addr, error)
+
+func (f stubResolver) LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error) {
+	return f(ctx, network, host)
+}
+
+func TestResolveReturnsErrLookupFailedNotErrBlocked(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		resolver Resolver
+	}{
+		{
+			name: "resolver_error",
+			resolver: stubResolver(func(context.Context, string, string) ([]netip.Addr, error) {
+				return nil, errors.New("no such host")
+			}),
+		},
+		{
+			name: "empty_answer",
+			resolver: stubResolver(func(context.Context, string, string) ([]netip.Addr, error) {
+				return nil, nil
+			}),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pol, err := NewPolicy(Options{Resolver: tc.resolver})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = pol.Resolve(t.Context(), "headless.svc.cluster.local")
+			if !errors.Is(err, ErrLookupFailed) {
+				t.Fatalf("Resolve error = %v, want ErrLookupFailed", err)
+			}
+			if errors.Is(err, ErrBlocked) {
+				t.Fatalf("Resolve error = %v must not match ErrBlocked", err)
+			}
+		})
+	}
+}
+
 func TestUninitializedPolicyFailsClosed(t *testing.T) {
 	t.Parallel()
 	addr := netip.MustParseAddr("1.1.1.1")

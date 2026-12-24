@@ -142,6 +142,32 @@
             "type": "string"
           }
         },
+        "client_cert": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "require_verified_chain": {
+              "type": "boolean"
+            },
+            "header": {
+              "type": "string"
+            },
+            "header_format": {
+              "type": "string",
+              "enum": [
+                "thumbprint",
+                "pem",
+                "xfcc"
+              ]
+            },
+            "header_hops": {
+              "type": "integer"
+            }
+          },
+          "additionalProperties": false
+        },
         "restrict_cors": {
           "type": "boolean"
         },
@@ -299,6 +325,32 @@
               "items": {
                 "type": "string"
               }
+            },
+            "client_cert": {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "require_verified_chain": {
+                  "type": "boolean"
+                },
+                "header": {
+                  "type": "string"
+                },
+                "header_format": {
+                  "type": "string",
+                  "enum": [
+                    "thumbprint",
+                    "pem",
+                    "xfcc"
+                  ]
+                },
+                "header_hops": {
+                  "type": "integer"
+                }
+              },
+              "additionalProperties": false
             },
             "restrict_cors": {
               "type": "boolean"
@@ -696,6 +748,14 @@
                       "integer"
                     ],
                     "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+                  },
+                  "mtls_binding": {
+                    "type": "string",
+                    "enum": [
+                      "off",
+                      "optional",
+                      "required"
+                    ]
                   }
                 },
                 "additionalProperties": false
@@ -719,6 +779,14 @@
                 "integer"
               ],
               "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+            },
+            "mtls_binding": {
+              "type": "string",
+              "enum": [
+                "off",
+                "optional",
+                "required"
+              ]
             }
           },
           "additionalProperties": false
@@ -1853,8 +1921,21 @@
               ],
               "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
             },
+            "token_exchange_timeout": {
+              "type": [
+                "string",
+                "integer"
+              ],
+              "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+            },
             "max_redirects": {
               "type": "integer"
+            },
+            "strip_caller_headers": {
+              "type": [
+                "null",
+                "boolean"
+              ]
             },
             "default_tool_policy": {
               "type": "string"
