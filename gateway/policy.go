@@ -11,11 +11,13 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/valyala/fasthttp"
 
 	"github.com/ahmedabdou14/o2router/internal/cfgutil"
 	"github.com/ahmedabdou14/o2router/internal/livepolicy"
 	"github.com/ahmedabdou14/o2router/internal/netutil"
+	"github.com/ahmedabdou14/o2router/plugin"
 )
 
 // PolicyProvider reads a complete o2router.yaml configuration on a reload
@@ -38,9 +40,18 @@ type policyReload struct {
 	mu        sync.Mutex
 	load      PolicyProvider
 	active    livepolicy.Publisher
-	compilers map[string]livepolicy.Compiler
+	compilers map[string]sectionCompiler
 	statuses  map[string]func(*livepolicy.Snapshot) map[string]any
 	fixedHash [32]byte
+}
+
+// sectionCompiler compiles the reloadable fields of one config section.
+type sectionCompiler struct {
+	key     string
+	compile func(context.Context, any) (any, error)
+	// fields is set for a plugin.PolicyCompiler, whose input keeps its env.*
+	// references for Deps.DecodeSection. Nil means a built-in plugin.
+	fields []string
 }
 
 func newPolicyReload(src *policySource, entries []pluginEntry) (*policyReload, error) {
@@ -52,12 +63,12 @@ func newPolicyReload(src *policySource, entries []pluginEntry) (*policyReload, e
 	}
 	p := &policyReload{
 		load:      src.load,
-		compilers: make(map[string]livepolicy.Compiler),
+		compilers: make(map[string]sectionCompiler),
 		statuses:  make(map[string]func(*livepolicy.Snapshot) map[string]any),
 	}
 	for _, e := range entries {
-		if c, ok := e.plugin.(livepolicy.Compiler); ok {
-			p.compilers[e.plugin.GetName()] = c
+		if err := p.addCompiler(e.plugin); err != nil {
+			return nil, err
 		}
 		if s, ok := e.plugin.(interface {
 			PolicyStatus(*livepolicy.Snapshot) map[string]any
@@ -69,6 +80,30 @@ func newPolicyReload(src *policySource, entries []pluginEntry) (*policyReload, e
 		return nil, err
 	}
 	return p, nil
+}
+
+func (p *policyReload) addCompiler(bp schemas.BasePlugin) error {
+	var section string
+	var c sectionCompiler
+	switch impl := bp.(type) {
+	case plugin.PolicyCompiler:
+		section = impl.PolicySection()
+		c = sectionCompiler{livepolicy.SectionKey(section), impl.CompilePolicy, append([]string{}, impl.PolicyFields()...)}
+	case livepolicy.Compiler:
+		name, builtin := strings.CutPrefix(bp.GetName(), "o2router.")
+		if !builtin {
+			return nil
+		}
+		section = name
+		c = sectionCompiler{key: bp.GetName(), compile: impl.CompilePolicy}
+	default:
+		return nil
+	}
+	if _, taken := p.compilers[section]; taken {
+		return fmt.Errorf("o2router: plugin %q: policy section %q belongs to another plugin", bp.GetName(), section)
+	}
+	p.compilers[section] = c
+	return nil
 }
 
 // ReloadPolicy serializes reading, validating and publishing an entire
@@ -152,26 +187,52 @@ func (p *policyReload) compilePlugins(ctx context.Context, rawPlugins, parts, in
 		return nil, err
 	}
 	for name, raw := range plugins {
-		fullName := "o2router." + name
-		c := p.compilers[fullName]
+		c, live := p.compilers[name]
 		section, ok := raw.(map[string]any)
-		if c == nil || !ok || !sectionEnabled(section) {
+		if !live || !ok || !sectionEnabled(section) {
 			continue
 		}
 		section = maps.Clone(section)
-		input := splitPolicy(name, section)
 		plugins[name] = section
-		input, err := cfgutil.ResolveSecretRefs(input)
+		part, input, err := c.compileSection(ctx, name, section)
 		if err != nil {
 			return nil, fmt.Errorf("policy %s: %w", name, err)
 		}
-		parts[fullName], err = c.CompilePolicy(ctx, input)
-		if err != nil {
-			return nil, fmt.Errorf("policy %s: %w", name, err)
-		}
-		inputs[fullName] = input
+		parts[c.key], inputs[c.key] = part, input
 	}
 	return plugins, nil
+}
+
+// compileSection moves the reloadable fields out of section, leaving the
+// restart-only ones, and returns the compiled policy with its fingerprint input.
+func (c sectionCompiler) compileSection(ctx context.Context, name string, section map[string]any) (any, json.RawMessage, error) {
+	var raw any
+	if c.fields != nil {
+		raw = takeFields(section, c.fields)
+	} else {
+		raw = splitPolicy(name, section)
+	}
+	resolved, err := cfgutil.ResolveSecretRefs(raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Encode before compiling: a compiler that edits its input must not hide a
+	// change from the fingerprint.
+	input, err := json.Marshal(resolved)
+	if err != nil {
+		return nil, nil, err
+	}
+	if c.fields == nil {
+		raw = resolved
+	}
+	part, err := c.compile(ctx, raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	if part == nil {
+		return nil, nil, errors.New("compiled to a nil policy")
+	}
+	return part, input, nil
 }
 
 func (g *Gateway) moduleStatus() map[string]any {
@@ -192,20 +253,24 @@ func (g *Gateway) moduleStatus() map[string]any {
 	return modules
 }
 
+func takeFields(section map[string]any, fields []string) map[string]any {
+	taken := make(map[string]any)
+	for _, k := range fields {
+		if v, ok := section[k]; ok {
+			taken[k] = v
+			delete(section, k)
+		}
+	}
+	return taken
+}
+
 func splitPolicy(name string, fixed map[string]any) any {
 	dynamic := make(map[string]any)
 	switch name {
-	case "pii", "limits":
-		fields := []string{"mode", "entities", "overrides"}
-		if name == "limits" {
-			fields = []string{"rules", "overrides"}
-		}
-		for _, k := range fields {
-			if v, ok := fixed[k]; ok {
-				dynamic[k] = v
-				delete(fixed, k)
-			}
-		}
+	case "pii":
+		return takeFields(fixed, []string{"mode", "entities", "overrides"})
+	case "limits":
+		return takeFields(fixed, []string{"rules", "overrides"})
 	case "routing":
 		if presets, ok := fixed["presets"].(map[string]any); ok {
 			rest := maps.Clone(presets)

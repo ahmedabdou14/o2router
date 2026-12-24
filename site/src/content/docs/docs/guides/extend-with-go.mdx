@@ -58,9 +58,11 @@ For streaming handlers, keep the request context alive until the stream ends. Wh
 | --- | --- |
 | `plugin.Factory` | `Name` (the key under `plugins:`), `Placement` and `Order` (where the plugin runs), and `New`, which builds the plugin from its raw config section |
 | `plugin.Deps` | Runtime dependencies passed to `New`: `Logger` (`*slog.Logger`), `Meter` (OpenTelemetry), `Status` (`*StatusRegistry`), and `Egress` (the process outbound HTTP policy) |
+| `Deps.NewHTTPClient` | Builds an [`*http.Client` that follows the gateway's outbound policy](#call-an-http-service) |
 | `Deps.DecodeSection` | Strictly decodes the raw section into your config struct after resolving whole-value `env.VAR` references, each exactly once. Keys are case-sensitive, and a `time.Duration` field takes `"30s"` style strings or integer nanoseconds |
 | `plugin.StatusRegistry` | `Register(name, fn)` adds a secret-free snapshot to `GET /api/o2router/status` |
 | `plugin.Drainer` | Optional `EndRequests(ctx) (int, error)` so the gateway can settle open requests if `drain_timeout` expires. Drainers run in parallel and share one settle deadline |
+| `plugin.PolicyCompiler` | Optional. Lets [`ReloadPolicy` change selected settings](#reload-settings-without-a-restart). Read them with `plugin.PolicyFrom` |
 
 `New` returns a Bifrost `schemas.BasePlugin`. Implement the hook interfaces you need, such as `schemas.LLMPlugin` for `PreLLMHook` and `PostLLMHook`.
 
@@ -72,29 +74,42 @@ type taggerConfig struct {
 	Environment string `json:"environment,omitempty"`
 }
 
+const taggerSection = "custom_tagger"
+
 type taggerPlugin struct {
 	env string
 	log *slog.Logger
 }
 
-var _ schemas.LLMPlugin = (*taggerPlugin)(nil)
+var (
+	_ schemas.LLMPlugin     = (*taggerPlugin)(nil)
+	_ plugin.PolicyCompiler = (*taggerPlugin)(nil)
+)
 
 func (p *taggerPlugin) GetName() string { return "custom.tagger" }
 func (p *taggerPlugin) Cleanup() error  { return nil }
+
+func (p *taggerPlugin) PolicySection() string  { return taggerSection }
+func (p *taggerPlugin) PolicyFields() []string { return []string{"environment"} }
+
+func (p *taggerPlugin) CompilePolicy(_ context.Context, raw any) (any, error) {
+	return taggerEnvironment(raw)
+}
 
 func (p *taggerPlugin) PreRequestHook(_ *schemas.BifrostContext, _ *schemas.BifrostRequest) error {
 	return nil
 }
 
-func (p *taggerPlugin) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+func (p *taggerPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
 	if req != nil {
 		provider, model, _ := req.GetRequestFields()
-		p.log.Debug("custom tagger observed request", "environment", p.env, "provider", provider, "model", model)
+		p.log.Debug("custom tagger observed request", "environment", plugin.PolicyFrom(ctx, p, p.env), "provider", provider, "model", model)
 	}
 	return req, nil, nil
 }
 
-func (p *taggerPlugin) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+func (p *taggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	p.log.Debug("custom tagger observed response", "environment", plugin.PolicyFrom(ctx, p, p.env), "failed", bifrostErr != nil)
 	return resp, bifrostErr, nil
 }
 ```
@@ -104,24 +119,32 @@ Never log prompts, PII, tokens, or key secrets from a plugin.
 ## 2. Register a factory
 
 ```go
+// taggerEnvironment serves both startup and reload, so they share validation.
+func taggerEnvironment(raw any) (string, error) {
+	var cfg taggerConfig
+	if err := (plugin.Deps{}).DecodeSection(raw, &cfg); err != nil {
+		return "", fmt.Errorf("custom_tagger config: %w", err)
+	}
+	if cfg.Environment == "" {
+		return "production", nil
+	}
+	return cfg.Environment, nil
+}
+
 func taggerFactory() plugin.Factory {
 	return plugin.Factory{
-		Name:      "custom_tagger",
+		Name:      taggerSection,
 		Placement: schemas.PluginPlacementPostBuiltin,
 		Order:     100,
 		New: func(_ context.Context, raw any, deps plugin.Deps) (schemas.BasePlugin, error) {
-			var cfg taggerConfig
-			if err := deps.DecodeSection(raw, &cfg); err != nil {
-				return nil, fmt.Errorf("custom_tagger config: %w", err)
+			env, err := taggerEnvironment(raw)
+			if err != nil {
+				return nil, err
 			}
-			if cfg.Environment == "" {
-				cfg.Environment = "production"
-			}
-			p := &taggerPlugin{env: cfg.Environment, log: deps.Logger}
-			deps.Status.Register("custom_tagger", func() any {
-				return map[string]any{"enabled": true, "environment": p.env}
+			deps.Status.Register(taggerSection, func() any {
+				return map[string]any{"enabled": true}
 			})
-			return p, nil
+			return &taggerPlugin{env: env, log: deps.Logger}, nil
 		},
 	}
 }
@@ -172,6 +195,45 @@ go build -o custom-o2router ./examples/custom-image
 ```
 
 `examples/custom-image/Dockerfile` builds the same program into a container image.
+
+## Call an HTTP service
+
+Build the client in the factory with `deps.NewHTTPClient`. It trusts the gateway's CA bundle, uses its explicit proxy, ignores `HTTP_PROXY`, refuses redirects, and refuses private, loopback and cloud metadata addresses.
+
+`deps` is a copy, so adjust it for the endpoint you call. Set `AllowPrivate` only when the operator chooses the URL, never for a URL from a request:
+
+```go
+deps.Egress.Timeout = 5 * time.Second
+deps.Egress.AllowPrivate = true
+client, err := deps.NewHTTPClient()
+```
+
+Use `errors.Is` with `plugin.ErrEgressBlocked` or `plugin.ErrRedirectRefused` to tell a refusal from an outage. When you embed the gateway, set the policy for every plugin at once:
+
+```go
+gw, err := o2router.New(ctx, o2router.WithEgress(o2router.EgressOptions{
+	AllowCIDRs: []string{"10.20.0.0/16"},
+}))
+```
+
+`WithEgress` replaces the `egress` section and `TLS_CA_FILE`. [Load the file first](/docs/settings/process-and-egress/#trust-a-private-ca-and-route-outbound-http) if you want to extend them.
+
+## Reload settings without a restart
+
+The tagger above implements `plugin.PolicyCompiler`, so its `environment` can change through [`-reload-policy` or `ReloadPolicy`](/docs/settings/process-and-egress/#reload-policy-without-restarting):
+
+- `PolicySection` is the plugin's key under `plugins:`.
+- `PolicyFields` lists the top-level keys that can change. Any other change to the section rejects the reload. Never list a key that can hold a credential, because the private status endpoint shows a hash of these values.
+- `CompilePolicy` validates those keys and returns an immutable value. It must not change the plugin, because the gateway discards the result if any other section is invalid.
+
+`plugin.PolicyFrom(ctx, p, p.env)` returns the value for the request's own revision, or the startup value when live policy is off. A request keeps its revision until its response ends, so both hooks of the tagger always agree. Ask for the exact type `CompilePolicy` returns. `PolicyFrom` panics on any other type instead of quietly using the startup value.
+
+`PreRequestHook`, `PreLLMHook`, `PostLLMHook` and `HTTPTransportStreamChunkHook` can use `ctx` directly. In the other transport hooks `ctx` does not carry the revision, so `PolicyFrom` returns the startup value:
+
+- In `HTTPTransportPreAuthHook` and `HTTPTransportPreHook`, pass `ctx.Root().GetParentCtxWithUserValues()` instead, and do not keep it after the hook returns.
+- For `HTTPTransportResponseHeadersHook` and `HTTPTransportPostHook`, save the policy in the pre hook with `ctx.SetValue` and read it back.
+
+A status callback has no request, so report counters and fixed settings there. `modules.policy.hash` on the private status endpoint identifies the active revision.
 
 ## Testing
 

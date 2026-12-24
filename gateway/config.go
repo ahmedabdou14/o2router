@@ -13,7 +13,11 @@ import (
 	"github.com/ahmedabdou14/o2router/edge"
 	"github.com/ahmedabdou14/o2router/internal/cfgutil"
 	"github.com/ahmedabdou14/o2router/internal/egress"
+	"github.com/ahmedabdou14/o2router/plugin"
 )
+
+// EgressConfig is the o2router.yaml egress section.
+type EgressConfig = egress.Config
 
 // FileConfig is the declarative o2router.yaml schema. When no o2router.yaml is
 // present, O2 Router runs as stock Bifrost OSS with zero extra plugins enabled.
@@ -24,7 +28,7 @@ type FileConfig struct {
 	DrainTimeout time.Duration   `json:"drain_timeout,omitempty" yaml:"drain_timeout,omitempty"`
 	Edge         *edge.Config    `json:"edge,omitempty" yaml:"edge,omitempty"`
 	AdminAPI     *AdminAPIConfig `json:"admin_api,omitempty" yaml:"admin_api,omitempty"`
-	Egress       *egress.Config  `json:"egress,omitempty" yaml:"egress,omitempty"`
+	Egress       *EgressConfig   `json:"egress,omitempty" yaml:"egress,omitempty"`
 	Cluster      *cluster.Config `json:"cluster,omitempty" yaml:"cluster,omitempty"`
 	Plugins      map[string]any  `json:"plugins,omitempty" yaml:"plugins,omitempty"`
 }
@@ -35,7 +39,7 @@ type LoadedConfig struct {
 	// Found reports whether the file exists.
 	Found bool
 	// Egress is the outbound policy from the egress section and TLS_CA_FILE.
-	Egress egress.Options
+	Egress plugin.EgressOptions
 }
 
 // LoadFileConfig reads an optional o2router.yaml with env.* references resolved
@@ -64,7 +68,7 @@ func LoadFileConfig(path, tlsCAFile string) (LoadedConfig, error) {
 	if err != nil {
 		return LoadedConfig{}, wrap(err)
 	}
-	var egCfg egress.Config
+	var egCfg EgressConfig
 	if cfg.Egress != nil {
 		egCfg = *cfg.Egress
 	}

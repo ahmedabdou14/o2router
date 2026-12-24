@@ -15,6 +15,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
@@ -180,7 +181,7 @@ func NewTransport(opts Options) (*http.Transport, error) {
 		return nil, err
 	}
 	return &http.Transport{
-		Proxy:                  proxyFunc(proxyURL, opts.ProxyBypass, pol),
+		Proxy:                  proxyFunc(proxyURL, slices.Clone(opts.ProxyBypass), pol),
 		DialContext:            pol.DialContext,
 		ForceAttemptHTTP2:      true,
 		MaxIdleConns:           defaultMaxIdleConns,
