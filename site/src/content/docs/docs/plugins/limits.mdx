@@ -17,14 +17,18 @@ Give each virtual key a rate limit and a monthly budget. This example uses local
 
 - Rules for `vk`, `team`, `customer` and `user` apply only to requests that carry that identity, from a virtual key, [`plugins.jwtauth`](/docs/configuration/#multi-issuer-jwt-auth-pluginsjwtauth) or [`plugins.apikeys`](/docs/configuration/#o2-router-api-keys-pluginsapikeys). A request without it is not counted by that rule. A `global` rule counts every request.
 - Budgets price responses with the engine's model catalog, including your pricing overrides. A model with no catalog price costs zero and never draws down a budget.
-- `backend: memory` needs nothing else and counts per process. With more than one replica use `backend: valkey` and `valkey_url`, so all replicas share one count.
+- `backend: memory` needs nothing else and counts per process. With more than one replica use `backend: valkey` and `valkey_url`, or `backend: postgres` and `postgres.dsn`, so all replicas share one count.
 
 ## Options
 
 | Key | Default | What it does |
 | --- | --- | --- |
-| `backend` | `memory` | `memory` or `valkey`. Setting only `valkey_url` selects `valkey`. |
-| `fail_mode` | `fail_open` | What happens while Valkey is unreachable: `fail_open` admits, `fail_closed` answers `503`, `local_fallback` enforces the rules per process. |
+| `backend` | `memory` | `memory`, `valkey`, or `postgres`. Setting only `valkey_url` selects `valkey`. Setting only `postgres.dsn` selects `postgres`. The two stores cannot both be set. |
+| `fail_mode` | `fail_open` | What happens while Valkey or Postgres is unreachable: `fail_open` admits, `fail_closed` answers `503`, `local_fallback` enforces the rules per process. |
+| `postgres.dsn` | none | Postgres connection string for `backend: postgres`. Use a whole-value `env.*` reference. It is never logged or returned by status. |
+| `rolling.enabled` | off | Count per-minute limits in 1 second buckets over 61 seconds, with an 11 second burst ceiling, on the memory store. Postgres always uses those windows. |
+| `priority.enabled` | off | Reserve `reserved_floor_percent` (default 30) for the protected tier. Other tiers shed with `429` when utilization crosses `shed_above`. The tier is the `X-O2-Priority` header, or the `o2_priority` extra parameter. |
+| `pressure.enabled` | off | Halve admission headroom for a provider and model after an upstream `429`, then add it back after quiet minutes. |
 | `rules[]` | none | One entry per `scope` (`vk`, `team`, `customer`, `user`, `global`) with `requests_per_minute`, `tokens_per_minute`, `max_in_flight`, `quotas` and `budgets`. Zero or unset means no limit. |
 | `rules[].quotas[]` | none | `window` plus `max_requests` or `max_tokens`, each up to 2^53. |
 | `rules[].budgets[]` | none | `window`, `limit_usd` (from `0.000001`) and optional `alert_thresholds`, fractions between 0 and 1. |
@@ -76,7 +80,8 @@ Read `error.message` for the scope and any quota window. Check its rule and any 
 | `429` | `tokens` | Tokens per minute, or a quota's `max_tokens`. |
 | `429` | `in_flight` | All slots are busy. Reduce parallel requests and close abandoned streams. |
 | `402` | `budget_exceeded` | The budget for the window is spent. `Retry-After` runs to the end of the window. |
-| `503` | `limiter_unavailable` | Valkey is unreachable under `fail_mode: fail_closed`. |
+| `503` | `limiter_unavailable` | Valkey or Postgres is unreachable under `fail_mode: fail_closed`. |
+| `429` | `priority` | A lower priority tier was shed so the protected tier keeps its floor. |
 
 On the [private admin listener](/docs/configuration/#secret-free-inspection-endpoints), compare `modules.limits` in `GET /api/o2router/status` before and after the test. On an otherwise idle replica, `admitted_total` and `refused_total` each rise by one. These counters belong to the process even when Valkey shares the limits. If `refused_total` stays flat on the replica that returned `429`, check upstream provider limits and other gateway policies.
 

@@ -36,11 +36,11 @@ type ReadinessInput struct {
 	LogsStore     string
 	VectorStore   string
 	EncryptionKey bool
-	// LimitsBackend is plugins/limits' store ("memory" or "valkey"), empty when off.
+	// LimitsBackend is plugins/limits' store ("memory", "valkey", or "postgres"), empty when off.
 	LimitsBackend string
 	// LimitsBudgets reports that plugins/limits enforces USD budgets.
 	LimitsBudgets bool
-	// LimitsDegraded reports that plugins/limits cannot reach its Valkey now.
+	// LimitsDegraded reports that plugins/limits cannot reach Valkey or Postgres now.
 	LimitsDegraded bool
 	// Routing and BreakerShared describe plugins/routing and whether its circuit
 	// breaker state is shared through Valkey.
@@ -178,19 +178,21 @@ func EvaluateReadiness(cfg Config, in ReadinessInput) ReadinessReport {
 	return r.ReadinessReport
 }
 
-func (r *readiness) plugins(cfg Config, in ReadinessInput) {
-	switch in.LimitsBackend {
-	case "":
-		r.set("limits", StatusDisabled, "plugins/limits is off")
-	case BackendValkey:
-		if in.LimitsDegraded {
-			r.hazard("limits", "plugins/limits cannot reach Valkey, so its fail_mode applies and nothing is counted across nodes")
-		} else {
-			r.set("limits", StatusDistributed, "plugins/limits counts in Valkey")
-		}
-	default:
-		r.perNode("limits", "plugins/limits counts per node, so each node admits the full limit; use backend: valkey")
+const postgresBackend = "postgres"
+
+func sharedLimits(backend string) bool {
+	return backend == BackendValkey || backend == postgresBackend
+}
+
+func limitsStoreName(backend string) string {
+	if backend == postgresBackend {
+		return "Postgres"
 	}
+	return "Valkey"
+}
+
+func (r *readiness) plugins(cfg Config, in ReadinessInput) {
+	r.limitStore(in)
 	switch {
 	case !in.Routing:
 		r.set("circuit_breaker", StatusDisabled, "plugins/routing is off")
@@ -202,7 +204,7 @@ func (r *readiness) plugins(cfg Config, in ReadinessInput) {
 	switch in.APIKeysBackend {
 	case "":
 		r.set("apikeys", StatusDisabled, "plugins/apikeys is off")
-	case "postgres":
+	case postgresBackend:
 		r.set("apikeys", StatusDistributed, "plugins/apikeys replicates from Postgres into each node's mmap SQLite store")
 	default:
 		r.perNode("apikeys", "plugins/apikeys uses static config; revocation requires a rollout, use backend: postgres")
@@ -210,14 +212,30 @@ func (r *readiness) plugins(cfg Config, in ReadinessInput) {
 	switch {
 	case !cfg.BlockGovernance():
 		r.perNode("budgets", "Bifrost budget and rate limit counters are per node and overwrite each other in the database")
-	case in.LimitsBudgets && in.LimitsBackend == BackendValkey && in.LimitsDegraded:
-		r.hazard("budgets", "plugins/limits cannot reach Valkey, so USD budgets are not shared between nodes; Bifrost single-node governance writes remain blocked")
-	case in.LimitsBudgets && in.LimitsBackend == BackendValkey:
-		r.set("budgets", StatusDistributed, "distributed USD budgets run in plugins/limits on Valkey; Bifrost single-node governance writes remain blocked")
+	case in.LimitsBudgets && sharedLimits(in.LimitsBackend) && in.LimitsDegraded:
+		r.hazard("budgets", "plugins/limits cannot reach its shared store, so USD budgets are not shared between nodes; Bifrost single-node governance writes remain blocked")
+	case in.LimitsBudgets && sharedLimits(in.LimitsBackend):
+		r.set("budgets", StatusDistributed, "distributed USD budgets run in plugins/limits on "+limitsStoreName(in.LimitsBackend)+"; Bifrost single-node governance writes remain blocked")
 	case in.LimitsBudgets:
-		r.perNode("budgets", "plugins/limits budgets count per node on the memory backend, so each node allows the full budget; Bifrost single-node governance writes remain blocked; use plugins/limits with backend: valkey")
+		r.perNode("budgets", "plugins/limits budgets count per node on the memory backend, so each node allows the full budget; Bifrost single-node governance writes remain blocked; use plugins/limits with backend: valkey or backend: postgres")
 	default:
-		r.set("budgets", StatusBlocked, "management API writes that set Bifrost budgets or rate limits are refused because their counters are per node; set budgets in plugins/limits with Valkey")
+		r.set("budgets", StatusBlocked, "management API writes that set Bifrost budgets or rate limits are refused because their counters are per node; set budgets in plugins/limits with Valkey or Postgres")
+	}
+}
+
+func (r *readiness) limitStore(in ReadinessInput) {
+	switch in.LimitsBackend {
+	case "":
+		r.set("limits", StatusDisabled, "plugins/limits is off")
+	case BackendValkey, postgresBackend:
+		store := limitsStoreName(in.LimitsBackend)
+		if in.LimitsDegraded {
+			r.hazard("limits", "plugins/limits cannot reach "+store+", so its fail_mode applies and nothing is counted across nodes")
+			return
+		}
+		r.set("limits", StatusDistributed, "plugins/limits counts in "+store)
+	default:
+		r.perNode("limits", "plugins/limits counts per node, so each node admits the full limit; use backend: valkey or backend: postgres")
 	}
 }
 
