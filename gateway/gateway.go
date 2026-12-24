@@ -151,9 +151,11 @@ func WithClusterBus(bus cluster.EventBus) Option {
 	return func(o *options) { o.clusterBus = bus }
 }
 
-// WithEgress supplies the resolved outbound CA roots and proxy policy used by
-// gateway-owned HTTP clients such as admin_api.audit.webhook_url.
-func WithEgress(eg egress.Options) Option {
+// WithEgress sets the outbound HTTP policy for gateway-owned clients, such as
+// the audit webhook, and for plugin.Deps.Egress. It replaces the egress section
+// and TLS_CA_FILE. To extend them, start from LoadFileConfig. mcpguard keeps its
+// own address and host lists.
+func WithEgress(eg plugin.EgressOptions) Option {
 	return func(o *options) { o.egressOpts = eg }
 }
 
@@ -255,7 +257,10 @@ func (o *options) initDependencies() error {
 }
 
 func newGateway(o options) (*Gateway, error) {
-	names := make(map[string]bool, len(o.plugins))
+	names := make(map[string]bool, len(o.plugins)+1)
+	if o.policy != nil {
+		names[policyPin{}.GetName()] = true
+	}
 	for _, entry := range o.plugins {
 		name := entry.plugin.GetName()
 		if names[name] {
@@ -274,6 +279,9 @@ func newGateway(o options) (*Gateway, error) {
 		return nil, err
 	}
 	o.policy = nil
+	if policy != nil {
+		o.plugins = slices.Concat([]pluginEntry{policyPin{&policy.active}.entry()}, o.plugins)
+	}
 	admin, err := newAdminBind(o.adminCfg, o.host, o.port, o.logger)
 	if err != nil {
 		return nil, err

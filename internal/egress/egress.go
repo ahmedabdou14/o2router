@@ -15,6 +15,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
@@ -87,6 +88,16 @@ type Options struct {
 
 	// Resolver overrides DNS. Nil uses net.DefaultResolver.
 	Resolver Resolver
+}
+
+// Clone returns a copy whose lists can be changed independently. RootCAs is
+// still shared.
+func (o Options) Clone() Options {
+	o.AllowedHosts = slices.Clone(o.AllowedHosts)
+	o.AllowCIDRs = slices.Clone(o.AllowCIDRs)
+	o.DenyCIDRs = slices.Clone(o.DenyCIDRs)
+	o.ProxyBypass = slices.Clone(o.ProxyBypass)
+	return o
 }
 
 // Config is the o2router.yaml egress section.
@@ -180,7 +191,7 @@ func NewTransport(opts Options) (*http.Transport, error) {
 		return nil, err
 	}
 	return &http.Transport{
-		Proxy:                  proxyFunc(proxyURL, opts.ProxyBypass, pol),
+		Proxy:                  proxyFunc(proxyURL, slices.Clone(opts.ProxyBypass), pol),
 		DialContext:            pol.DialContext,
 		ForceAttemptHTTP2:      true,
 		MaxIdleConns:           defaultMaxIdleConns,

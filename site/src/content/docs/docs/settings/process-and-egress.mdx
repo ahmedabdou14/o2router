@@ -40,8 +40,9 @@ The gateway normally reads `o2router.yaml` once. To opt in, start it with `-relo
 - `plugins.routing.presets.<name>.models` on an existing preset, subject to its chain length and weights.
 - `plugins.pii.mode`, `entities`, and `overrides` on the enabled PII plugin. [Scoped PII rules](/docs/plugins/pii/#add-protection-for-a-customer-or-key) can only add to inherited protection.
 - `plugins.limits.rules` and `plugins.limits.overrides` on the enabled limits plugin. Existing counters and leases stay in their stores. Already admitted requests settle against their original rules, not the new caps; changing a cap does not reconstruct historical usage.
+- The fields that a custom Go plugin [lists as reloadable](/docs/guides/extend-with-go/#reload-settings-without-a-restart).
 
-A rejected reload leaves every section on its previous revision. Restore the earlier file and signal again to roll back. New public HTTP requests take the new revision; an active stream finishes under the one it started with. Verify `modules.policy.hash` on each replica's private `GET /api/o2router/status`. `loaded_at` is when that node published the revision, not the time of its latest signal.
+A rejected reload leaves every section on its previous revision. Restore the earlier file and signal again to roll back. New public HTTP requests take the new revision; an active stream finishes under the one it started with. Each turn on an open WebSocket takes the revision active when it starts. Verify `modules.policy.hash` on each replica's private `GET /api/o2router/status`. `loaded_at` is when that node published the revision, not the time of its latest signal.
 
 Go embedders can pass `gateway.WithPolicyProvider(initial, load)` to `gateway.New`, where `initial` is the configuration used to construct the gateway and plugins. Call `gw.ReloadPolicy(ctx)` on a change notification; `load` returns a complete `gateway.FileConfig`, for example from `gateway.ParseConfigBytes`. No signal listener is installed by this option. This does not reload Bifrost's `config.json`, API key rows, or MCP rules.
 
@@ -94,7 +95,7 @@ An inspection root in either bundle lets the inspection appliance read content a
 
 This policy applies to O2 Router HTTP clients such as identity discovery and audit webhooks. The dashboard's reverse proxy to its admin API and the `mcpguard` relay use the CA but dial directly. For model inference to an engine provider with its own CA, set `providers.<name>.network_config.ca_cert_pem` in [`config.json`](/docs/settings/engine/#point-a-provider-at-your-endpoint); `env.NAME` there holds the PEM contents, not a file path.
 
-A Go embedder can use `gateway.LoadFileConfig(path, os.Getenv("TLS_CA_FILE"))` and pass the returned `.Egress` to `gateway.WithEgress`. In a dashboard embed, use `dashboard.LoadFileConfig` and pass the policy as `dashboard.Options.Egress`.
+A Go embedder can use `gateway.LoadFileConfig(path, os.Getenv("TLS_CA_FILE"))` and pass the returned `.Egress` to `gateway.WithEgress`, adjusting it first if needed. `WithEgress` replaces the `egress` section and `TLS_CA_FILE`, and custom plugins receive the result in [`plugin.Deps`](/docs/guides/extend-with-go/#call-an-http-service). In a dashboard embed, use `dashboard.LoadFileConfig` and pass the policy as `dashboard.Options.Egress`.
 
 Verify with a call that uses the configured path, such as a dashboard sign-in against your internal identity provider or an [audit event delivered to your receiver](/docs/settings/admin-and-audit/#store-or-forward-audit-records). A passing local `/livez` alone does not test outbound TLS.
 

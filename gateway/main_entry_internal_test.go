@@ -221,3 +221,22 @@ func TestConstructorFailureCleansOnlyFilePlugins(t *testing.T) {
 		}
 	}
 }
+
+func TestFactoriesCannotChangeEachOthersEgress(t *testing.T) {
+	o := options{egressOpts: plugin.EgressOptions{DenyCIDRs: []string{"10.0.0.0/8"}}}
+	sections := map[string]any{}
+	var factories []plugin.Factory
+	for _, name := range []string{"one", "two"} {
+		sections[name] = map[string]any{"enabled": true}
+		factories = append(factories, plugin.Factory{Name: name, New: func(_ context.Context, _ any, deps plugin.Deps) (schemas.BasePlugin, error) {
+			if got := deps.Egress.DenyCIDRs[0]; got != "10.0.0.0/8" {
+				t.Errorf("factory %s received %s", name, got)
+			}
+			deps.Egress.DenyCIDRs[0] = "192.0.2.0/24"
+			return nil, nil
+		}})
+	}
+	if err := o.loadPlugins(t.Context(), sections, "o2router.yaml", factories); err != nil {
+		t.Fatal(err)
+	}
+}
