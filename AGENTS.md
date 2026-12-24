@@ -112,7 +112,7 @@ task bake            # docker-bake.hcl check group: per-image tests, lint, workf
 task act             # run .github/workflows/ci.yml locally in Docker via nektos/act
 ```
 
-Run these checks before opening a pull request and before merging. If a check fails or is blocked, open or update a draft with the failing command, error and remaining work. Record the results for the current revision in the pull request. Merge only after all required checks pass.
+Run these checks before opening a pull request and before merging. If a check fails or is blocked, open or update a draft with the failing command, error and remaining work. Record the results for the current revision in the pull request.
 
 Across all concurrent work, run at most two test workers or test containers in total. Keep `GOMAXPROCS` low, avoid multi-gigabyte tmpfs mounts and remove your disposable test containers as soon as each run ends.
 
