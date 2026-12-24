@@ -23,15 +23,16 @@ type EgressConfig = egress.Config
 // FileConfig is the declarative o2router.yaml schema. When no o2router.yaml is
 // present, O2 Router runs as stock Bifrost OSS with zero extra plugins enabled.
 type FileConfig struct {
-	Host         string          `json:"host,omitempty" yaml:"host,omitempty"`
-	Port         *int            `json:"port,omitempty" yaml:"port,omitempty"`
-	LogLevel     string          `json:"log_level,omitempty" yaml:"log_level,omitempty"`
-	DrainTimeout time.Duration   `json:"drain_timeout,omitempty" yaml:"drain_timeout,omitempty"`
-	Edge         *edge.Config    `json:"edge,omitempty" yaml:"edge,omitempty"`
-	AdminAPI     *AdminAPIConfig `json:"admin_api,omitempty" yaml:"admin_api,omitempty"`
-	Egress       *EgressConfig   `json:"egress,omitempty" yaml:"egress,omitempty"`
-	Cluster      *cluster.Config `json:"cluster,omitempty" yaml:"cluster,omitempty"`
-	Plugins      map[string]any  `json:"plugins,omitempty" yaml:"plugins,omitempty"`
+	Host          string               `json:"host,omitempty" yaml:"host,omitempty"`
+	Port          *int                 `json:"port,omitempty" yaml:"port,omitempty"`
+	LogLevel      string               `json:"log_level,omitempty" yaml:"log_level,omitempty"`
+	DrainTimeout  time.Duration        `json:"drain_timeout,omitempty" yaml:"drain_timeout,omitempty"`
+	Edge          *edge.Config         `json:"edge,omitempty" yaml:"edge,omitempty"`
+	AdminAPI      *AdminAPIConfig      `json:"admin_api,omitempty" yaml:"admin_api,omitempty"`
+	Egress        *EgressConfig        `json:"egress,omitempty" yaml:"egress,omitempty"`
+	ProviderRelay *ProviderRelayConfig `json:"provider_relay,omitempty" yaml:"provider_relay,omitempty"`
+	Cluster       *cluster.Config      `json:"cluster,omitempty" yaml:"cluster,omitempty"`
+	Plugins       map[string]any       `json:"plugins,omitempty" yaml:"plugins,omitempty"`
 }
 
 // LoadedConfig is o2router.yaml after LoadFileConfig.

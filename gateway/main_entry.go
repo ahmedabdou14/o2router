@@ -182,6 +182,10 @@ func (o *options) loadDefaults(fs *flag.FlagSet, f FileConfig) {
 	}
 	o.adminCfg = f.AdminAPI
 	o.edgeCfg = f.Edge
+	if f.ProviderRelay != nil {
+		c := cloneProviderRelayConfig(*f.ProviderRelay)
+		o.providerRelayCfg = &c
+	}
 }
 
 func watchPolicySignals(ctx context.Context, g *Gateway) func() {

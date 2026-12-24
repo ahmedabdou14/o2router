@@ -146,20 +146,21 @@ func TestLeafPackagesStayOffBifrostRuntime(t *testing.T) {
 		return strings.HasPrefix(dep, bifrost) || within(dep, sqlite)
 	}
 	rules := map[string]func(string) bool{
-		"plugin":             noRuntime,
-		"internal/settle":    noRuntime,
-		"edge":               noBifrost,
-		"dashboard":          noBifrost,
-		"cluster":            noBifrost,
-		"internal/cfgutil":   noBifrost,
-		"internal/version":   noBifrost,
-		"internal/oidcutil":  noBifrost,
-		"internal/adminrbac": noBifrost,
-		"internal/egress":    noBifrost,
-		"internal/netutil":   noBifrost,
-		"internal/routetree": noBifrost,
-		"internal/valkey":    noBifrost,
-		"cmd/o2router-ui":    noBifrost,
+		"plugin":                 noRuntime,
+		"internal/settle":        noRuntime,
+		"edge":                   noBifrost,
+		"dashboard":              noBifrost,
+		"cluster":                noBifrost,
+		"internal/cfgutil":       noBifrost,
+		"internal/version":       noBifrost,
+		"internal/oidcutil":      noBifrost,
+		"internal/adminrbac":     noBifrost,
+		"internal/egress":        noBifrost,
+		"internal/netutil":       noBifrost,
+		"internal/providerrelay": noBifrost,
+		"internal/routetree":     noBifrost,
+		"internal/valkey":        noBifrost,
+		"cmd/o2router-ui":        noBifrost,
 	}
 	for dir, forbidden := range rules {
 		pkgs := goList(t, module+"/"+dir+"/...")
