@@ -192,6 +192,8 @@ func TestReadinessBudgets(t *testing.T) {
 		{"limits off", on, "", false, false, cluster.StatusBlocked, cluster.StatusDisabled},
 		{"guard off", cluster.Config{Enabled: true, BlockSingleNodeGovernance: &off}, "valkey", true, false, cluster.StatusSingleNodeOnly, cluster.StatusDistributed},
 		{"valkey down", on, "valkey", true, true, cluster.StatusSingleNodeOnly, cluster.StatusSingleNodeOnly},
+		{"postgres budgets", on, "postgres", true, false, cluster.StatusDistributed, cluster.StatusDistributed},
+		{"postgres down", on, "postgres", true, true, cluster.StatusSingleNodeOnly, cluster.StatusSingleNodeOnly},
 	} {
 		in := shared
 		in.LimitsBackend, in.LimitsBudgets, in.LimitsDegraded = c.backend, c.budgets, c.degraded

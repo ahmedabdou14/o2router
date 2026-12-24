@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -18,6 +19,8 @@ const (
 	KindInFlight    Kind = "in_flight"
 	KindBudget      Kind = "budget_exceeded"
 	KindUnavailable Kind = "limiter_unavailable"
+	// KindPriority is a lower tier shed to protect reserved capacity.
+	KindPriority Kind = "priority"
 )
 
 // ScopeLimit specifies rate and concurrency limits for one resolved scope instance.
@@ -29,6 +32,8 @@ type ScopeLimit struct {
 	MaxInFlight       int
 	// Windows holds the scope's budgets and quotas, at most one per window.
 	Windows []WindowLimit
+	// priority is the call's tier, set for one admission. Nil uses the full ceiling.
+	priority *callPriority
 }
 
 // WindowLimit is one scope's USD budget and request and token quotas over one
@@ -78,9 +83,10 @@ type Held struct {
 	// or window timestamp) from Admit or AdmitBudget to Refresh and Finish. Built-in
 	// stores leave it nil.
 	State        any
-	member       string  // the request's slot id, random since callers choose request IDs
-	windows      []int64 // minute counter expiry per scope (Valkey)
-	windowStarts []int64 // start of each WindowLimit, flattened in scope order
+	charges      []memCharge // rolling or priority reconciliation; wrappers must not use State for this
+	member       string      // the request's slot id, random since callers choose request IDs
+	windows      []int64     // minute counter expiry per scope (Valkey)
+	windowStarts []int64     // start of each WindowLimit, flattened in scope order
 	usedLocal    bool
 	localWindow  int64
 	skipped      bool
@@ -96,7 +102,8 @@ type Refusal struct {
 }
 
 // Store is the backing admission and settlement port implemented by MemoryStore
-// (zero external deps, process-local exact) and ValkeyStore (cluster-exact via Lua).
+// (zero external deps, process-local exact), ValkeyStore (cluster-exact via Lua),
+// and PostgresStore (shared counters in PostgreSQL).
 //
 // Every scope keeps its own counters, keyed by its scope and ID alone, so
 // callers that share a scope instance (one global scope, one user under many
@@ -171,13 +178,18 @@ type BudgetReserver interface {
 type memLease struct {
 	admitted time.Time
 	expiry   time.Time
+	tier     string
 }
 
 type memBucket struct {
-	window   int64
-	requests int
-	tokens   int
-	inFlight map[string]memLease
+	window      int64
+	requests    int
+	tokens      int
+	reservedReq int
+	sharedReq   int
+	reservedTok int
+	sharedTok   int
+	inFlight    map[string]memLease
 }
 
 // memWindow is one scope's budget and quota counters for one window.
@@ -196,10 +208,14 @@ const (
 
 // MemoryOptions tunes MemoryStore behavior. Zero fields use safe defaults.
 type MemoryOptions struct {
-	Window  time.Duration
-	Lease   time.Duration
-	MaxHold time.Duration
-	Now     func() time.Time
+	Window      time.Duration
+	Lease       time.Duration
+	MaxHold     time.Duration
+	Now         func() time.Time
+	Rolling     bool
+	RollingSpan time.Duration
+	BurstSpan   time.Duration
+	PriorityOn  bool
 }
 
 // MemoryStore is a zero-dependency process-local Store enforcing exact in-flight
@@ -210,11 +226,19 @@ type MemoryStore struct {
 	maxHold time.Duration
 	nowFn   func() time.Time
 
+	rolling    bool
+	priorityOn bool
+	spanSec    int64
+	burstSec   int64
+
 	mu           sync.Mutex
 	buckets      map[string]*memBucket
 	windows      map[string]*memWindow
+	rings        map[string]*rollWindow
+	settled      map[string]memDone
 	admissions   int
 	lastPruneWin int64
+	utilBits     atomic.Uint64
 }
 
 var _ LeaseRefresher = (*MemoryStore)(nil)
@@ -245,18 +269,50 @@ func NewMemoryStoreWithOptions(opts MemoryOptions) *MemoryStore {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	return &MemoryStore{
+	var spanSec, burstSec int64
+	if opts.Rolling {
+		span := opts.RollingSpan
+		if span <= 0 {
+			span = defaultRollingSpan
+		}
+		burst := opts.BurstSpan
+		if burst <= 0 {
+			burst = defaultBurstSpan
+		}
+		spanSec = int64(span / time.Second)
+		burstSec = int64(burst / time.Second)
+	}
+	m := &MemoryStore{
 		window:       window,
 		lease:        lease,
 		maxHold:      maxHold,
 		nowFn:        nowFn,
+		rolling:      opts.Rolling,
+		priorityOn:   opts.PriorityOn,
+		spanSec:      spanSec,
+		burstSec:     burstSec,
 		buckets:      map[string]*memBucket{},
 		windows:      map[string]*memWindow{},
 		lastPruneWin: -1,
 	}
+	if m.enhanced() {
+		m.rings = map[string]*rollWindow{}
+		m.settled = map[string]memDone{}
+	}
+	return m
 }
 
-func (m *MemoryStore) Admit(_ context.Context, _, _ string, scopes []ScopeLimit, estimate int) (Held, *Refusal) {
+func (m *MemoryStore) Admit(ctx context.Context, tenant, requestID string, scopes []ScopeLimit, estimate int) (Held, *Refusal) {
+	if m.enhanced() {
+		if len(scopes) == 0 {
+			return Held{}, nil
+		}
+		return m.admitEnhanced(scopes, estimate)
+	}
+	return m.admitLegacy(ctx, tenant, requestID, scopes, estimate)
+}
+
+func (m *MemoryStore) admitLegacy(_ context.Context, _, _ string, scopes []ScopeLimit, estimate int) (Held, *Refusal) {
 	if len(scopes) == 0 {
 		return Held{}, nil
 	}
@@ -390,6 +446,12 @@ func (m *MemoryStore) windowLocked(s ScopeLimit, window string, nowMs int64) *me
 // finishWindowsLocked reconciles token quotas and charges budgets, returning
 // the alerts crossed for the first time in their window. It mirrors finish.lua.
 func (m *MemoryStore) finishWindowsLocked(scopes []ScopeLimit, tokens int, cost int64, held Held, nowMs int64) []BudgetAlert {
+	return finishWindows(m.windows, scopes, tokens, cost, held, nowMs)
+}
+
+// finishWindows reconciles token quotas and charges budgets on windows.
+// It mirrors finish.lua and returns alerts crossed for the first time.
+func finishWindows(windows map[string]*memWindow, scopes []ScopeLimit, tokens int, cost int64, held Held, nowMs int64) []BudgetAlert {
 	var alerts []BudgetAlert
 	j := -1
 	for _, s := range scopes {
@@ -399,7 +461,7 @@ func (m *MemoryStore) finishWindowsLocked(scopes []ScopeLimit, tokens int, cost 
 			if w.MaxTokens <= 0 && !charge {
 				continue
 			}
-			b := m.windowLocked(s, w.Window, nowMs)
+			b := windowIn(windows, s, w.Window, nowMs)
 			if w.MaxTokens > 0 {
 				add := int64(max(tokens, 0))
 				if held.Tokens > 0 && j < len(held.windowStarts) && held.windowStarts[j] == b.start {
@@ -415,6 +477,17 @@ func (m *MemoryStore) finishWindowsLocked(scopes []ScopeLimit, tokens int, cost 
 		}
 	}
 	return alerts
+}
+
+func windowIn(windows map[string]*memWindow, s ScopeLimit, window string, nowMs int64) *memWindow {
+	start, end := windowBounds(window, nowMs)
+	k := memWindowKey(s, window)
+	b := windows[k]
+	if b == nil || b.start != start {
+		b = &memWindow{start: start, end: end, alerted: map[string]bool{}}
+		windows[k] = b
+	}
+	return b
 }
 
 // cross records and returns the thresholds b's spend newly reached.
@@ -456,6 +529,9 @@ func memWindowKey(s ScopeLimit, window string) string {
 func (m *MemoryStore) Refresh(_ context.Context, _ string, held Held, scopes []ScopeLimit) bool {
 	if len(scopes) == 0 || held.member == "" {
 		return false
+	}
+	if m.enhanced() {
+		return m.refreshEnhanced(held, scopes)
 	}
 	now := m.nowFn()
 
@@ -509,7 +585,17 @@ func checkBucketLimit(b *memBucket, s ScopeLimit, estimate int, remainMs int64) 
 	return nil
 }
 
-func (m *MemoryStore) Finish(_ context.Context, _, _ string, scopes []ScopeLimit, tokens int, costMicroUSD int64, held Held) ([]BudgetAlert, bool) {
+func (m *MemoryStore) Finish(ctx context.Context, tenant, requestID string, scopes []ScopeLimit, tokens int, costMicroUSD int64, held Held) ([]BudgetAlert, bool) {
+	if m.enhanced() {
+		if len(scopes) == 0 || held.skipped {
+			return nil, false
+		}
+		return m.finishEnhanced(scopes, tokens, costMicroUSD, held)
+	}
+	return m.finishLegacy(ctx, tenant, requestID, scopes, tokens, costMicroUSD, held)
+}
+
+func (m *MemoryStore) finishLegacy(_ context.Context, _, _ string, scopes []ScopeLimit, tokens int, costMicroUSD int64, held Held) ([]BudgetAlert, bool) {
 	if len(scopes) == 0 || held.skipped {
 		return nil, false
 	}

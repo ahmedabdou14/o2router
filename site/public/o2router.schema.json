@@ -1300,6 +1300,154 @@
             "valkey_url": {
               "type": "string"
             },
+            "postgres": {
+              "type": [
+                "null",
+                "object"
+              ],
+              "properties": {
+                "dsn": {
+                  "type": "string"
+                },
+                "max_conns": {
+                  "type": "integer",
+                  "minimum": -2147483648,
+                  "maximum": 2147483647
+                },
+                "min_conns": {
+                  "type": "integer",
+                  "minimum": -2147483648,
+                  "maximum": 2147483647
+                },
+                "connect_timeout": {
+                  "type": [
+                    "string",
+                    "integer"
+                  ],
+                  "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+                },
+                "statement_timeout": {
+                  "type": [
+                    "string",
+                    "integer"
+                  ],
+                  "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+                },
+                "schema": {
+                  "type": "string"
+                },
+                "table_prefix": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            },
+            "rolling": {
+              "type": [
+                "null",
+                "object"
+              ],
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "window": {
+                  "type": [
+                    "string",
+                    "integer"
+                  ],
+                  "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+                },
+                "burst_window": {
+                  "type": [
+                    "string",
+                    "integer"
+                  ],
+                  "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+                }
+              },
+              "additionalProperties": false
+            },
+            "priority": {
+              "type": [
+                "null",
+                "object"
+              ],
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "header": {
+                  "type": "string"
+                },
+                "metadata_key": {
+                  "type": "string"
+                },
+                "reserved_floor_percent": {
+                  "type": "integer"
+                },
+                "protected_tier": {
+                  "type": "string"
+                },
+                "default_tier": {
+                  "type": "string"
+                },
+                "tiers": {
+                  "type": [
+                    "null",
+                    "array"
+                  ],
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "protected": {
+                        "type": "boolean"
+                      },
+                      "shed_above": {
+                        "type": "number"
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "additionalProperties": false
+            },
+            "pressure": {
+              "type": [
+                "null",
+                "object"
+              ],
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "floor": {
+                  "type": "number"
+                },
+                "cooldown": {
+                  "type": [
+                    "string",
+                    "integer"
+                  ],
+                  "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+                },
+                "recover_every": {
+                  "type": [
+                    "string",
+                    "integer"
+                  ],
+                  "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+                },
+                "recover_step": {
+                  "type": "number"
+                }
+              },
+              "additionalProperties": false
+            },
             "fail_mode": {
               "type": "string"
             },

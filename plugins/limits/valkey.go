@@ -498,7 +498,7 @@ func (v *ValkeyStore) handleUnavailable(ctx context.Context, tenant, requestID s
 	switch v.failMode {
 	case FailClosed:
 		return Held{}, &Refusal{
-			Scope:      "global",
+			Scope:      scopeGlobal,
 			Kind:       KindUnavailable,
 			RetryAfter: time.Second,
 			StatusCode: http.StatusServiceUnavailable,
