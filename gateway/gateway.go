@@ -56,24 +56,25 @@ type pluginEntry struct {
 }
 
 type options struct {
-	useSetupEnv  bool
-	host         string
-	port         int
-	appDir       string
-	logLevel     string
-	drainTimeout time.Duration
-	logger       *slog.Logger
-	meter        metric.Meter
-	status       *plugin.StatusRegistry
-	edgeCfg      *edge.Config
-	adminCfg     *AdminAPIConfig
-	clusterCfg   cluster.Config
-	clusterBus   cluster.EventBus
-	egressOpts   egress.Options
-	auditSinks   []AuditSink
-	plugins      []pluginEntry
-	routes       []publicRoute
-	policy       *policySource
+	useSetupEnv      bool
+	host             string
+	port             int
+	appDir           string
+	logLevel         string
+	drainTimeout     time.Duration
+	logger           *slog.Logger
+	meter            metric.Meter
+	status           *plugin.StatusRegistry
+	edgeCfg          *edge.Config
+	adminCfg         *AdminAPIConfig
+	clusterCfg       cluster.Config
+	clusterBus       cluster.EventBus
+	egressOpts       egress.Options
+	providerRelayCfg *ProviderRelayConfig
+	auditSinks       []AuditSink
+	plugins          []pluginEntry
+	routes           []publicRoute
+	policy           *policySource
 }
 
 // Option configures a Gateway constructed by New.
@@ -186,14 +187,15 @@ func WithPlugin(p schemas.BasePlugin, placement schemas.PluginPlacement, order i
 
 // Gateway owns one unforked BifrostHTTPServer plus attached middleware and plugins.
 type Gateway struct {
-	opts     options
-	srv      *bifrostserver.BifrostHTTPServer
-	log      *slog.Logger
-	status   *plugin.StatusRegistry
-	admin    *adminBind
-	audit    *auditLog
-	drainers []plugin.Drainer
-	policy   *policyReload
+	opts          options
+	srv           *bifrostserver.BifrostHTTPServer
+	log           *slog.Logger
+	status        *plugin.StatusRegistry
+	admin         *adminBind
+	audit         *auditLog
+	drainers      []plugin.Drainer
+	policy        *policyReload
+	providerRelay *providerRelayRuntime
 
 	clusterCfg cluster.Config
 	bus        cluster.EventBus
@@ -272,6 +274,9 @@ func newGateway(o options) (*Gateway, error) {
 		return nil, err
 	}
 	if err := validateCluster(o.clusterCfg, o.clusterBus); err != nil {
+		return nil, err
+	}
+	if err := validateProviderRelay(o.providerRelayCfg, o.egressOpts); err != nil {
 		return nil, err
 	}
 	policy, err := newPolicyReload(o.policy, o.plugins)
@@ -359,12 +364,19 @@ func (g *Gateway) bootstrap(ctx context.Context) error {
 		bifrostserver.SetLogger(sharedBifrostLogger)
 		handlers.SetLogger(sharedBifrostLogger)
 	})
-	err := g.bootstrapServer(ctx)
+	err := g.bootstrapWithRelay(ctx)
 	// Drain under the bootstrap lock even on error; see ADR-0001.
 	startupChanges := lib.DrainStartupAuditChanges()
 	bootstrapGlobalMu.Unlock()
 	if err != nil {
 		return fmt.Errorf("o2router: bootstrap bifrost: %w", err)
+	}
+	if g.providerRelay != nil {
+		if err := g.providerRelay.verifyConfiguredTargets(g.srv.Config.LiveStore, g.srv.Config.GlobalProxyConfig()); err != nil {
+			return err
+		}
+		g.providerRelay.attachRemovals(g.srv.Config.LiveStore)
+		g.status.Register("provider_relay", func() any { return g.providerRelay.relay.Status() })
 	}
 	if g.srv.BasePath != "" {
 		return errBasePath
@@ -413,6 +425,12 @@ func (g *Gateway) registerPlugins() error {
 		}
 		if p, ok := entry.plugin.(plugin.ClusterPublisher); ok && g.sync != nil {
 			p.SetClusterPublish(g.sync.publishEvent)
+		}
+	}
+	if g.providerRelay != nil {
+		placement, order := schemas.PluginPlacementPostBuiltin, providerRelayOrder
+		if err := g.srv.SyncLoadedPlugin(g.srv.PluginInitContext(), g.providerRelay.plugin.GetName(), g.providerRelay.plugin, &placement, &order); err != nil {
+			return fmt.Errorf("o2router: register plugin %q: %w", g.providerRelay.plugin.GetName(), err)
 		}
 	}
 	return nil
@@ -563,6 +581,11 @@ func (g *Gateway) cleanup(bifrostStopped bool) error {
 			errs = append(errs, fmt.Errorf("cleanup %s: %w", p.GetName(), err))
 		}
 	}
+	if g.providerRelay != nil {
+		if err := g.providerRelay.close(); err != nil {
+			errs = append(errs, fmt.Errorf("close provider relay: %w", err))
+		}
+	}
 	if g.audit != nil {
 		if err := g.audit.close(); err != nil {
 			errs = append(errs, fmt.Errorf("close audit sinks: %w", err))
@@ -614,7 +637,10 @@ func (g *Gateway) installHandlers() error {
 	if err := g.registerPublicRoutes(); err != nil {
 		return err
 	}
-	bifrost := g.withUsageLabels(g.srv.Server.Handler)
+	if err := g.wrapProviderRelayAdminRoutes(); err != nil {
+		return err
+	}
+	bifrost := withRelayHeaderStrip(g.withUsageLabels(g.srv.Server.Handler))
 	routes := g.srv.Router.List()
 
 	publicCfg := edge.Config{Mode: edge.ModePassthrough}
