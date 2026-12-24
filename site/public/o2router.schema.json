@@ -1424,6 +1424,37 @@
             },
             "part_chars": {
               "type": "integer"
+            },
+            "output": {
+              "type": "object",
+              "properties": {
+                "mode": {
+                  "type": "string"
+                },
+                "entities": {
+                  "type": [
+                    "null",
+                    "array"
+                  ],
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "fail_closed": {
+                  "type": [
+                    "null",
+                    "boolean"
+                  ]
+                },
+                "timeout": {
+                  "type": [
+                    "string",
+                    "integer"
+                  ],
+                  "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+                }
+              },
+              "additionalProperties": false
             }
           },
           "additionalProperties": false
