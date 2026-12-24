@@ -94,9 +94,11 @@ paths:
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
         "422":
-          $ref: "#/components/responses/ReadableHistoryRequired"
+          $ref: "#/components/responses/Unprocessable"
         "429":
           $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/OutputUnverified"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
   /v1/o2router/compact:
@@ -251,8 +253,12 @@ paths:
           $ref: "#/components/responses/NotFound"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          $ref: "#/components/responses/OutputWithheld"
         "429":
           $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/OutputUnverified"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
   /v1/responses:
@@ -309,9 +315,11 @@ paths:
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
         "422":
-          $ref: "#/components/responses/ReadableHistoryRequired"
+          $ref: "#/components/responses/Unprocessable"
         "429":
           $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/OutputUnverified"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
   /v1/embeddings:
@@ -415,8 +423,12 @@ paths:
           $ref: "#/components/responses/NotFound"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          $ref: "#/components/responses/OutputWithheld"
         "429":
           $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/OutputUnverified"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
   /v1/models:
@@ -508,8 +520,12 @@ paths:
           $ref: "#/components/responses/NotFound"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          $ref: "#/components/responses/OutputWithheld"
         "429":
           $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/OutputUnverified"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
   /anthropic/v1/messages/count_tokens:
@@ -944,8 +960,23 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/ErrorResponse"
-    ReadableHistoryRequired:
-      description: The eligible portable fallback requires readable history instead of provider-bound state.
+    Unprocessable:
+      description: |
+        The eligible portable fallback requires readable history instead of
+        provider-bound state, or an output policy withheld the model's response
+        with the error code pii_output_blocked.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    OutputWithheld:
+      description: An output policy withheld the model's response because it contains sensitive data.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    OutputUnverified:
+      description: The upstream call failed, or the model's response could not be verified as inspected.
       content:
         application/json:
           schema:

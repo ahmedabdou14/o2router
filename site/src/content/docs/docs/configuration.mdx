@@ -379,6 +379,8 @@ plugins:
 - O2 Router checks each endpoint's `/supportedentities` for the types it asks Presidio to detect. If a reachable endpoint reports a missing type, startup fails. If the endpoint is unavailable at startup, O2 Router checks it before use. A failed check rejects the request when `fail_closed` is on. A listed type is not a test of detection accuracy.
 - With `backend: regex` (the default), an entity that has no local detector, such as `PERSON`, is a startup error.
 
+- **`output.mode`** (`redact`, `block` or `detect`, off by default) inspects what the model writes. See [Inspect what the model writes](/docs/plugins/pii/#inspect-what-the-model-writes).
+
 ### Arabic text
 
 The built-in patterns can match supported IDs, phone numbers and card numbers written with Arabic-Indic digits. They do not recognize person names. O2 Router does not ship an Arabic person-name model.

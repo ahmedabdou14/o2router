@@ -62,6 +62,7 @@ type Config struct {
 	Concurrency     int                    `json:"concurrency,omitempty" yaml:"concurrency,omitempty"`
 	MaxInFlight     int                    `json:"max_in_flight,omitempty" yaml:"max_in_flight,omitempty"`
 	PartChars       int                    `json:"part_chars,omitempty" yaml:"part_chars,omitempty"`
+	Output          OutputConfig           `json:"output,omitzero" yaml:"output,omitempty"`
 }
 
 type maskingCtxKey struct{}
@@ -72,6 +73,7 @@ type maskingHolder struct {
 	injectionSeen         map[[32]byte]struct{}
 	injectionMatchedRules uint64
 	flag                  string
+	release               outputRelease
 }
 
 func (h *maskingHolder) get() *Masking {
@@ -326,6 +328,7 @@ type Plugin struct {
 	emitHeader      bool
 	analyzer        Analyzer
 	injection       *promptInjectionGuardrail
+	output          *outputGuard
 	log             *slog.Logger
 	metrics         piiMetrics
 
@@ -344,6 +347,7 @@ type Plugin struct {
 var (
 	_ schemas.LLMPlugin           = (*Plugin)(nil)
 	_ schemas.HTTPTransportPlugin = (*Plugin)(nil)
+	_ schemas.MCPPlugin           = (*Plugin)(nil)
 )
 
 // New validates cfg and builds a PII Plugin with either RegexAnalyzer or
@@ -366,16 +370,20 @@ func newFromConfig(ctx context.Context, cfg Config, client *http.Client, log *sl
 	}
 	var analyzer Analyzer
 	var entities []Entity
+	var outputEntities []Entity
+	if cfg.Output.Mode != "" {
+		outputEntities = cfg.Output.Entities
+	}
 	switch backend {
 	case backendRegex:
 		entities = resolveConfiguredEntities(cfg.Entities, DefaultRegexEntities, cfg.SecretScanner)
-		if _, remote := splitLocalEntities(policyEntities(entities, cfg.Overrides)); len(remote) > 0 {
+		if _, remote := splitLocalEntities(unionEntities(policyEntities(entities, cfg.Overrides), outputEntities)); len(remote) > 0 {
 			return nil, fmt.Errorf("pii: entities %v have no local detector; use backend presidio to detect them", remote)
 		}
 		analyzer = NewRegexAnalyzer()
 	case backendPresidio:
 		entities = resolveConfiguredEntities(cfg.Entities, defaultPresidioEntities, cfg.SecretScanner)
-		_, remote := splitLocalEntities(policyEntities(entities, cfg.Overrides))
+		_, remote := splitLocalEntities(unionEntities(policyEntities(entities, cfg.Overrides), outputEntities))
 		if len(remote) == 0 {
 			return nil, errors.New("pii: backend presidio has no entity to send: local entities never go to Presidio, so add PERSON, LOCATION or another Presidio entity")
 		}
@@ -446,6 +454,10 @@ func newPlugin(cfg Config, entities []Entity, analyzer Analyzer, client *http.Cl
 			return nil, err
 		}
 	}
+	output, err := newOutputGuard(cfg.Output, po.meter)
+	if err != nil {
+		return nil, err
+	}
 	defaults := DefaultRegexEntities
 	if _, ok := analyzer.(*localFirstAnalyzer); ok {
 		defaults = defaultPresidioEntities
@@ -460,6 +472,7 @@ func newPlugin(cfg Config, entities []Entity, analyzer Analyzer, client *http.Cl
 		emitHeader:      emitHeader,
 		analyzer:        analyzer,
 		injection:       injection,
+		output:          output,
 		log:             log,
 		metrics:         newPIIMetrics(po.meter, entities),
 		entityCounts:    map[Entity]int64{},
@@ -539,7 +552,7 @@ func (p *Plugin) PolicyStatus(s *livepolicy.Snapshot) map[string]any {
 	for i, e := range policy.entities {
 		entNames[i] = string(e)
 	}
-	return map[string]any{
+	status := map[string]any{
 		"enabled":                  true,
 		"mode":                     string(policy.mode),
 		"backend":                  p.analyzer.Name(),
@@ -557,6 +570,10 @@ func (p *Plugin) PolicyStatus(s *livepolicy.Snapshot) map[string]any {
 		"prompt_injection_flagged": p.injectionFlagged.Load(),
 		"prompt_injection_errors":  p.injectionErrors.Load(),
 	}
+	if p.output != nil {
+		status["output"] = p.output.status()
+	}
+	return status
 }
 
 func (p *Plugin) HTTPTransportPreAuthHook(_ *schemas.BifrostContext, _ *schemas.HTTPRequest) (*schemas.HTTPResponse, error) {
@@ -570,12 +587,21 @@ func (p *Plugin) HTTPTransportPreHook(ctx *schemas.BifrostContext, _ *schemas.HT
 	return nil, nil
 }
 
-func (p *Plugin) HTTPTransportPostHook(_ *schemas.BifrostContext, _ *schemas.HTTPRequest, _ *schemas.HTTPResponse) error {
+// HTTPTransportPostHook replaces a response body that output inspection did not
+// clear.
+func (p *Plugin) HTTPTransportPostHook(ctx *schemas.BifrostContext, _ *schemas.HTTPRequest, resp *schemas.HTTPResponse) error {
+	if p.output != nil && p.output.gated() && resp != nil {
+		p.releaseBody(ctx, resp)
+	}
 	return nil
 }
 
-func (p *Plugin) HTTPTransportStreamChunkHook(_ *schemas.BifrostContext, _ *schemas.HTTPRequest, chunk *schemas.BifrostStreamChunk) (*schemas.BifrostStreamChunk, error) {
-	return chunk, nil
+// HTTPTransportStreamChunkHook ends a stream that output inspection withheld.
+func (p *Plugin) HTTPTransportStreamChunkHook(ctx *schemas.BifrostContext, _ *schemas.HTTPRequest, chunk *schemas.BifrostStreamChunk) (*schemas.BifrostStreamChunk, error) {
+	if p.output == nil || !p.output.enforces() || chunk == nil {
+		return chunk, nil
+	}
+	return p.releaseChunk(ctx, chunk)
 }
 
 // HTTPTransportResponseHeadersHook emits X-O2Router-PII-Masked with entity counts
@@ -601,7 +627,8 @@ func (p *Plugin) HTTPTransportResponseHeadersHook(ctx *schemas.BifrostContext, _
 	return nil
 }
 
-func (p *Plugin) PreRequestHook(_ *schemas.BifrostContext, _ *schemas.BifrostRequest) error {
+func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
+	p.expectRelease(ctx, req)
 	return nil
 }
 
@@ -612,20 +639,12 @@ func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 		return req, nil, nil
 	}
 
-	holder, ok := ctx.Value(maskingCtxKey{}).(*maskingHolder)
-	if !ok || holder == nil {
-		holder = &maskingHolder{}
-		ctx.Root().SetValue(maskingCtxKey{}, holder)
-	}
-	// Never bucket Presidio fairness slots on caller-chosen unverified x-bf-vk headers.
-	m := holder.get()
+	holder, m := p.maskingFor(ctx)
 	if m == nil {
-		rules := livepolicy.Part(livepolicy.From(ctx), PluginName, p.privacyPolicy)
-		effective, ok := rules.resolve(ctx)
-		if !ok {
-			return req, piiShortCircuit(http.StatusServiceUnavailable, "pii_identity_unavailable", "Scoped privacy policy requires a resolved identity."), nil
-		}
-		m = holder.getOrCreate(identity.FromContext(ctx).VerifiedTenant(), effective.Mode, effective.Entities)
+		return req, piiShortCircuit(http.StatusServiceUnavailable, "pii_identity_unavailable", "Scoped privacy policy requires a resolved identity."), nil
+	}
+	if sc := p.openOutput(ctx, req); sc != nil {
+		return req, sc, nil
 	}
 	if large, _ := ctx.Value(schemas.BifrostContextKeyLargePayloadMode).(bool); large {
 		if p.failClosed {
@@ -662,6 +681,26 @@ func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 		}
 	}
 	return req, nil, nil
+}
+
+// maskingFor returns the request's mapping, or nil when its policy depends on an
+// identity that is not resolved.
+func (p *Plugin) maskingFor(ctx *schemas.BifrostContext) (*maskingHolder, *Masking) {
+	holder, ok := ctx.Value(maskingCtxKey{}).(*maskingHolder)
+	if !ok || holder == nil {
+		holder = &maskingHolder{}
+		ctx.Root().SetValue(maskingCtxKey{}, holder)
+	}
+	if m := holder.get(); m != nil {
+		return holder, m
+	}
+	rules := livepolicy.Part(livepolicy.From(ctx), PluginName, p.privacyPolicy)
+	effective, ok := rules.resolve(ctx)
+	if !ok {
+		return holder, nil
+	}
+	// Never bucket Presidio fairness slots on caller-chosen unverified x-bf-vk headers.
+	return holder, holder.getOrCreate(identity.FromContext(ctx).VerifiedTenant(), effective.Mode, effective.Entities)
 }
 
 func (p *Plugin) handleMaskError(err error) *schemas.LLMPluginShortCircuit {
@@ -740,25 +779,33 @@ func (p *Plugin) checkPromptInjection(ctx *schemas.BifrostContext, holder *maski
 	return nil
 }
 
-// PostLLMHook restores placeholders back to caller values in responses and stream chunks.
+// PostLLMHook restores placeholders back to caller values in responses and stream
+// chunks, after inspecting what the model wrote when output inspection is on.
 func (p *Plugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
-	if resp == nil {
+	if p.output != nil {
+		resp, bifrostErr = p.guardOutput(ctx, resp, bifrostErr)
 		return resp, bifrostErr, nil
+	}
+	return p.restoreOutput(ctx, resp), bifrostErr, nil
+}
+
+func (p *Plugin) restoreOutput(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse) *schemas.BifrostResponse {
+	if resp == nil {
+		return nil
 	}
 	holder, ok := ctx.Value(maskingCtxKey{}).(*maskingHolder)
 	if !ok || holder == nil {
-		return resp, bifrostErr, nil
+		return resp
 	}
 	m := holder.get()
 	if m == nil || m.mode != ModeMaskRestore {
-		return resp, bifrostErr, nil
+		return resp
 	}
 	streamEnd, _ := ctx.Value(schemas.BifrostContextKeyStreamEndIndicator).(bool)
 	m.mu.Lock()
 	streaming := m.streaming
 	m.mu.Unlock()
-	final := !streaming || streamEnd
-	return m.Restore(resp, final), bifrostErr, nil
+	return m.Restore(resp, !streaming || streamEnd)
 }
 
 func (p *Plugin) maskRequestParts(ctx context.Context, m *Masking, parts []textPart) error {
