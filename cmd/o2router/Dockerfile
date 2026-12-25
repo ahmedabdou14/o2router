@@ -27,7 +27,7 @@ RUN --network=none --mount=type=cache,id=o2router-go-api-test,target=/root/.cach
     set -e; for p in cluster plugins/limits plugins/routing testkit/conformance; do go test -c -race -o "/out/${p##*/}.test" "./$p"; done
 
 # Runs them against a standalone Valkey and a three-shard Valkey Cluster on loopback.
-FROM valkey/valkey:9.2.0@sha256:1c2b25b09f354c66fe994733acdf12fcfd4bdf6f3bd92b88a93a70378d884056 AS valkey-test
+FROM valkey/valkey:9.2.2@sha256:1789cb9924bde095461d6d1f4543deefa5929aaff7808a86f4b8f0f275a60b91 AS valkey-test
 COPY --from=valkey-test-build /out /tests
 RUN --network=none <<'SH'
 set -eu
