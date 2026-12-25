@@ -6,8 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json/jsontext"
-	jsonv2 "encoding/json/v2"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -23,21 +22,31 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/tidwall/gjson"
+
 	"github.com/ahmedabdou14/o2router/internal/egress"
 )
 
 const (
-	defaultMaxRoutes              = 1024
-	defaultMaxTickets             = 4096
-	maxIdleConnsPerHost           = 16
-	relayRoutePrefix              = "/r/"
-	relayEndpointPrefix           = "/e/"
-	relayTokenHexLen              = 32
-	relayShutdownTimeout          = 2 * time.Second
-	maxRedirectBodyBytes          = 1 << 20
-	maxMaintenanceInspectBytes    = 64 << 10
-	maxUpstreamDrainBytes         = 4 << 10
-	jsonRPCTokenExchangeErrorCode = -32001
+	defaultMaxRoutes           = 1024
+	defaultMaxTickets          = 4096
+	maxIdleConnsPerHost        = 16
+	relayRoutePrefix           = "/r/"
+	relayEndpointPrefix        = "/e/"
+	relayCallPrefix            = "/c/"
+	relayTokenHexLen           = 32
+	relayShutdownTimeout       = 2 * time.Second
+	callRouteCloseGrace        = 5 * time.Second
+	maxRedirectBodyBytes       = 1 << 20
+	maxMaintenanceInspectBytes = 64 << 10
+)
+
+type routeKind uint8
+
+const (
+	routeKindStandard routeKind = iota + 1
+	routeKindEndpoint
+	routeKindCall
 )
 
 type relayTargetKey struct{}
@@ -46,99 +55,131 @@ type relayRequestTarget struct {
 	token            string
 	target           *url.URL
 	subpath          string
-	isEndpoint       bool
-	isTicketed       bool
-	jsonRPCID        jsontext.Value
+	kind             routeKind
+	isSSE            bool
 	injectedHeaders  map[string]string
 	stripAuthHeaders bool
-}
-
-type callTicket struct {
-	client        string
-	tool          string
-	scope         string
-	authReq       CallAuthRequest
-	expiresAtNano atomic.Int64
-
-	// exchangeMu serializes lazy TokenExchanger.Exchange for this ticket.
-	// Never acquired by revoke or Close so teardown never blocks on STS I/O.
-	exchangeMu sync.Mutex
-
-	// mu protects the mutable credential state below.
-	// Lock order: exchangeMu -> mu; r.ticketMu is never held alongside either.
-	mu             sync.Mutex
-	revoked        bool
-	resolved       bool
-	failed         bool
-	failReason     string
-	resolvedTarget string
-	headers        map[string]string
-	cleanup        func()
-	cleanupOnce    sync.Once
-}
-
-func (t *callTicket) isExpired(now time.Time) bool {
-	return !now.Before(time.Unix(0, t.expiresAtNano.Load()))
-}
-
-func (t *callTicket) markFailure(reason string) {
-	t.mu.Lock()
-	if !t.resolved && !t.failed {
-		t.failed = true
-		t.failReason = reason
-	}
-	t.mu.Unlock()
-}
-
-func (t *callTicket) outcome() (resolved, failed bool, reason string) {
-	t.mu.Lock()
-	resolved, failed, reason = t.resolved, t.failed, t.failReason
-	t.mu.Unlock()
-	return resolved, failed, reason
-}
-
-func (t *callTicket) revoke() {
-	t.mu.Lock()
-	t.revoked = true
-	clear(t.headers)
-	t.headers = nil
-	fn := t.cleanup
-	t.cleanup = nil
-	t.mu.Unlock()
-	if fn != nil {
-		t.cleanupOnce.Do(fn)
-	}
 }
 
 type routeKey struct {
 	client       string
 	target       string
 	preserveAuth bool
+	isSSE        bool
 }
 
 type routeEntry struct {
 	token                   string
 	key                     routeKey
 	target                  *url.URL
-	sanitizedTarget         string
 	preserveMaintenanceAuth bool
+	isSSE                   bool
 	elem                    *list.Element
+}
+
+type callRouteEntry struct {
+	target      *url.URL
+	mu          sync.Mutex
+	expiresAt   time.Time
+	revoked     bool
+	closeOnly   bool
+	closeUsed   bool
+	closeTimer  *time.Timer
+	headers     map[string]string
+	cleanup     func()
+	cleanupOnce sync.Once
+}
+
+func (c *callRouteEntry) revoke() {
+	c.mu.Lock()
+	c.revoked = true
+	timer := c.closeTimer
+	c.closeTimer = nil
+	clear(c.headers)
+	c.headers = nil
+	fn := c.cleanup
+	c.cleanup = nil
+	c.mu.Unlock()
+	if timer != nil {
+		timer.Stop()
+	}
+	if fn != nil {
+		c.cleanupOnce.Do(fn)
+	}
+}
+
+// enterCloseOnly stops serving normal requests while permitting at most one
+// empty-body DELETE within callRouteCloseGrace so a finished Code Mode nested
+// call can close its upstream MCP session before the route is wiped.
+func (c *callRouteEntry) enterCloseOnly(now time.Time, onExpire func()) {
+	c.mu.Lock()
+	if c.revoked || c.closeOnly {
+		c.mu.Unlock()
+		return
+	}
+	c.closeOnly = true
+	if grace := now.Add(callRouteCloseGrace); grace.Before(c.expiresAt) {
+		c.expiresAt = grace
+	}
+	remaining := c.expiresAt.Sub(now)
+	if remaining <= 0 {
+		c.mu.Unlock()
+		if onExpire != nil {
+			onExpire()
+		}
+		return
+	}
+	if onExpire != nil {
+		c.closeTimer = time.AfterFunc(remaining, onExpire)
+	}
+	c.mu.Unlock()
+}
+
+func (c *callRouteEntry) isExpired(now time.Time) bool {
+	c.mu.Lock()
+	expired := !now.Before(c.expiresAt)
+	c.mu.Unlock()
+	return expired
+}
+
+func (c *callRouteEntry) isCloseOnly() bool {
+	c.mu.Lock()
+	co := c.closeOnly
+	c.mu.Unlock()
+	return co
+}
+
+func (c *callRouteEntry) snapshot(now time.Time, isCloseDelete bool) (target *url.URL, headers map[string]string, ok, expired, revokeAfter bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !now.Before(c.expiresAt) {
+		return nil, nil, false, true, false
+	}
+	if c.revoked {
+		return nil, nil, false, false, false
+	}
+	if c.closeOnly {
+		if !isCloseDelete || c.closeUsed {
+			return nil, nil, false, false, false
+		}
+		c.closeUsed = true
+		revokeAfter = true
+	}
+	hdrs := make(map[string]string, len(c.headers))
+	maps.Copy(hdrs, c.headers)
+	return c.target.Clone(), hdrs, true, false, revokeAfter
 }
 
 type relay struct {
 	validator                *ssrfValidator
 	maxRedirects             int
 	maxRoutes                int
-	maxTickets               int
+	maxCallRoutes            int
 	stripMaintenanceAlways   bool
 	stripMaintenanceIfNoAuth bool
-	requireCallTickets       bool
-	exchanger                TokenExchanger
-	exchangeTimeout          time.Duration
+	requireCallRoutes        bool
 	log                      *slog.Logger
 	onBlocked                func()
-	onExchangeStart          func()
-	onExchangeFail           func(client, tool, scope, reason string)
 
 	ln        net.Listener
 	addr      string
@@ -155,9 +196,9 @@ type relay struct {
 	byKey   map[routeKey]string
 	lru     *list.List
 
-	ticketMu      sync.Mutex
-	ticketsClosed bool
-	tickets       map[string]*callTicket
+	callMu     sync.Mutex
+	callClosed bool
+	callRoutes map[string]*callRouteEntry
 }
 
 type relayConfig struct {
@@ -165,15 +206,12 @@ type relayConfig struct {
 	transport                *http.Transport
 	maxRedirects             int
 	maxRoutes                int
-	maxTickets               int
+	maxCallRoutes            int
 	stripMaintenanceAlways   bool
 	stripMaintenanceIfNoAuth bool
-	exchanger                TokenExchanger
-	exchangeTimeout          time.Duration
+	requireCallRoutes        bool
 	log                      *slog.Logger
 	onBlocked                func()
-	onExchangeStart          func()
-	onExchangeFail           func(client, tool, scope, reason string)
 }
 
 func newRelay(cfg relayConfig) (*relay, error) {
@@ -181,13 +219,9 @@ func newRelay(cfg relayConfig) (*relay, error) {
 	if maxRoutes <= 0 {
 		maxRoutes = defaultMaxRoutes
 	}
-	maxTickets := cfg.maxTickets
-	if maxTickets <= 0 {
-		maxTickets = defaultMaxTickets
-	}
-	exchangeTimeout := cfg.exchangeTimeout
-	if exchangeTimeout <= 0 {
-		exchangeTimeout = defaultExchangeTimeout
+	maxCallRoutes := cfg.maxCallRoutes
+	if maxCallRoutes <= 0 {
+		maxCallRoutes = defaultMaxTickets
 	}
 	lc := net.ListenConfig{}
 	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
@@ -200,16 +234,12 @@ func newRelay(cfg relayConfig) (*relay, error) {
 		validator:                cfg.validator,
 		maxRedirects:             cfg.maxRedirects,
 		maxRoutes:                maxRoutes,
-		maxTickets:               maxTickets,
+		maxCallRoutes:            maxCallRoutes,
 		stripMaintenanceAlways:   cfg.stripMaintenanceAlways,
 		stripMaintenanceIfNoAuth: cfg.stripMaintenanceIfNoAuth,
-		requireCallTickets:       cfg.exchanger != nil,
-		exchanger:                cfg.exchanger,
-		exchangeTimeout:          exchangeTimeout,
+		requireCallRoutes:        cfg.requireCallRoutes,
 		log:                      cfg.log,
 		onBlocked:                cfg.onBlocked,
-		onExchangeStart:          cfg.onExchangeStart,
-		onExchangeFail:           cfg.onExchangeFail,
 		ln:                       ln,
 		addr:                     ln.Addr().String(),
 		transport:                cfg.transport,
@@ -217,7 +247,7 @@ func newRelay(cfg relayConfig) (*relay, error) {
 		byToken:                  make(map[string]*routeEntry),
 		byKey:                    make(map[routeKey]string),
 		lru:                      list.New(),
-		tickets:                  make(map[string]*callTicket),
+		callRoutes:               make(map[string]*callRouteEntry),
 	}
 
 	r.proxy = &httputil.ReverseProxy{
@@ -253,7 +283,7 @@ func newRelay(cfg relayConfig) (*relay, error) {
 
 func (r *relay) Active() bool { return r != nil && r.active.Load() }
 
-func (r *relay) Register(clientName string, target *url.URL, preserveAuth bool) (string, error) {
+func (r *relay) Register(clientName string, target *url.URL, preserveAuth, isSSE bool) (string, error) {
 	if r == nil {
 		return "", errors.New("mcpguard: relay is not active")
 	}
@@ -261,11 +291,7 @@ func (r *relay) Register(clientName string, target *url.URL, preserveAuth bool) 
 		return "", errors.New("mcpguard: target URL is required")
 	}
 	cloned := target.Clone()
-	key := routeKey{
-		client:       clientName,
-		target:       cloned.String(),
-		preserveAuth: preserveAuth,
-	}
+	key := routeKey{client: clientName, target: cloned.String(), preserveAuth: preserveAuth, isSSE: isSSE}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -273,11 +299,10 @@ func (r *relay) Register(clientName string, target *url.URL, preserveAuth bool) 
 	if r.closed || !r.active.Load() {
 		return "", errors.New("mcpguard: relay is not active")
 	}
-
 	if existingToken, ok := r.byKey[key]; ok {
 		if entry, found := r.byToken[existingToken]; found {
 			r.lru.MoveToFront(entry.elem)
-			return r.routeURL(existingToken), nil
+			return r.routeURL(relayRoutePrefix, existingToken), nil
 		}
 		delete(r.byKey, key)
 	}
@@ -294,7 +319,10 @@ func (r *relay) Register(clientName string, target *url.URL, preserveAuth bool) 
 		}
 	}
 
-	token, err := r.generateUniqueTokenLocked()
+	token, err := generateUniqueToken(func(tok string) bool {
+		_, exists := r.byToken[tok]
+		return exists
+	})
 	if err != nil {
 		return "", err
 	}
@@ -302,300 +330,166 @@ func (r *relay) Register(clientName string, target *url.URL, preserveAuth bool) 
 		token:                   token,
 		key:                     key,
 		target:                  cloned,
-		sanitizedTarget:         sanitizeTargetURL(cloned),
 		preserveMaintenanceAuth: preserveAuth,
+		isSSE:                   isSSE,
 	}
 	entry.elem = r.lru.PushFront(entry)
 	r.byToken[token] = entry
 	r.byKey[key] = token
-	return r.routeURL(token), nil
+	return r.routeURL(relayRoutePrefix, token), nil
 }
 
-func (r *relay) RegisterCall(clientName, tool, scope string, authReq CallAuthRequest, maxTTL time.Duration) (string, *callTicket, func(), error) {
+type callRouteHandle struct {
+	url       string
+	closeOnly func()
+	revoke    func()
+}
+
+// RegisterCallRoute registers a single-call ephemeral route (/c/<token>) whose
+// injected credentials are sent only on requests to this route and wiped when
+// revoke runs, ttl elapses, or the relay closes.
+func (r *relay) RegisterCallRoute(target *url.URL, headers map[string]string, ttl time.Duration, cleanup func()) (callRouteHandle, error) {
 	if r == nil || !r.active.Load() {
-		return "", nil, nil, errors.New("mcpguard: relay is not active")
+		return callRouteHandle{}, errors.New("mcpguard: relay is not active")
 	}
-	if maxTTL <= 0 {
-		maxTTL = defaultMaxTicketTTL
+	if target == nil {
+		return callRouteHandle{}, errors.New("mcpguard: target URL is required")
 	}
-	ticketID, entry, expired, err := r.insertCallTicket(clientName, tool, scope, authReq, maxTTL)
-	for _, t := range expired {
-		t.revoke()
+	if ttl <= 0 {
+		ttl = defaultMaxCallRouteTTL
+	}
+	hdrs := make(map[string]string, len(headers))
+	maps.Copy(hdrs, headers)
+
+	token, entry, expired, err := r.insertCallRoute(target.Clone(), hdrs, ttl, cleanup)
+	for _, e := range expired {
+		e.revoke()
 	}
 	if err != nil {
-		return "", nil, nil, err
+		clear(hdrs)
+		return callRouteHandle{}, err
 	}
 
 	revoke := func() {
-		r.deleteTicket(ticketID, entry)
+		r.deleteCallRoute(token, entry)
 		entry.revoke()
 	}
-	return ticketID, entry, revoke, nil
-}
-
-func (r *relay) deleteTicket(ticketID string, entry *callTicket) {
-	r.ticketMu.Lock()
-	if cur, ok := r.tickets[ticketID]; ok && cur == entry {
-		delete(r.tickets, ticketID)
+	closeOnly := func() {
+		entry.enterCloseOnly(time.Now(), revoke)
 	}
-	r.ticketMu.Unlock()
+	return callRouteHandle{
+		url:       r.routeURL(relayCallPrefix, token),
+		closeOnly: closeOnly,
+		revoke:    revoke,
+	}, nil
 }
 
-func (r *relay) insertCallTicket(clientName, tool, scope string, authReq CallAuthRequest, ttl time.Duration) (string, *callTicket, []*callTicket, error) {
+func (r *relay) insertCallRoute(target *url.URL, headers map[string]string, ttl time.Duration, cleanup func()) (string, *callRouteEntry, []*callRouteEntry, error) {
 	now := time.Now()
-	var expired []*callTicket
+	var expired []*callRouteEntry
 
-	r.ticketMu.Lock()
-	defer r.ticketMu.Unlock()
+	r.callMu.Lock()
+	defer r.callMu.Unlock()
 
-	if r.ticketsClosed || !r.active.Load() {
+	if r.callClosed || !r.active.Load() {
 		return "", nil, nil, errors.New("mcpguard: relay is not active")
 	}
-	if len(r.tickets) >= r.maxTickets {
-		expired = r.sweepExpiredTicketsLocked(now)
+	if len(r.callRoutes) >= r.maxCallRoutes {
+		expired = r.evictCallRoutesLocked(func(e *callRouteEntry) bool { return e.isExpired(now) }, expired)
 	}
-	if len(r.tickets) >= r.maxTickets {
-		return "", nil, expired, errors.New("mcpguard: active call ticket limit reached")
+	if len(r.callRoutes) >= r.maxCallRoutes {
+		expired = r.evictCallRoutesLocked(func(e *callRouteEntry) bool { return e.isCloseOnly() }, expired)
 	}
-	ticketID, err := r.generateUniqueTicketLocked()
+	if len(r.callRoutes) >= r.maxCallRoutes {
+		return "", nil, expired, errors.New("mcpguard: active call route limit reached")
+	}
+	token, err := generateUniqueToken(func(tok string) bool {
+		_, exists := r.callRoutes[tok]
+		return exists
+	})
 	if err != nil {
 		return "", nil, expired, err
 	}
-	entry := &callTicket{
-		client:  clientName,
-		tool:    tool,
-		scope:   scope,
-		authReq: authReq,
+	entry := &callRouteEntry{
+		target:    target,
+		expiresAt: now.Add(ttl),
+		headers:   headers,
+		cleanup:   cleanup,
 	}
-	entry.expiresAtNano.Store(now.Add(ttl).UnixNano())
-	r.tickets[ticketID] = entry
-	return ticketID, entry, expired, nil
+	r.callRoutes[token] = entry
+	return token, entry, expired, nil
 }
 
-func (r *relay) sweepExpiredTicketsLocked(now time.Time) []*callTicket {
-	var expired []*callTicket
-	for id, t := range r.tickets {
-		if t.isExpired(now) {
-			delete(r.tickets, id)
-			expired = append(expired, t)
+func (r *relay) evictCallRoutesLocked(match func(*callRouteEntry) bool, dst []*callRouteEntry) []*callRouteEntry {
+	for tok, e := range r.callRoutes {
+		if match(e) {
+			delete(r.callRoutes, tok)
+			dst = append(dst, e)
 		}
 	}
-	return expired
+	return dst
 }
 
-func (r *relay) generateUniqueTicketLocked() (string, error) {
-	var buf [16]byte
-	for range 8 {
-		if _, err := rand.Read(buf[:]); err != nil {
-			return "", fmt.Errorf("mcpguard: generate call ticket: %w", err)
-		}
-		token := hex.EncodeToString(buf[:])
-		if _, exists := r.tickets[token]; !exists {
-			return token, nil
-		}
+func (r *relay) deleteCallRoute(token string, entry *callRouteEntry) {
+	r.callMu.Lock()
+	if cur, ok := r.callRoutes[token]; ok && cur == entry {
+		delete(r.callRoutes, token)
 	}
-	return "", errors.New("mcpguard: failed to generate unique call ticket")
+	r.callMu.Unlock()
 }
 
-func (r *relay) lookupTicketEntry(ticketID string) (*callTicket, bool) {
-	if len(ticketID) != relayTokenHexLen || !isLowerHex(ticketID) {
-		return nil, false
-	}
-	r.ticketMu.Lock()
-	entry, ok := r.tickets[ticketID]
-	r.ticketMu.Unlock()
-	return entry, ok
-}
-
-func (r *relay) validateTicketForMaintenance(ticketID, clientName, sanitizedTarget string) bool {
-	entry, ok := r.lookupTicketEntry(ticketID)
+func (r *relay) lookupCallRoute(token string, isCloseDelete bool) (*url.URL, map[string]string, func(), bool) {
+	r.callMu.Lock()
+	entry, ok := r.callRoutes[token]
+	r.callMu.Unlock()
 	if !ok {
-		return false
+		return nil, nil, nil, false
 	}
-	if entry.isExpired(time.Now()) {
-		entry.markFailure("ticket_expired")
-		r.deleteTicket(ticketID, entry)
-		entry.revoke()
-		return false
+	target, headers, valid, expired, revokeAfter := entry.snapshot(time.Now(), isCloseDelete)
+	if !valid {
+		if expired {
+			r.deleteCallRoute(token, entry)
+			entry.revoke()
+		}
+		return nil, nil, nil, false
 	}
-	entry.mu.Lock()
-	valid := !entry.revoked &&
-		entry.client == clientName &&
-		(!entry.resolved || entry.resolvedTarget == sanitizedTarget)
-	if !valid && !entry.resolved && !entry.failed {
-		entry.failed = true
-		entry.failReason = "ticket_invalid"
+	var after func()
+	if revokeAfter {
+		after = func() {
+			r.deleteCallRoute(token, entry)
+			entry.revoke()
+		}
 	}
-	entry.mu.Unlock()
-	return valid
+	return target, headers, after, true
 }
 
-func (r *relay) resolveTicket(reqCtx context.Context, ticketID, clientName, sanitizedTarget string) (map[string]string, bool) {
-	entry, ok := r.lookupTicketEntry(ticketID)
-	if !ok {
-		r.log.Warn("mcpguard: relay rejected invalid or expired call ticket", "client", clientName)
-		return nil, false
-	}
-	if entry.isExpired(time.Now()) {
-		entry.markFailure("ticket_expired")
-		r.deleteTicket(ticketID, entry)
-		entry.revoke()
-		r.log.Warn("mcpguard: relay rejected invalid or expired call ticket", "client", clientName)
-		return nil, false
-	}
-	if entry.client != clientName {
-		entry.markFailure("client_mismatch")
-		r.log.Warn("mcpguard: relay rejected call ticket client mismatch", "client", clientName)
-		return nil, false
-	}
-
-	if hdrs, done, valid := r.tryFastResolve(entry, sanitizedTarget); done {
-		if !valid {
-			entry.markFailure("ticket_invalid")
-			r.log.Warn("mcpguard: relay rejected call ticket", "client", clientName)
-			return nil, false
-		}
-		return hdrs, true
-	}
-
-	entry.exchangeMu.Lock()
-	defer entry.exchangeMu.Unlock()
-
-	if entry.isExpired(time.Now()) {
-		entry.markFailure("ticket_expired")
-		r.deleteTicket(ticketID, entry)
-		entry.revoke()
-		r.log.Warn("mcpguard: relay rejected invalid or expired call ticket", "client", clientName)
-		return nil, false
-	}
-	if hdrs, done, valid := r.tryFastResolve(entry, sanitizedTarget); done {
-		if !valid {
-			entry.markFailure("ticket_invalid")
-			r.log.Warn("mcpguard: relay rejected call ticket", "client", clientName)
-			return nil, false
-		}
-		return hdrs, true
-	}
-
-	return r.exchangeForTicketLocked(reqCtx, ticketID, entry, sanitizedTarget)
-}
-
-func (r *relay) tryFastResolve(entry *callTicket, sanitizedTarget string) (headers map[string]string, done, valid bool) {
-	entry.mu.Lock()
-	defer entry.mu.Unlock()
-
-	if entry.revoked {
-		return nil, true, false
-	}
-	if !entry.resolved {
-		return nil, false, false
-	}
-	if entry.resolvedTarget != sanitizedTarget {
-		return nil, true, false
-	}
-	cloned := make(map[string]string, len(entry.headers))
-	maps.Copy(cloned, entry.headers)
-	return cloned, true, true
-}
-
-func (r *relay) exchangeForTicketLocked(reqCtx context.Context, ticketID string, entry *callTicket, sanitizedTarget string) (map[string]string, bool) {
-	if r.onExchangeStart != nil {
-		r.onExchangeStart()
-	}
-	authReq := entry.authReq
-	authReq.TargetURL = sanitizedTarget
-
-	exchangeCtx, cancel := context.WithTimeout(reqCtx, r.exchangeTimeout)
-	defer cancel()
-
-	creds, err := r.exchanger.Exchange(exchangeCtx, authReq)
-	if err != nil {
-		if creds.Cleanup != nil {
-			entry.cleanupOnce.Do(creds.Cleanup)
-		}
-		reason := classifyExchangeError(err)
-		entry.markFailure(reason)
-		r.deleteTicket(ticketID, entry)
-		entry.revoke()
-		r.recordExchangeFailure(entry, reason)
-		return nil, false
-	}
-	validated, err := validateInjectedHeaders(creds.Headers)
-	if err != nil {
-		if creds.Cleanup != nil {
-			entry.cleanupOnce.Do(creds.Cleanup)
-		}
-		entry.markFailure("invalid_credentials")
-		r.deleteTicket(ticketID, entry)
-		entry.revoke()
-		r.recordExchangeFailure(entry, "invalid_credentials")
-		return nil, false
-	}
-
-	now := time.Now()
-	entry.mu.Lock()
-	if entry.revoked || entry.isExpired(now) {
-		if !entry.failed {
-			entry.failed = true
-			entry.failReason = "ticket_revoked"
-		}
-		entry.mu.Unlock()
-		if creds.Cleanup != nil {
-			entry.cleanupOnce.Do(creds.Cleanup)
-		}
-		r.deleteTicket(ticketID, entry)
-		r.recordExchangeFailure(entry, "ticket_revoked")
-		return nil, false
-	}
-	if creds.TTL > 0 {
-		credExp := now.Add(creds.TTL).UnixNano()
-		if credExp < entry.expiresAtNano.Load() {
-			entry.expiresAtNano.Store(credExp)
-		}
-	}
-	entry.resolved = true
-	entry.resolvedTarget = sanitizedTarget
-	entry.headers = validated
-	entry.cleanup = creds.Cleanup
-	out := make(map[string]string, len(validated))
-	maps.Copy(out, validated)
-	entry.mu.Unlock()
-	return out, true
-}
-
-func (r *relay) recordExchangeFailure(entry *callTicket, reason string) {
-	if r.onExchangeFail != nil {
-		r.onExchangeFail(entry.client, entry.tool, entry.scope, reason)
-	}
-}
-
-func (r *relay) generateUniqueTokenLocked() (string, error) {
+func generateUniqueToken(exists func(string) bool) (string, error) {
 	var buf [16]byte
 	for range 8 {
 		if _, err := rand.Read(buf[:]); err != nil {
 			return "", fmt.Errorf("mcpguard: generate route token: %w", err)
 		}
 		token := hex.EncodeToString(buf[:])
-		if _, exists := r.byToken[token]; !exists {
+		if !exists(token) {
 			return token, nil
 		}
 	}
 	return "", errors.New("mcpguard: failed to generate unique route token")
 }
 
-func (r *relay) routeURL(token string) string {
-	return "http://" + r.addr + relayRoutePrefix + token
+func (r *relay) routeURL(prefix, token string) string {
+	return "http://" + r.addr + prefix + token
 }
 
-func (r *relay) lookup(token string) (clientName string, target *url.URL, sanitizedTarget string, preserveAuth, ok bool) {
+func (r *relay) lookup(token string) (clientName string, target *url.URL, preserveAuth, isSSE, ok bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	entry, found := r.byToken[token]
 	if !found {
-		return "", nil, "", false, false
+		return "", nil, false, false, false
 	}
 	r.lru.MoveToFront(entry.elem)
-	return entry.key.client, entry.target.Clone(), entry.sanitizedTarget, entry.preserveMaintenanceAuth, true
+	return entry.key.client, entry.target.Clone(), entry.preserveMaintenanceAuth, entry.isSSE, true
 }
 
 func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
@@ -605,7 +499,7 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "misdirected request", http.StatusMisdirectedRequest)
 		return
 	}
-	token, subpath, isEndpoint, ok := parseRelayPath(req.URL.Path)
+	token, subpath, kind, ok := parseRelayPath(req.URL.Path)
 	if !ok {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
@@ -614,315 +508,255 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "invalid path", http.StatusBadRequest)
 		return
 	}
-	clientName, target, sanitizedTarget, preserveAuth, found := r.lookup(token)
+
+	if kind == routeKindCall {
+		r.serveCallRoute(w, req, token, subpath)
+		return
+	}
+
+	clientName, target, preserveAuth, isSSE, found := r.lookup(token)
 	if !found {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-
-	res := r.resolveCallHeaders(req, clientName, sanitizedTarget, preserveAuth)
-	if !res.allowed {
-		writeCallCredentialError(w, req.Method == http.MethodPost && !isEndpoint, res.jsonRPCID, res.denyMsg)
-		return
+	if r.requireCallRoutes {
+		if allowed, body := isDiscoveryRequest(req); !allowed {
+			r.log.Warn("mcpguard: relay rejected non-discovery request on shared route", "client", clientName)
+			writeCredentialRequiredError(w, req.Method, body)
+			return
+		}
 	}
 
+	stripAuth := r.stripMaintenanceAlways || (r.requireCallRoutes && r.stripMaintenanceIfNoAuth && !preserveAuth)
 	ctx := context.WithValue(req.Context(), relayTargetKey{}, relayRequestTarget{
 		token:            token,
 		target:           target,
 		subpath:          subpath,
-		isEndpoint:       isEndpoint,
-		isTicketed:       res.isTicketed,
-		jsonRPCID:        res.jsonRPCID,
-		injectedHeaders:  res.injected,
-		stripAuthHeaders: res.stripAuth,
+		kind:             kind,
+		isSSE:            isSSE,
+		stripAuthHeaders: stripAuth,
 	})
 	r.proxy.ServeHTTP(w, req.WithContext(ctx))
 }
 
-type callHeaderResolution struct {
-	injected   map[string]string
-	stripAuth  bool
-	isTicketed bool
-	jsonRPCID  jsontext.Value
-	allowed    bool
-	denyMsg    string
+func (r *relay) serveCallRoute(w http.ResponseWriter, req *http.Request, token, subpath string) {
+	isCloseDelete := subpath == "" &&
+		req.URL.RawQuery == "" &&
+		req.Method == http.MethodDelete &&
+		req.ContentLength == 0 &&
+		len(req.TransferEncoding) == 0 &&
+		(req.Body == nil || req.Body == http.NoBody)
+	target, injected, revokeAfter, found := r.lookupCallRoute(token, isCloseDelete)
+	if !found {
+		http.Error(w, "mcp token exchange failed", http.StatusForbidden)
+		return
+	}
+	if revokeAfter != nil {
+		defer revokeAfter()
+	}
+	ctx := context.WithValue(req.Context(), relayTargetKey{}, relayRequestTarget{
+		target:           target,
+		subpath:          subpath,
+		kind:             routeKindCall,
+		injectedHeaders:  injected,
+		stripAuthHeaders: true,
+	})
+	r.proxy.ServeHTTP(w, req.WithContext(ctx))
 }
 
-func (r *relay) resolveCallHeaders(
-	req *http.Request,
-	clientName, sanitizedTarget string,
-	preserveMaintenanceAuth bool,
-) callHeaderResolution {
-	ticketVals := req.Header.Values(CallTicketHeader)
-	req.Header.Del(CallTicketHeader)
-
-	if !r.requireCallTickets {
-		return callHeaderResolution{
-			stripAuth: r.stripMaintenanceAlways,
-			allowed:   true,
-		}
-	}
-
-	isMaint, jsonRPCID := r.inspectRequest(req)
-
-	if len(ticketVals) > 1 {
-		r.log.Warn("mcpguard: relay rejected duplicate call ticket", "client", clientName)
-		return callHeaderResolution{
-			jsonRPCID: jsonRPCID,
-			denyMsg:   "mcp token exchange failed",
-		}
-	}
-
-	if isMaint {
-		if len(ticketVals) == 1 {
-			ticket := strings.TrimSpace(ticketVals[0])
-			if !r.validateTicketForMaintenance(ticket, clientName, sanitizedTarget) {
-				r.log.Warn("mcpguard: relay rejected invalid or expired call ticket", "client", clientName)
-				return callHeaderResolution{
-					jsonRPCID: jsonRPCID,
-					denyMsg:   "mcp token exchange failed",
-				}
-			}
-		}
-		strip := r.stripMaintenanceAlways || (r.stripMaintenanceIfNoAuth && !preserveMaintenanceAuth)
-		return callHeaderResolution{
-			stripAuth: strip,
-			jsonRPCID: jsonRPCID,
-			allowed:   true,
-		}
-	}
-
-	if len(ticketVals) == 0 {
-		r.log.Warn("mcpguard: relay rejected unticketed call", "client", clientName)
-		return callHeaderResolution{
-			jsonRPCID: jsonRPCID,
-			denyMsg:   "mcp call credential required",
-		}
-	}
-	ticket := strings.TrimSpace(ticketVals[0])
-	headers, ok := r.resolveTicket(req.Context(), ticket, clientName, sanitizedTarget)
-	if !ok {
-		return callHeaderResolution{
-			jsonRPCID: jsonRPCID,
-			denyMsg:   "mcp token exchange failed",
-		}
-	}
-	return callHeaderResolution{
-		injected:   headers,
-		stripAuth:  true,
-		isTicketed: true,
-		jsonRPCID:  jsonRPCID,
-		allowed:    true,
-	}
-}
-
-func (r *relay) inspectRequest(req *http.Request) (isMaint bool, jsonRPCID jsontext.Value) {
+// isDiscoveryRequest enforces fail-closed discovery-only traffic on shared
+// /r/<token> routes when per-call token exchange is enabled, so misconfigured
+// sticky clients cannot invoke tools without exchanged credentials.
+func isDiscoveryRequest(req *http.Request) (bool, []byte) {
 	switch req.Method {
 	case http.MethodGet, http.MethodHead, http.MethodDelete:
 		if req.Body == nil || req.Body == http.NoBody {
 			return true, nil
 		}
-		return inspectMaintenanceBody(req, true)
+		return inspectDiscoveryBody(req, true)
 	case http.MethodPost:
 		if req.Body == nil || req.Body == http.NoBody {
 			return false, nil
 		}
-		return inspectMaintenanceBody(req, false)
+		return inspectDiscoveryBody(req, false)
 	default:
 		return false, nil
 	}
 }
 
-func inspectMaintenanceBody(req *http.Request, allowEmpty bool) (bool, jsontext.Value) {
-	origBody := req.Body
-	limited := io.LimitReader(origBody, maxMaintenanceInspectBytes+1)
-	data, err := io.ReadAll(limited)
-	if err != nil {
-		_ = origBody.Close()
+func inspectDiscoveryBody(req *http.Request, allowEmpty bool) (bool, []byte) {
+	orig := req.Body
+	data, err := io.ReadAll(io.LimitReader(orig, maxMaintenanceInspectBytes+1))
+	_ = orig.Close()
+	if err != nil || len(data) > maxMaintenanceInspectBytes {
 		return false, nil
 	}
-	if len(data) == 0 {
-		_ = origBody.Close()
-		req.Body = http.NoBody
-		req.ContentLength = 0
-		return allowEmpty, nil
-	}
-	if len(data) > maxMaintenanceInspectBytes {
-		// Restore the full stream without closing origBody so large ticketed
-		// tool payloads proxy intact while unticketed oversized bodies fail closed.
-		req.Body = struct {
-			io.Reader
-			io.Closer
-		}{
-			Reader: io.MultiReader(bytes.NewReader(data), origBody),
-			Closer: origBody,
-		}
-		return false, extractJSONRPCID(data)
-	}
-	_ = origBody.Close()
 	req.Body = io.NopCloser(bytes.NewReader(data))
 	req.ContentLength = int64(len(data))
 	req.TransferEncoding = nil
-	if isMaintenanceJSONRPC(data) {
-		return true, nil
+	if len(data) == 0 {
+		return allowEmpty, nil
 	}
-	return false, extractJSONRPCID(data)
+	return isDiscoveryJSONRPC(data), data
 }
 
-func extractJSONRPCID(data []byte) jsontext.Value {
-	dec := jsontext.NewDecoder(bytes.NewReader(data))
-	tok, err := dec.ReadToken()
-	if err != nil || tok.Kind() != '{' {
-		return nil
-	}
-	for {
-		keyTok, err := dec.ReadToken()
-		if err != nil || keyTok.Kind() == '}' || keyTok.Kind() != '"' {
-			return nil
-		}
-		key := keyTok.String()
-		val, err := dec.ReadValue()
-		if err != nil {
-			return nil
-		}
-		if key != "id" {
-			continue
-		}
-		trimmed := bytes.TrimSpace(val)
-		if len(trimmed) == 0 {
-			return nil
-		}
-		switch trimmed[0] {
-		case '"', 'n', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
-			return bytes.Clone(trimmed)
-		default:
-			return nil
-		}
-	}
-}
-
-func marshalJSONRPCError(id jsontext.Value, msg string) ([]byte, error) {
-	payload := struct {
-		JSONRPC string         `json:"jsonrpc"`
-		ID      jsontext.Value `json:"id"`
-		Error   struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}{
-		JSONRPC: "2.0",
-		ID:      id,
-	}
-	payload.Error.Code = jsonRPCTokenExchangeErrorCode
-	payload.Error.Message = msg
-	return jsonv2.Marshal(payload)
-}
-
-// writeCallCredentialError returns a call-scoped failure that never uses HTTP
-// 401/403 so Bifrost does not tear down a shared sticky MCP connection when
-// one tenant's per-call token exchange fails.
-func writeCallCredentialError(w http.ResponseWriter, jsonRPCResponse bool, jsonRPCID jsontext.Value, msg string) {
-	if jsonRPCResponse && len(jsonRPCID) > 0 {
-		if body, err := marshalJSONRPCError(jsonRPCID, msg); err == nil {
+// writeCredentialRequiredError answers a rejected non-discovery call on a
+// shared route with a JSON-RPC error (HTTP 200) when a JSON-RPC id is present,
+// or HTTP 400 otherwise, so Bifrost does not treat the refusal as an expired
+// shared session and trigger an upstream reconnect storm.
+func writeCredentialRequiredError(w http.ResponseWriter, method string, body []byte) {
+	if method == http.MethodPost && len(body) > 0 && gjson.ValidBytes(body) {
+		if payload, ok := buildCredentialRequiredJSONRPC(body); ok {
 			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(body)
+			_, _ = w.Write(payload) //nolint:gosec // Loopback JSON-RPC error response with application/json + nosniff; json.Marshal HTML-escapes string ids.
 			return
 		}
 	}
-	http.Error(w, msg, http.StatusBadRequest)
+	http.Error(w, "mcp call credential required", http.StatusBadRequest)
 }
 
-func isMaintenanceJSONRPC(body []byte) bool {
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 {
+func buildCredentialRequiredJSONRPC(body []byte) ([]byte, bool) {
+	type rpcErr struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}
+	type rpcResp struct {
+		JSONRPC string `json:"jsonrpc"`
+		ID      any    `json:"id"`
+		Error   rpcErr `json:"error"`
+	}
+	mkResp := func(obj gjson.Result) (rpcResp, bool) {
+		id := obj.Get("id")
+		if !id.Exists() {
+			return rpcResp{}, false
+		}
+		var safeID any
+		switch id.Type {
+		case gjson.String:
+			safeID = id.Str
+		case gjson.Number:
+			safeID = json.Number(id.Raw)
+		case gjson.Null:
+			safeID = nil
+		default:
+			return rpcResp{}, false
+		}
+		return rpcResp{
+			JSONRPC: "2.0",
+			ID:      safeID,
+			Error:   rpcErr{Code: -32001, Message: "mcp call credential required"},
+		}, true
+	}
+	root := gjson.ParseBytes(body)
+	if root.IsObject() {
+		r, ok := mkResp(root)
+		if !ok {
+			return nil, false
+		}
+		b, err := json.Marshal(r)
+		return b, err == nil
+	}
+	if root.IsArray() {
+		var out []rpcResp
+		root.ForEach(func(_, elem gjson.Result) bool {
+			if elem.IsObject() {
+				if r, ok := mkResp(elem); ok {
+					out = append(out, r)
+				}
+			}
+			return true
+		})
+		if len(out) == 0 {
+			return nil, false
+		}
+		b, err := json.Marshal(out)
+		return b, err == nil
+	}
+	return nil, false
+}
+
+func isDiscoveryJSONRPC(body []byte) bool {
+	if !gjson.ValidBytes(body) {
 		return false
 	}
-	if trimmed[0] == '[' {
-		var batch []jsontext.Value
-		if err := jsonv2.Unmarshal(trimmed, &batch); err != nil || len(batch) == 0 {
-			return false
-		}
-		for _, item := range batch {
-			if !isMaintenanceJSONRPCObject(item) {
+	root := gjson.ParseBytes(body)
+	if root.IsObject() {
+		return isDiscoveryJSONRPCObject(root)
+	}
+	if root.IsArray() {
+		count := 0
+		allOK := true
+		root.ForEach(func(_, elem gjson.Result) bool {
+			count++
+			if !elem.IsObject() || !isDiscoveryJSONRPCObject(elem) {
+				allOK = false
 				return false
 			}
-		}
-		return true
+			return true
+		})
+		return count > 0 && allOK
 	}
-	return isMaintenanceJSONRPCObject(trimmed)
+	return false
 }
 
-func isMaintenanceJSONRPCObject(raw []byte) bool {
-	var fields map[string]jsontext.Value
-	if err := jsonv2.Unmarshal(raw, &fields); err != nil {
+var discoveryRPCMethods = map[string]struct{}{
+	"initialize":                       {},
+	"server/discover":                  {},
+	"subscriptions/listen":             {},
+	"notifications/initialized":        {},
+	"notifications/cancelled":          {},
+	"notifications/roots/list_changed": {},
+	"ping":                             {},
+	"tools/list":                       {},
+	"resources/list":                   {},
+	"resources/templates/list":         {},
+	"prompts/list":                     {},
+}
+
+func isDiscoveryJSONRPCObject(obj gjson.Result) bool {
+	var hasMethod, hasID, hasResult, hasError bool
+	var method string
+	valid := true
+	obj.ForEach(func(k, v gjson.Result) bool {
+		valid = inspectRPCField(k.Str, v, &hasMethod, &method, &hasID, &hasResult, &hasError)
+		return valid
+	})
+	if !valid {
 		return false
-	}
-	var methodRaw jsontext.Value
-	var hasMethod bool
-	for k, v := range fields {
-		if !strings.EqualFold(k, "method") {
-			continue
-		}
-		if k != "method" || hasMethod {
-			return false
-		}
-		methodRaw = v
-		hasMethod = true
 	}
 	if !hasMethod {
-		return isJSONRPCClientResponse(fields)
+		return hasID && (hasResult != hasError)
 	}
-	var method string
-	if err := jsonv2.Unmarshal(methodRaw, &method); err != nil {
-		return false
-	}
-	return isMaintenanceJSONRPCMethod(method)
+	_, allowed := discoveryRPCMethods[method]
+	return allowed
 }
 
-func isJSONRPCClientResponse(fields map[string]jsontext.Value) bool {
-	var hasID, hasResult, hasError bool
-	for k, v := range fields {
-		switch {
-		case strings.EqualFold(k, "id"):
-			if k != "id" {
-				return false
-			}
-			hasID = len(bytes.TrimSpace(v)) > 0
-		case strings.EqualFold(k, "result"):
-			if k != "result" {
-				return false
-			}
-			hasResult = true
-		case strings.EqualFold(k, "error"):
-			if k != "error" {
-				return false
-			}
-			hasError = true
+func inspectRPCField(key string, v gjson.Result, hasMethod *bool, method *string, hasID, hasResult, hasError *bool) bool {
+	switch {
+	case strings.EqualFold(key, "method"):
+		if key != "method" || *hasMethod || v.Type != gjson.String {
+			return false
 		}
+		*hasMethod, *method = true, v.Str
+	case strings.EqualFold(key, "id"):
+		if key != "id" || *hasID {
+			return false
+		}
+		*hasID = strings.TrimSpace(v.Raw) != ""
+	case strings.EqualFold(key, "result"):
+		if key != "result" || *hasResult {
+			return false
+		}
+		*hasResult = true
+	case strings.EqualFold(key, "error"):
+		if key != "error" || *hasError {
+			return false
+		}
+		*hasError = true
 	}
-	// Allow JSON-RPC 2.0 client responses to server-initiated requests
-	// (id plus strictly one of result or error, with no method field).
-	return hasID && (hasResult != hasError)
-}
-
-func isMaintenanceJSONRPCMethod(method string) bool {
-	switch method {
-	case "initialize",
-		"server/discover",
-		"subscriptions/listen",
-		"notifications/initialized",
-		"notifications/cancelled",
-		"notifications/roots/list_changed",
-		"ping",
-		"tools/list",
-		"resources/list",
-		"resources/templates/list",
-		"prompts/list":
-		return true
-	default:
-		return false
-	}
+	return true
 }
 
 func (r *relay) rewriteRequest(pr *httputil.ProxyRequest) {
@@ -932,7 +766,7 @@ func (r *relay) rewriteRequest(pr *httputil.ProxyRequest) {
 	}
 	pr.Out.URL.Scheme = rt.target.Scheme
 	pr.Out.URL.Host = rt.target.Host
-	if rt.isEndpoint {
+	if rt.kind == routeKindEndpoint {
 		path := rt.subpath
 		if path == "" {
 			path = "/"
@@ -951,7 +785,6 @@ func (r *relay) rewriteRequest(pr *httputil.ProxyRequest) {
 	// Strip Accept-Encoding so Go's http.Transport negotiates and decompresses
 	// gzip transparently before ModifyResponse inspects SSE streams.
 	pr.Out.Header.Del("Accept-Encoding")
-	pr.Out.Header.Del(CallTicketHeader)
 	if rt.stripAuthHeaders || len(rt.injectedHeaders) > 0 {
 		pr.Out.Header.Del("Authorization")
 		pr.Out.Header.Del("Proxy-Authorization")
@@ -964,55 +797,19 @@ func (r *relay) rewriteRequest(pr *httputil.ProxyRequest) {
 
 func (r *relay) modifyResponse(resp *http.Response) error {
 	rt, ok := resp.Request.Context().Value(relayTargetKey{}).(relayRequestTarget)
-	if !ok {
+	if !ok || !rt.isSSE || rt.kind == routeKindCall || rt.token == "" || rt.target == nil {
 		return nil
 	}
-	if rt.isTicketed && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
-		rewriteUpstreamAuthRejection(resp, rt)
-		return nil
-	}
-	if rt.token != "" && rt.target != nil {
-		if mt, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type")); err == nil && strings.EqualFold(mt, "text/event-stream") {
-			if strings.TrimSpace(resp.Header.Get("Content-Encoding")) != "" {
-				_ = resp.Body.Close()
-				return errInvalidSSEEndpoint
-			}
-			resp.Header.Del("Content-Length")
-			resp.ContentLength = -1
-			resp.Body = newSSEEndpointRewriter(resp.Body, rt.target, rt.token)
+	if mt, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type")); err == nil && strings.EqualFold(mt, "text/event-stream") {
+		if strings.TrimSpace(resp.Header.Get("Content-Encoding")) != "" {
+			_ = resp.Body.Close()
+			return errInvalidSSEEndpoint
 		}
+		resp.Header.Del("Content-Length")
+		resp.ContentLength = -1
+		resp.Body = newSSEEndpointRewriter(resp.Body, rt.target, rt.token)
 	}
 	return nil
-}
-
-// rewriteUpstreamAuthRejection turns an upstream 401/403 on a ticketed per-call
-// request into a call-scoped error so Bifrost does not tear down the shared
-// sticky connection and cancel other tenants' in-flight calls.
-func rewriteUpstreamAuthRejection(resp *http.Response, rt relayRequestTarget) {
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxUpstreamDrainBytes))
-	_ = resp.Body.Close()
-	clear(resp.Header)
-	clear(resp.Trailer)
-	resp.Trailer = nil
-
-	const msg = "upstream rejected per-call mcp credential"
-	if resp.Request.Method == http.MethodPost && !rt.isEndpoint && len(rt.jsonRPCID) > 0 {
-		if body, err := marshalJSONRPCError(rt.jsonRPCID, msg); err == nil {
-			resp.StatusCode = http.StatusOK
-			resp.Status = http.StatusText(http.StatusOK)
-			resp.Header.Set("Content-Type", "application/json")
-			resp.ContentLength = int64(len(body))
-			resp.Body = io.NopCloser(bytes.NewReader(body))
-			return
-		}
-	}
-	body := []byte(msg + "\n")
-	resp.StatusCode = http.StatusBadRequest
-	resp.Status = http.StatusText(http.StatusBadRequest)
-	resp.Header.Set("Content-Type", "text/plain; charset=utf-8")
-	resp.Header.Set("X-Content-Type-Options", "nosniff")
-	resp.ContentLength = int64(len(body))
-	resp.Body = io.NopCloser(bytes.NewReader(body))
 }
 
 func (r *relay) handleProxyError(w http.ResponseWriter, req *http.Request, err error) {
@@ -1078,16 +875,16 @@ func (r *relay) Close() error {
 		r.lru.Init()
 		r.mu.Unlock()
 
-		var pending []*callTicket
-		r.ticketMu.Lock()
-		r.ticketsClosed = true
-		for _, t := range r.tickets {
-			pending = append(pending, t)
+		var pending []*callRouteEntry
+		r.callMu.Lock()
+		r.callClosed = true
+		for _, e := range r.callRoutes {
+			pending = append(pending, e)
 		}
-		clear(r.tickets)
-		r.ticketMu.Unlock()
-		for _, t := range pending {
-			t.revoke()
+		clear(r.callRoutes)
+		r.callMu.Unlock()
+		for _, e := range pending {
+			e.revoke()
 		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), relayShutdownTimeout)
@@ -1177,7 +974,6 @@ func bufferRedirectBody(req *http.Request) ([]byte, bool, error) {
 		return nil, false, err
 	}
 	if len(data) > maxRedirectBodyBytes {
-		// Body exceeds replay buffer: restore stream without buffering.
 		req.Body = struct {
 			io.Reader
 			io.Closer
@@ -1246,20 +1042,23 @@ func isRedirectStatus(code int) bool {
 }
 
 func sameOrigin(a, b *url.URL) bool {
-	if a == nil || b == nil {
-		return false
-	}
-	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
+	return a != nil && b != nil && strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
 }
 
-func parseRelayPath(rawPath string) (token, subpath string, isEndpoint, ok bool) {
-	rest, hasPrefix := strings.CutPrefix(rawPath, relayRoutePrefix)
-	if !hasPrefix {
-		rest, hasPrefix = strings.CutPrefix(rawPath, relayEndpointPrefix)
-		if !hasPrefix {
-			return "", "", false, false
-		}
-		isEndpoint = true
+func parseRelayPath(rawPath string) (token, subpath string, kind routeKind, ok bool) {
+	var rest string
+	switch {
+	case strings.HasPrefix(rawPath, relayRoutePrefix):
+		rest = rawPath[len(relayRoutePrefix):]
+		kind = routeKindStandard
+	case strings.HasPrefix(rawPath, relayEndpointPrefix):
+		rest = rawPath[len(relayEndpointPrefix):]
+		kind = routeKindEndpoint
+	case strings.HasPrefix(rawPath, relayCallPrefix):
+		rest = rawPath[len(relayCallPrefix):]
+		kind = routeKindCall
+	default:
+		return "", "", 0, false
 	}
 	var tail string
 	if idx := strings.IndexByte(rest, '/'); idx >= 0 {
@@ -1269,9 +1068,9 @@ func parseRelayPath(rawPath string) (token, subpath string, isEndpoint, ok bool)
 		token = rest
 	}
 	if len(token) != relayTokenHexLen || !isLowerHex(token) {
-		return "", "", false, false
+		return "", "", 0, false
 	}
-	return token, tail, isEndpoint, true
+	return token, tail, kind, true
 }
 
 func isLowerHex(s string) bool {

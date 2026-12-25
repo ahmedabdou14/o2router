@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -92,15 +93,16 @@ func WithMaxRoutes(n int) Option {
 	return func(o *pluginOptions) { o.maxRoutes = n }
 }
 
-// WithMaxCallTickets bounds the maximum number of concurrent per-call credential
-// tickets held in the relay.
+// WithMaxCallTickets bounds the maximum number of concurrent per-call routes
+// held in the relay when token exchange is enabled.
 func WithMaxCallTickets(n int) Option {
 	return func(o *pluginOptions) { o.maxTickets = n }
 }
 
-// WithTokenExchanger enables opt-in per-call MCP credential injection via ex.
-// When configured, StripCallerHeaders defaults to true (unless explicitly set
-// in Config) and the loopback relay rejects unticketed non-maintenance calls.
+// WithTokenExchanger enables opt-in per-call MCP credential injection via ex
+// over Bifrost's native per-call HTTP connections. When configured,
+// StripCallerHeaders defaults to true, SSE connections are refused, and shared
+// discovery routes reject non-discovery requests.
 func WithTokenExchanger(ex TokenExchanger) Option {
 	return func(o *pluginOptions) { o.exchanger = ex }
 }
@@ -132,66 +134,83 @@ func newMCPGuardMetrics(m metric.Meter) mcpguardMetrics {
 
 type mcpCallKey struct{}
 
-type mcpCallState struct {
+type mcpPendingRouteKey struct{}
+
+type mcpPendingRoute struct {
 	client    string
-	tool      string
-	scope     string
-	allowed   bool
-	startedAt time.Time
-	timedOut  atomic.Bool
-	logged    atomic.Bool
+	closeOnly func()
+	revoke    func()
+	claimed   atomic.Bool
+}
+
+type mcpCallState struct {
+	client           string
+	tool             string
+	scope            string
+	allowed          bool
+	expectExchange   bool
+	isCodeModeParent bool
+	id               identity.Info
+	caller           CallerIdentity
+	authReq          CallAuthRequest
+	startedAt        time.Time
+	timedOut         atomic.Bool
+	logged           atomic.Bool
+	exchanged        atomic.Bool
+	exchangeFailed   atomic.Bool
 
 	stopMu       sync.Mutex
 	timer        *time.Timer
 	stopCancel   func() bool
-	stopTicket   func() bool
-	revokeTicket func()
-	ticketEntry  *callTicket
-	baseExtras   map[string][]string
-	ticketSet    bool
+	stopRoute    func() bool
+	revokeRoute  func()
+	childRevokes []func()
 	stopped      bool
 }
 
-func (s *mcpCallState) setTicket(ctx *schemas.BifrostContext, base map[string][]string, entry *callTicket, revoke func()) {
+func (s *mcpCallState) addChildRevoke(revoke func()) bool {
+	s.stopMu.Lock()
+	if s.stopped {
+		s.stopMu.Unlock()
+		return false
+	}
+	s.childRevokes = append(s.childRevokes, revoke)
+	s.stopMu.Unlock()
+	return true
+}
+
+func (s *mcpCallState) setCallRoute(ctx *schemas.BifrostContext, revoke func()) bool {
 	s.stopMu.Lock()
 	if s.stopped {
 		s.stopMu.Unlock()
 		if revoke != nil {
 			revoke()
 		}
-		return
+		return false
 	}
-	s.ticketEntry = entry
-	s.revokeTicket = revoke
-	s.baseExtras = base
-	s.ticketSet = true
-	if ctx != nil && revoke != nil {
+	prev := s.revokeRoute
+	s.revokeRoute = revoke
+	if s.stopRoute == nil && ctx != nil && revoke != nil {
 		if root := ctx.Root(); root != nil {
-			s.stopTicket = context.AfterFunc(root, func() {
-				s.revokeCallTicket()
-			})
+			s.stopRoute = context.AfterFunc(root, s.revokeCallRoute)
 		}
 	}
 	s.stopMu.Unlock()
+	if prev != nil {
+		prev()
+	}
+	return true
 }
 
-func (s *mcpCallState) getTicketEntry() *callTicket {
+func (s *mcpCallState) revokeCallRoute() {
 	s.stopMu.Lock()
-	entry := s.ticketEntry
+	revoke := s.revokeRoute
+	stopRoute := s.stopRoute
+	s.revokeRoute = nil
+	s.stopRoute = nil
 	s.stopMu.Unlock()
-	return entry
-}
-
-func (s *mcpCallState) revokeCallTicket() {
-	s.stopMu.Lock()
-	revoke := s.revokeTicket
-	stopTicket := s.stopTicket
-	s.revokeTicket = nil
-	s.stopTicket = nil
-	s.stopMu.Unlock()
-
-	if stopTicket != nil {
-		stopTicket()
+	if stopRoute != nil {
+		stopRoute()
 	}
 	if revoke != nil {
 		revoke()
@@ -214,9 +233,7 @@ func (s *mcpCallState) armTimeout(root *schemas.BifrostContext, d time.Duration)
 		s.timedOut.Store(true)
 		root.Cancel()
 	})
-	s.stopCancel = context.AfterFunc(root, func() {
-		s.stopTimeout()
-	})
+	s.stopCancel = context.AfterFunc(root, s.stopTimeout)
 	s.stopMu.Unlock()
 }
 
@@ -229,12 +246,14 @@ func (s *mcpCallState) stopTimeout() {
 	s.stopped = true
 	timer := s.timer
 	stopCancel := s.stopCancel
-	revoke := s.revokeTicket
-	stopTicket := s.stopTicket
+	revoke := s.revokeRoute
+	stopRoute := s.stopRoute
+	children := s.childRevokes
 	s.timer = nil
 	s.stopCancel = nil
-	s.revokeTicket = nil
-	s.stopTicket = nil
+	s.revokeRoute = nil
+	s.stopRoute = nil
+	s.childRevokes = nil
 	s.stopMu.Unlock()
 
 	if timer != nil {
@@ -243,24 +262,17 @@ func (s *mcpCallState) stopTimeout() {
 	if stopCancel != nil {
 		stopCancel()
 	}
-	if stopTicket != nil {
-		stopTicket()
+	if stopRoute != nil {
+		stopRoute()
 	}
 	if revoke != nil {
 		revoke()
 	}
-}
-
-func (s *mcpCallState) takeBaseExtras() (map[string][]string, bool) {
-	s.stopMu.Lock()
-	defer s.stopMu.Unlock()
-	if !s.ticketSet {
-		return nil, false
+	for _, fn := range children {
+		if fn != nil {
+			fn()
+		}
 	}
-	base := s.baseExtras
-	s.baseExtras = nil
-	s.ticketSet = false
-	return base, true
 }
 
 type mcpConnKey struct{}
@@ -288,9 +300,6 @@ type Plugin struct {
 	relay              *relay
 	log                *slog.Logger
 	metrics            mcpguardMetrics
-
-	nonRelayedMu sync.RWMutex
-	nonRelayed   map[string]bool
 
 	connectionsAllowed   atomic.Int64
 	connectionsBlocked   atomic.Int64
@@ -385,65 +394,25 @@ func New(cfg Config, log *slog.Logger, opts ...Option) (*Plugin, error) {
 		policy:             policy,
 		log:                log,
 		metrics:            newMCPGuardMetrics(o.meter),
-		nonRelayed:         make(map[string]bool),
 	}
-
-	stripMaintenanceAlways := cfg.StripCallerHeaders != nil && *cfg.StripCallerHeaders
-	stripMaintenanceIfNoAuth := o.exchanger != nil && cfg.StripCallerHeaders == nil
 
 	r, err := newRelay(relayConfig{
 		validator:                validator,
 		transport:                transport,
 		maxRedirects:             cfg.MaxRedirects,
 		maxRoutes:                o.maxRoutes,
-		maxTickets:               o.maxTickets,
-		stripMaintenanceAlways:   stripMaintenanceAlways,
-		stripMaintenanceIfNoAuth: stripMaintenanceIfNoAuth,
-		exchanger:                o.exchanger,
-		exchangeTimeout:          exchangeTimeout,
+		maxCallRoutes:            o.maxTickets,
+		stripMaintenanceAlways:   cfg.StripCallerHeaders != nil && *cfg.StripCallerHeaders,
+		stripMaintenanceIfNoAuth: o.exchanger != nil && cfg.StripCallerHeaders == nil,
+		requireCallRoutes:        o.exchanger != nil,
 		log:                      log,
 		onBlocked:                p.recordConnBlocked,
-		onExchangeStart:          func() { p.tokenExchangesTotal.Add(1) },
-		onExchangeFail:           p.onRelayExchangeFailure,
 	})
 	if err != nil {
 		return nil, err
 	}
 	p.relay = r
 	return p, nil
-}
-
-func (p *Plugin) setNonRelayed(clientName string, nonRelayed bool) {
-	if clientName == "" {
-		return
-	}
-	p.nonRelayedMu.Lock()
-	if nonRelayed {
-		p.nonRelayed[clientName] = true
-	} else {
-		delete(p.nonRelayed, clientName)
-	}
-	p.nonRelayedMu.Unlock()
-}
-
-func (p *Plugin) isNonRelayed(clientName string) bool {
-	if clientName == "" {
-		return false
-	}
-	p.nonRelayedMu.RLock()
-	v := p.nonRelayed[clientName]
-	p.nonRelayedMu.RUnlock()
-	return v
-}
-
-func (p *Plugin) onRelayExchangeFailure(client, tool, scope, reason string) {
-	p.tokenExchangesFailed.Add(1)
-	p.log.Warn("mcpguard: token exchange failed",
-		"client", client,
-		"tool", tool,
-		"scope", scope,
-		"reason", reason,
-	)
 }
 
 func validateDurationsAndRedirects(cfg Config) (dialTimeout, toolTimeout, exchangeTimeout time.Duration, err error) {
@@ -528,8 +497,8 @@ func (p *Plugin) Status() map[string]any {
 }
 
 // PreMCPConnectionHook validates outbound MCP connection targets against the
-// stdio and SSRF policies and rewrites allowed HTTP/SSE targets through the
-// loopback SSRF-validating relay.
+// stdio and SSRF policies, runs per-call token exchange for caller-driven
+// ephemeral HTTP dials, and rewrites allowed targets through the loopback relay.
 func (p *Plugin) PreMCPConnectionHook(
 	ctx *schemas.BifrostContext,
 	req *schemas.BifrostMCPConnectRequest,
@@ -547,11 +516,11 @@ func (p *Plugin) PreMCPConnectionHook(
 		ctx.SetValue(mcpConnKey{}, st)
 	}
 
-	// The relay cannot set the OAuth token transport, sign for the final
-	// upstream URL, or compose with Bifrost's native token_exchange auth mode.
-	// This gate covers the MCP dial, not config-time discovery.
 	if isUnsupportedRelayAuthType(req.AuthType) {
 		return p.blockConnection(req, st, errCodeConnBlocked, "MCP authentication mode is not supported by the relay.")
+	}
+	if p.exchanger != nil && req.ConnectionType == schemas.MCPConnectionTypeSSE {
+		return p.blockConnection(req, st, errCodeConnBlocked, "MCP SSE connections are not supported with per-call token exchange.")
 	}
 
 	hasTarget := req.ConnectionString != nil && strings.TrimSpace(*req.ConnectionString) != ""
@@ -562,25 +531,236 @@ func (p *Plugin) PreMCPConnectionHook(
 		return p.blockConnection(req, st, errCodeSSRFBlocked, "MCP connection string is required.")
 	}
 
-	target, err := p.validator.parseAndValidateURL(ctxOrBackground(ctx), *req.ConnectionString)
-	if err != nil {
-		if errors.Is(err, egress.ErrLookupFailed) {
-			return p.failConnectionTransient(req, st, http.StatusBadGateway, errCodeDNSLookupFailed, "MCP connection target DNS lookup failed.")
-		}
-		return p.blockConnection(req, st, errCodeSSRFBlocked, "MCP connection target blocked by SSRF policy.")
+	target, sc := p.validateRelayTarget(ctx, req, st)
+	if sc != nil {
+		return req, sc, nil
 	}
 	st.targetHost = target.Hostname()
 
+	if p.exchanger != nil && !isHealthCheckContext(ctx) {
+		if callSt, ok := ctxCallState(ctx); ok {
+			return p.exchangeForCall(ctx, callSt, req, st, target)
+		}
+	}
+
+	return p.registerSharedRoute(req, st, target)
+}
+
+func (p *Plugin) registerSharedRoute(
+	req *schemas.BifrostMCPConnectRequest,
+	st *mcpConnState,
+	target *url.URL,
+) (*schemas.BifrostMCPConnectRequest, *schemas.MCPConnectionShortCircuit, error) {
 	preserveAuth := (req.AuthType != "" && req.AuthType != schemas.MCPAuthTypeNone) || hasAnyCallerAuthHeader(req.Headers)
-	relayURL, err := p.relay.Register(req.ClientName, target, preserveAuth)
+	isSSE := req.ConnectionType == schemas.MCPConnectionTypeSSE
+	relayURL, err := p.relay.Register(req.ClientName, target, preserveAuth, isSSE)
 	if err != nil {
 		return p.failConnectionTransient(req, st, http.StatusServiceUnavailable, errCodeRelayUnavailable, "MCP relay unavailable.")
 	}
-	p.setNonRelayed(req.ClientName, false)
 	*req.ConnectionString = relayURL
 	st.allowed = true
 	p.recordConnAllowed()
 	return req, nil, nil
+}
+
+func (p *Plugin) validateRelayTarget(
+	ctx *schemas.BifrostContext,
+	req *schemas.BifrostMCPConnectRequest,
+	st *mcpConnState,
+) (*url.URL, *schemas.MCPConnectionShortCircuit) {
+	target, err := p.validator.parseAndValidateURL(ctxOrBackground(ctx), *req.ConnectionString)
+	if err == nil {
+		return target, nil
+	}
+	if errors.Is(err, egress.ErrLookupFailed) {
+		_, sc, _ := p.failConnectionTransient(req, st, http.StatusBadGateway, errCodeDNSLookupFailed, "MCP connection target DNS lookup failed.")
+		return nil, sc
+	}
+	_, sc, _ := p.blockConnection(req, st, errCodeSSRFBlocked, "MCP connection target blocked by SSRF policy.")
+	return nil, sc
+}
+
+func (p *Plugin) exchangeForCall(
+	ctx *schemas.BifrostContext,
+	callSt *mcpCallState,
+	req *schemas.BifrostMCPConnectRequest,
+	st *mcpConnState,
+	target *url.URL,
+) (*schemas.BifrostMCPConnectRequest, *schemas.MCPConnectionShortCircuit, error) {
+	if callSt.isCodeModeParent {
+		return p.exchangeForCodeModeCall(ctx, callSt, req, st, target)
+	}
+	if !callSt.allowed || !callSt.expectExchange || callSt.client != req.ClientName {
+		p.tokenExchangesTotal.Add(1)
+		return p.failCallExchange(callSt, req, st, "client_mismatch")
+	}
+
+	route, reason := p.mintCallRoute(ctx, callSt.authReq, target)
+	if reason != "" {
+		return p.failCallExchange(callSt, req, st, reason)
+	}
+	if !callSt.setCallRoute(ctx, route.revoke) {
+		return p.failCallExchange(callSt, req, st, "canceled")
+	}
+
+	callSt.exchanged.Store(true)
+	*req.ConnectionString = route.url
+	st.allowed = true
+	p.recordConnAllowed()
+	return req, nil, nil
+}
+
+func (p *Plugin) exchangeForCodeModeCall(
+	ctx *schemas.BifrostContext,
+	outerSt *mcpCallState,
+	req *schemas.BifrostMCPConnectRequest,
+	st *mcpConnState,
+	target *url.URL,
+) (*schemas.BifrostMCPConnectRequest, *schemas.MCPConnectionShortCircuit, error) {
+	if !outerSt.allowed {
+		p.tokenExchangesTotal.Add(1)
+		return p.blockCodeModeExchange(outerSt, req, st, "client_mismatch")
+	}
+	if decision := p.policy.mayAllowClient(outerSt.id, req.ClientName); !decision.allowed {
+		return p.blockConnection(req, st, errCodeToolDenied, "MCP tool call denied by policy.")
+	}
+
+	authReq := CallAuthRequest{
+		ClientName:  req.ClientName,
+		RequestType: string(schemas.MCPRequestTypeChatToolCall),
+		Caller:      outerSt.caller,
+	}
+	route, reason := p.mintCallRoute(ctx, authReq, target)
+	if reason != "" {
+		return p.blockCodeModeExchange(outerSt, req, st, reason)
+	}
+
+	stopWatch := context.AfterFunc(ctxOrBackground(ctx), route.revoke)
+	guardedRevoke := func() {
+		stopWatch()
+		route.revoke()
+	}
+	if !outerSt.addChildRevoke(guardedRevoke) {
+		guardedRevoke()
+		return p.blockCodeModeExchange(outerSt, req, st, "canceled")
+	}
+	if ctx != nil {
+		ctx.SetValue(mcpPendingRouteKey{}, &mcpPendingRoute{
+			client:    req.ClientName,
+			closeOnly: route.closeOnly,
+			revoke:    guardedRevoke,
+		})
+	}
+	*req.ConnectionString = route.url
+	st.allowed = true
+	p.recordConnAllowed()
+	return req, nil, nil
+}
+
+func (p *Plugin) mintCallRoute(
+	ctx *schemas.BifrostContext,
+	authReq CallAuthRequest,
+	target *url.URL,
+) (route callRouteHandle, failReason string) {
+	p.tokenExchangesTotal.Add(1)
+	authReq.TargetURL = sanitizeTargetURL(target)
+
+	exchangeCtx, cancel := context.WithTimeout(ctxOrBackground(ctx), p.exchangeTimeout)
+	creds, err := p.exchanger.Exchange(exchangeCtx, authReq)
+	cancel()
+	if err != nil {
+		if creds.Cleanup != nil {
+			creds.Cleanup()
+		}
+		return callRouteHandle{}, classifyExchangeError(err)
+	}
+
+	validated, err := validateInjectedHeaders(creds.Headers)
+	if err != nil {
+		if creds.Cleanup != nil {
+			creds.Cleanup()
+		}
+		return callRouteHandle{}, "invalid_credentials"
+	}
+	if ctx != nil && ctx.Err() != nil {
+		clear(validated)
+		if creds.Cleanup != nil {
+			creds.Cleanup()
+		}
+		return callRouteHandle{}, "canceled"
+	}
+
+	ttl := p.callRouteTTL(creds.TTL)
+	route, err = p.relay.RegisterCallRoute(target, validated, ttl, creds.Cleanup)
+	clear(validated)
+	if err != nil {
+		if creds.Cleanup != nil {
+			creds.Cleanup()
+		}
+		return callRouteHandle{}, "relay_unavailable"
+	}
+	return route, ""
+}
+
+func (p *Plugin) blockCodeModeExchange(
+	outerSt *mcpCallState,
+	req *schemas.BifrostMCPConnectRequest,
+	st *mcpConnState,
+	reason string,
+) (*schemas.BifrostMCPConnectRequest, *schemas.MCPConnectionShortCircuit, error) {
+	p.tokenExchangesFailed.Add(1)
+	p.log.Warn("mcpguard: token exchange failed",
+		"client", req.ClientName,
+		"tool", "",
+		"scope", outerSt.scope,
+		"reason", reason,
+	)
+	return p.blockConnection(req, st, errCodeTokenExchangeFailed, "MCP credential exchange failed.")
+}
+
+func (p *Plugin) failCallExchange(
+	callSt *mcpCallState,
+	req *schemas.BifrostMCPConnectRequest,
+	st *mcpConnState,
+	reason string,
+) (*schemas.BifrostMCPConnectRequest, *schemas.MCPConnectionShortCircuit, error) {
+	callSt.exchangeFailed.Store(true)
+	callSt.revokeCallRoute()
+	p.tokenExchangesFailed.Add(1)
+	p.log.Warn("mcpguard: token exchange failed",
+		"client", callSt.client,
+		"tool", callSt.tool,
+		"scope", callSt.scope,
+		"reason", reason,
+	)
+	return p.blockConnection(req, st, errCodeTokenExchangeFailed, "MCP credential exchange failed.")
+}
+
+func (p *Plugin) callRouteTTL(credTTL time.Duration) time.Duration {
+	ceiling := defaultMaxCallRouteTTL
+	if p.toolTimeout > 0 {
+		ceiling = p.toolTimeout + callRouteTTLSlack
+	}
+	if credTTL > 0 && credTTL < ceiling {
+		return credTTL
+	}
+	return ceiling
+}
+
+func isHealthCheckContext(ctx *schemas.BifrostContext) bool {
+	if ctx == nil {
+		return false
+	}
+	v, ok := ctx.Value(schemas.BifrostContextKeyMCPHealthCheckRequest).(bool)
+	return ok && v
+}
+
+func ctxCallState(ctx *schemas.BifrostContext) (*mcpCallState, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	st, ok := ctx.Value(mcpCallKey{}).(*mcpCallState)
+	return st, ok && st != nil
 }
 
 func isUnsupportedRelayAuthType(authType schemas.MCPAuthType) bool {
@@ -612,7 +792,6 @@ func (p *Plugin) handleNonRelayedConnection(
 	default:
 		return false, nil, nil
 	}
-	p.setNonRelayed(req.ClientName, true)
 	st.allowed = true
 	p.recordConnAllowed()
 	return true, req, nil
@@ -686,8 +865,8 @@ func (p *Plugin) PostMCPConnectionHook(
 }
 
 // PreMCPHook enforces per-scope client and tool allowlist/denylist rules across
-// MCP requests, runs the optional per-call TokenExchanger, and bounds the
-// per-tool-call context deadline.
+// MCP requests, strips caller auth headers when configured, records per-call
+// auth context for PreMCPConnectionHook, and bounds the per-tool deadline.
 func (p *Plugin) PreMCPHook(
 	ctx *schemas.BifrostContext,
 	req *schemas.BifrostMCPRequest,
@@ -695,13 +874,22 @@ func (p *Plugin) PreMCPHook(
 	if req == nil {
 		return nil, nil, nil
 	}
+	if p.stripCallerHeaders {
+		stripMCPExtraAuthHeaders(ctx)
+	}
 
-	// Always strip any caller-supplied relay ticket header (and caller auth
-	// headers when strip_caller_headers is active) before early returns.
-	baseExtras := sanitizeMCPExtraHeaders(ctx, p.stripCallerHeaders)
+	pending := claimPendingRoute(ctx)
 
 	clientName, bareTool, rawTool, displayTool, isTool, skip := resolveMCPRequestTarget(req)
 	if skip {
+		if pending != nil {
+			pending.revoke()
+		}
+		// Shadow any parent call state (e.g. tools/list inside per-user connect)
+		// so this skipped hook's PostMCPHook does not revoke the parent's route.
+		if ctx != nil {
+			ctx.SetValue(mcpCallKey{}, (*mcpCallState)(nil))
+		}
 		return req, nil, nil
 	}
 
@@ -718,26 +906,103 @@ func (p *Plugin) PreMCPHook(
 	if ctx != nil {
 		ctx.SetValue(mcpCallKey{}, st)
 	}
-
 	if !decision.allowed {
+		if pending != nil {
+			pending.closeOnly()
+		}
 		return req, p.denyMCPRequest(st, isTool), nil
 	}
 
-	ticketAttached := false
-	if p.exchanger != nil && st.client != "" && !p.isNonRelayed(st.client) {
-		if sc := p.prepareCallTicket(ctx, st, id, req, isTool, baseExtras); sc != nil {
-			return req, sc, nil
-		}
-		ticketAttached = true
+	if sc := p.configureCallExchange(ctx, id, st, req, isTool, pending); sc != nil {
+		return req, sc, nil
 	}
 
-	if !ticketAttached {
-		p.recordToolAllowed()
-	}
 	if isTool && ctx != nil && p.toolTimeout > 0 {
 		st.armTimeout(ctx.Root(), p.toolTimeout)
 	}
 	return req, nil, nil
+}
+
+func claimPendingRoute(ctx *schemas.BifrostContext) *mcpPendingRoute {
+	if ctx == nil {
+		return nil
+	}
+	if pr, ok := ctx.Value(mcpPendingRouteKey{}).(*mcpPendingRoute); ok && pr != nil && pr.claimed.CompareAndSwap(false, true) {
+		return pr
+	}
+	return nil
+}
+
+func (p *Plugin) configureCallExchange(
+	ctx *schemas.BifrostContext,
+	id identity.Info,
+	st *mcpCallState,
+	req *schemas.BifrostMCPRequest,
+	isTool bool,
+	pending *mcpPendingRoute,
+) *schemas.MCPPluginShortCircuit {
+	if pending != nil {
+		if pending.client != st.client || !st.setCallRoute(ctx, pending.closeOnly) {
+			pending.revoke()
+			st.allowed = false
+			p.recordToolBlocked()
+			if st.logged.CompareAndSwap(false, true) {
+				p.log.Warn("mcpguard: tool audit",
+					"client", st.client,
+					"tool", st.tool,
+					"scope", st.scope,
+					"allowed", false,
+					"duration_ms", int64(0),
+					"error_type", errCodeTokenExchangeFailed,
+				)
+			}
+			return &schemas.MCPPluginShortCircuit{
+				Error: newBifrostError(http.StatusForbidden, errCodeTokenExchangeFailed, "MCP credential exchange failed."),
+			}
+		}
+		st.expectExchange = true
+		st.authReq = buildCallAuthRequest(ctx, id, st, req, isTool)
+		st.exchanged.Store(true)
+		return nil
+	}
+	if p.exchanger != nil && st.client == "" && st.tool == "executeToolCode" {
+		st.isCodeModeParent = true
+		st.id = id
+		st.caller = callerIdentityFromContext(ctx, id)
+		p.recordToolAllowed()
+		return nil
+	}
+	if p.exchanger != nil && st.client != "" {
+		st.expectExchange = true
+		st.authReq = buildCallAuthRequest(ctx, id, st, req, isTool)
+		return nil
+	}
+	p.recordToolAllowed()
+	return nil
+}
+
+func buildCallAuthRequest(
+	ctx *schemas.BifrostContext,
+	id identity.Info,
+	st *mcpCallState,
+	req *schemas.BifrostMCPRequest,
+	isTool bool,
+) CallAuthRequest {
+	authReq := CallAuthRequest{
+		ClientName:  st.client,
+		RequestType: string(req.RequestType),
+		Caller:      callerIdentityFromContext(ctx, id),
+	}
+	if isTool {
+		authReq.ToolName = st.tool
+	}
+	if req.BifrostMCPGetPromptRequest != nil {
+		authReq.PromptName = req.BifrostMCPGetPromptRequest.Name
+	}
+	if req.BifrostMCPReadResourceRequest != nil {
+		authReq.ResourceURI = req.URI
+	}
+	return authReq
 }
 
 func resolveMCPRequestTarget(req *schemas.BifrostMCPRequest) (clientName, bareTool, rawTool, displayTool string, isTool, skip bool) {
@@ -749,10 +1014,6 @@ func resolveMCPRequestTarget(req *schemas.BifrostMCPRequest) (clientName, bareTo
 		}
 		return clientName, bareTool, rawTool, displayTool, true, false
 	}
-	// Bifrost sends ping and list_* discovery calls without caller identity during
-	// client connect and health checks; exempt maintenance traffic so default-deny
-	// does not break MCP connections, while keeping client rules on caller-driven
-	// prompts/get, resources/read, and completion/complete.
 	if isMaintenanceMCPRequest(req.RequestType) {
 		return "", "", "", "", false, true
 	}
@@ -784,84 +1045,23 @@ func (p *Plugin) denyMCPRequest(st *mcpCallState, isTool bool) *schemas.MCPPlugi
 	}
 }
 
-func (p *Plugin) prepareCallTicket(
-	ctx *schemas.BifrostContext,
-	st *mcpCallState,
-	id identity.Info,
-	req *schemas.BifrostMCPRequest,
-	isTool bool,
-	baseExtras map[string][]string,
-) *schemas.MCPPluginShortCircuit {
-	authReq := CallAuthRequest{
-		ClientName:  st.client,
-		RequestType: string(req.RequestType),
-		Caller:      callerIdentityFromContext(ctx, id),
-	}
-	if isTool {
-		authReq.ToolName = st.tool
-	}
-	if req.BifrostMCPGetPromptRequest != nil {
-		authReq.PromptName = req.BifrostMCPGetPromptRequest.Name
-	}
-	if req.BifrostMCPReadResourceRequest != nil {
-		authReq.ResourceURI = req.URI
-	}
-
-	maxTTL := defaultMaxTicketTTL
-	if p.toolTimeout > 0 {
-		maxTTL = p.toolTimeout + ticketTTLSlack
-	}
-	ticket, entry, revoke, err := p.relay.RegisterCall(st.client, st.tool, st.scope, authReq, maxTTL)
-	if err != nil {
-		return p.failTokenExchange(st)
-	}
-	st.setTicket(ctx, baseExtras, entry, revoke)
-	attachCallTicketHeader(ctx, baseExtras, ticket)
-	return nil
-}
-
-func (p *Plugin) failTokenExchange(st *mcpCallState) *schemas.MCPPluginShortCircuit {
-	st.allowed = false
-	p.tokenExchangesFailed.Add(1)
-	p.recordToolBlocked()
-	if st.logged.CompareAndSwap(false, true) {
-		p.log.Warn("mcpguard: tool audit",
-			"client", st.client,
-			"tool", st.tool,
-			"scope", st.scope,
-			"allowed", false,
-			"duration_ms", time.Since(st.startedAt).Milliseconds(),
-			"error_type", errCodeTokenExchangeFailed,
-		)
-	}
-	return &schemas.MCPPluginShortCircuit{
-		Error: newBifrostError(http.StatusForbidden, errCodeTokenExchangeFailed, "MCP credential exchange failed."),
-	}
-}
-
-// PostMCPHook clears any per-call timeout timer, revokes per-call relay
-// credentials, and emits a structured secret-free audit log for the tool call.
+// PostMCPHook clears any per-call timeout timer, revokes ephemeral per-call
+// relay credentials, and emits a structured secret-free audit log.
 func (p *Plugin) PostMCPHook(
 	ctx *schemas.BifrostContext,
 	resp *schemas.BifrostMCPResponse,
 	bifrostErr *schemas.BifrostError,
 ) (*schemas.BifrostMCPResponse, *schemas.BifrostError, error) {
-	if ctx == nil {
-		return resp, bifrostErr, nil
-	}
-	st, ok := ctx.Value(mcpCallKey{}).(*mcpCallState)
-	if !ok || st == nil {
+	st, ok := ctxCallState(ctx)
+	if !ok {
 		return resp, bifrostErr, nil
 	}
 	st.stopTimeout()
-	if baseExtras, ticketSet := st.takeBaseExtras(); ticketSet {
-		restoreMCPExtraHeaders(ctx, baseExtras)
-	}
 	if !st.logged.CompareAndSwap(false, true) {
 		return resp, bifrostErr, nil
 	}
 
-	resp, bifrostErr = p.reconcileTicketOutcome(st, resp, bifrostErr)
+	resp, bifrostErr = p.reconcileExchangeOutcome(st, resp, bifrostErr)
 
 	errType := ""
 	if st.timedOut.Load() {
@@ -880,25 +1080,24 @@ func (p *Plugin) PostMCPHook(
 	return resp, bifrostErr, nil
 }
 
-func (p *Plugin) reconcileTicketOutcome(
+func (p *Plugin) reconcileExchangeOutcome(
 	st *mcpCallState,
 	resp *schemas.BifrostMCPResponse,
 	bifrostErr *schemas.BifrostError,
 ) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
-	entry := st.getTicketEntry()
-	if entry == nil {
+	if !st.expectExchange {
 		return resp, bifrostErr
 	}
-	resolved, failed, _ := entry.outcome()
-	if failed && !resolved {
+	if st.exchangeFailed.Load() {
 		st.allowed = false
 		p.recordToolBlocked()
 		return nil, newBifrostError(http.StatusForbidden, errCodeTokenExchangeFailed, "MCP credential exchange failed.")
 	}
-	if !resolved && bifrostErr != nil && strings.Contains(bifrostErrorMessage(bifrostErr), "mcp call credential required") {
+	if !st.exchanged.Load() && bifrostErr != nil && strings.Contains(bifrostErrorMessage(bifrostErr), "mcp call credential required") {
 		st.allowed = false
-		p.tokenExchangesFailed.Add(1)
 		p.recordToolBlocked()
+		p.tokenExchangesTotal.Add(1)
+		p.tokenExchangesFailed.Add(1)
 		return nil, newBifrostError(http.StatusForbidden, errCodeTokenExchangeFailed, "MCP credential exchange failed.")
 	}
 	p.recordToolAllowed()

@@ -13,10 +13,10 @@ const maxSSEEndpointEventBytes = 64 << 10
 
 var errInvalidSSEEndpoint = errors.New("mcpguard: sse endpoint rejected")
 
-// sseEndpointRewriter wraps an upstream text/event-stream body and rewrites
-// same-origin `event: endpoint` data URIs to the relay's /e/<token> endpoint
-// prefix so legacy HTTP+SSE MCP clients post JSON-RPC messages back through
-// the loopback relay instead of escaping to the relay root or another origin.
+// sseEndpointRewriter wraps an upstream legacy SSE text/event-stream body and
+// rewrites same-origin `event: endpoint` data URIs to the relay's /e/<token>
+// prefix while streaming non-endpoint events, comments, retry fields, and
+// unterminated final events with a bounded 64 KiB buffer.
 type sseEndpointRewriter struct {
 	body   io.ReadCloser
 	br     *bufio.Reader
@@ -26,6 +26,7 @@ type sseEndpointRewriter struct {
 	outBuf bytes.Buffer
 	err    error
 
+	sawFirstLine bool
 	pending      [][]byte
 	pendingBytes int
 	isEndpoint   bool
@@ -56,23 +57,16 @@ func (r *sseEndpointRewriter) Read(p []byte) (int, error) {
 		}
 
 		line, err := r.br.ReadSlice('\n')
-		if len(line) > 0 {
-			if errors.Is(err, bufio.ErrBufferFull) {
-				if procErr := r.processLongLineChunk(line); procErr != nil {
-					_ = r.body.Close()
-					r.err = procErr
-					return 0, procErr
-				}
-				continue
-			}
-			if procErr := r.processLine(line); procErr != nil {
-				_ = r.body.Close()
-				r.err = procErr
-				return 0, procErr
-			}
+		if procErr := r.handleReadLine(line, err); procErr != nil {
+			_ = r.body.Close()
+			r.err = procErr
+			return 0, procErr
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
 		}
 
-		if err != nil && !errors.Is(err, bufio.ErrBufferFull) {
+		if err != nil {
 			if finErr := r.finalizeEOF(); finErr != nil {
 				_ = r.body.Close()
 				r.err = finErr
@@ -81,6 +75,20 @@ func (r *sseEndpointRewriter) Read(p []byte) (int, error) {
 			r.err = err
 		}
 	}
+}
+
+func (r *sseEndpointRewriter) handleReadLine(line []byte, readErr error) error {
+	if len(line) == 0 {
+		return nil
+	}
+	if !r.sawFirstLine {
+		r.sawFirstLine = true
+		line = bytes.TrimPrefix(line, []byte{0xEF, 0xBB, 0xBF})
+	}
+	if errors.Is(readErr, bufio.ErrBufferFull) {
+		return r.processLongLineChunk(line)
+	}
+	return r.processLine(line)
 }
 
 func (r *sseEndpointRewriter) processLongLineChunk(chunk []byte) error {
@@ -124,8 +132,7 @@ func (r *sseEndpointRewriter) processLine(line []byte) error {
 		r.inLongLine = false
 		return nil
 	}
-	blank := isBlankSSELine(line)
-	if blank {
+	if isBlankSSELine(line) {
 		if r.passthrough {
 			r.outBuf.Write(line)
 			r.resetEvent()
@@ -201,6 +208,9 @@ func (r *sseEndpointRewriter) finishBufferedEvent(blankLine []byte) error {
 
 	for _, prev := range nonDataLines {
 		r.outBuf.Write(prev)
+		if !bytes.HasSuffix(prev, []byte{'\n'}) {
+			r.outBuf.WriteByte('\n')
+		}
 	}
 	r.outBuf.WriteString("data: ")
 	r.outBuf.WriteString(rewritten)
@@ -221,10 +231,7 @@ func isBlankSSELine(line []byte) bool {
 func parseSSEField(line []byte, field string) (string, bool) {
 	trimmed := bytes.TrimRight(line, "\r\n")
 	colon := bytes.IndexByte(trimmed, ':')
-	if colon <= 0 {
-		return "", false
-	}
-	if string(trimmed[:colon]) != field {
+	if colon <= 0 || string(trimmed[:colon]) != field {
 		return "", false
 	}
 	val := trimmed[colon+1:]
@@ -240,10 +247,7 @@ func rewriteSSEEndpointURI(raw string, target *url.URL, token string) (string, e
 		return "", errInvalidSSEEndpoint
 	}
 	ref, err := url.Parse(trimmed)
-	if err != nil || ref.Opaque != "" || ref.User != nil {
-		return "", errInvalidSSEEndpoint
-	}
-	if hasDotDotSegment(ref.Path) {
+	if err != nil || ref.Opaque != "" || ref.User != nil || hasDotDotSegment(ref.Path) {
 		return "", errInvalidSSEEndpoint
 	}
 	resolved := target.ResolveReference(ref)
@@ -253,8 +257,7 @@ func rewriteSSEEndpointURI(raw string, target *url.URL, token string) (string, e
 	escapedPath := resolved.EscapedPath()
 	if escapedPath == "" {
 		escapedPath = "/"
-	}
-	if !strings.HasPrefix(escapedPath, "/") {
+	} else if !strings.HasPrefix(escapedPath, "/") {
 		escapedPath = "/" + escapedPath
 	}
 	out := relayEndpointPrefix + token + escapedPath
