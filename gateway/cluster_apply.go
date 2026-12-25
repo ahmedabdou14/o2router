@@ -461,144 +461,31 @@ func (s *clusterSync) grantingKeys(ctx context.Context, clientID string) []strin
 func (s *clusterSync) syncMCPClient(ctx context.Context, id string, remove, reconnect bool) error {
 	live := s.srv.Config.LiveStore.Collections.MCPClients
 	before, held := live.Get(id)
-	stored, row, err := s.loadMCPClientRow(ctx, id, remove)
-	if err != nil {
-		return err
+	stored := false
+	if !remove {
+		_, err := s.srv.Config.ConfigStore.GetMCPClientByID(ctx, id)
+		if err != nil && !errors.Is(err, configstore.ErrNotFound) {
+			return err
+		}
+		stored = err == nil
 	}
 	key := "mcp_client:" + id
-	if stored && s.shouldWithholdMCPClient(id, row) {
-		return s.withholdMCPClient(ctx, id, key)
-	}
 	switch {
 	case !stored && held:
 		delete(s.pending, key)
 		return s.srv.RemoveMCPClient(ctx, id)
 	case stored && !held:
-		return s.addSyncedMCPClient(ctx, id, key)
+		return s.srv.AddMCPClient(ctx, &schemas.MCPClientConfig{ID: id}, peerRefresh...)
 	case !stored:
 		return nil
 	}
 	_, failed := s.pending[key]
 	from := since(s, key, &before.Config)
-	err = s.srv.UpdateMCPClient(ctx, id, nil, peerRefresh...)
+	err := s.srv.UpdateMCPClient(ctx, id, nil, peerRefresh...)
 	if after, ok := live.Get(id); err == nil && ok {
-		err = s.syncMCPClientRuntime(ctx, id, from, &after.Config, reconnect || failed)
+		err = s.reconnectMCPClient(ctx, id, from, &after.Config, reconnect || failed)
 	}
 	return s.settle(key, from, err)
-}
-
-func (s *clusterSync) loadMCPClientRow(ctx context.Context, id string, remove bool) (bool, *tables.TableMCPClient, error) {
-	if remove {
-		return false, nil, nil
-	}
-	row, err := s.srv.Config.ConfigStore.GetMCPClientByID(ctx, id)
-	if err != nil {
-		if errors.Is(err, configstore.ErrNotFound) {
-			return false, nil, nil
-		}
-		return false, nil, err
-	}
-	return row != nil, row, nil
-}
-
-func (s *clusterSync) withholdMCPClient(ctx context.Context, id, key string) error {
-	// Remove only the runtime connection and keep the LiveStore record
-	// refreshed from the database row so operators can fix or disable the
-	// client via PUT /api/mcp/client/{id} without getting 404.
-	delete(s.pending, key)
-	_ = s.srv.Client.RemoveMCPClient(id)
-	err := s.refresh(ctx, livestore.Ref{Kind: livestore.KindMCPClient, ID: id})
-	s.srv.SyncMCPServersAfterToolsChange(ctx, id)
-	return err
-}
-
-func (s *clusterSync) addSyncedMCPClient(ctx context.Context, id, key string) error {
-	seq := s.mcpPolicySeq(id)
-	err := s.srv.AddMCPClient(ctx, &schemas.MCPClientConfig{ID: id}, peerRefresh...)
-	if err != nil && s.wasMCPPolicyBlockedSince(id, seq) {
-		return s.withholdMCPClient(ctx, id, key)
-	}
-	return err
-}
-
-func (s *clusterSync) syncMCPClientRuntime(ctx context.Context, id string, from, after *schemas.MCPClientConfig, reconnect bool) error {
-	if !after.Disabled && !s.isMCPClientRegistered(id) {
-		if !reconnect && s.isMCPPolicyBlocked(id) && mcpPolicyInputsEqual(from, after) {
-			return nil
-		}
-		seq := s.mcpPolicySeq(id)
-		err := s.srv.ReconnectMCPClient(ctx, id)
-		if errors.Is(err, schemas.ErrMCPReconnectNotApplicable) {
-			return nil
-		}
-		if err != nil && s.wasMCPPolicyBlockedSince(id, seq) {
-			_ = s.srv.Client.RemoveMCPClient(id)
-			s.srv.SyncMCPServersAfterToolsChange(ctx, id)
-			return nil
-		}
-		return err
-	}
-	return s.reconnectMCPClient(ctx, id, from, after, reconnect)
-}
-
-func (s *clusterSync) mcpPolicySeq(id string) uint64 {
-	if s.mcpPolicyAttemptSeq == nil {
-		return 0
-	}
-	return s.mcpPolicyAttemptSeq(id)
-}
-
-func (s *clusterSync) isMCPPolicyBlocked(id string) bool {
-	return s.mcpPolicyBlocked != nil && s.mcpPolicyBlocked(id)
-}
-
-func (s *clusterSync) wasMCPPolicyBlockedSince(id string, prevSeq uint64) bool {
-	return s.mcpPolicyBlockedSince != nil && s.mcpPolicyBlockedSince(id, prevSeq)
-}
-
-func mcpPolicyInputsEqual(before, after *schemas.MCPClientConfig) bool {
-	if before == nil || after == nil {
-		return before == after
-	}
-	return before.Disabled == after.Disabled &&
-		before.Name == after.Name &&
-		reflect.DeepEqual(before.AllowedExtraHeaders, after.AllowedExtraHeaders) &&
-		reflect.DeepEqual(mcpConnection(before), mcpConnection(after))
-}
-
-func (s *clusterSync) isMCPClientRegistered(id string) bool {
-	clients, err := s.srv.Client.GetMCPClients()
-	if err != nil {
-		return false
-	}
-	for _, c := range clients {
-		if c.Config != nil && c.Config.ID == id {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *clusterSync) shouldWithholdMCPClient(id string, row *tables.TableMCPClient) bool {
-	if s.mcpWithholdConfig == nil || row == nil || row.Disabled {
-		return false
-	}
-	cfg := &schemas.MCPClientConfig{
-		ID:                  id,
-		Name:                row.Name,
-		ConnectionType:      schemas.MCPConnectionType(row.ConnectionType),
-		AllowedExtraHeaders: row.AllowedExtraHeaders,
-	}
-	reason, withheld := s.mcpWithholdConfig(cfg)
-	if !withheld {
-		return false
-	}
-	s.log.Error("o2router: cluster sync withholding MCP client blocked by connection policy",
-		"client_id", id,
-		"client", row.Name,
-		"reason", reason,
-	)
-	return true
 }
 
 // reconnectMCPClient reconnects a client whose connection or shared auth
@@ -614,14 +501,8 @@ func (s *clusterSync) reconnectMCPClient(ctx context.Context, id string, before,
 	if !reconnect && reflect.DeepEqual(mcpConnection(before), mcpConnection(after)) {
 		return nil
 	}
-	seq := s.mcpPolicySeq(id)
 	err := s.srv.UpdateMCPClientCredentials(ctx, id, nil, peerRefresh...)
 	if errors.Is(err, schemas.ErrMCPReconnectNotApplicable) {
-		return nil
-	}
-	if err != nil && s.wasMCPPolicyBlockedSince(id, seq) {
-		_ = s.srv.Client.RemoveMCPClient(id)
-		s.srv.SyncMCPServersAfterToolsChange(ctx, id)
 		return nil
 	}
 	return err

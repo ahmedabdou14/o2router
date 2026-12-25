@@ -9,7 +9,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	bifrostserver "github.com/maximhq/bifrost/transports/v2/bifrost-http/server"
 	"github.com/valyala/fasthttp"
@@ -38,14 +37,10 @@ type clusterSync struct {
 	log    *slog.Logger
 	stats  *syncStats
 
-	config                bool
-	mcpWithholdConfig     func(*schemas.MCPClientConfig) (string, bool)
-	mcpPolicyAttemptSeq   func(string) uint64
-	mcpPolicyBlocked      func(string) bool
-	mcpPolicyBlockedSince func(string, uint64) bool
-	reconcile             time.Duration
-	kv                    *kvSync
-	cursors               map[string]string
+	config    bool
+	reconcile time.Duration
+	kv        *kvSync
+	cursors   map[string]string
 
 	// configMu serializes applying peer config events with reload steps.
 	configMu sync.Mutex
@@ -259,16 +254,12 @@ func (g *Gateway) newClusterSync(passphrase string) error {
 	c := g.srv.Config
 	s := &clusterSync{
 		srv: g.srv, bus: g.bus, nodeID: g.nodeID, log: g.log,
-		stats:                 newSyncStats(g.opts.meter),
-		config:                c != nil && c.ConfigStore != nil,
-		mcpWithholdConfig:     g.isBootWithheldConfig,
-		mcpPolicyAttemptSeq:   g.mcpPolicyAttemptSeq,
-		mcpPolicyBlocked:      g.isMCPPolicyBlocked,
-		mcpPolicyBlockedSince: g.isMCPPolicyBlockedSince,
-		reconcile:             g.clusterCfg.ReconcileInterval,
-		cursors:               g.cursors,
-		events:                make(chan cluster.Event, pluginEventQueue),
-		pending:               map[string]any{},
+		stats:     newSyncStats(g.opts.meter),
+		config:    c != nil && c.ConfigStore != nil,
+		reconcile: g.clusterCfg.ReconcileInterval,
+		cursors:   g.cursors,
+		events:    make(chan cluster.Event, pluginEventQueue),
+		pending:   map[string]any{},
 	}
 	if !s.config {
 		g.log.Warn("o2router: cluster: Bifrost has no config store, so management changes are not synced between nodes")

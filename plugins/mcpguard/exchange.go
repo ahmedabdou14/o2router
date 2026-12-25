@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"net/url"
 	"strings"
@@ -16,18 +15,10 @@ import (
 	"github.com/ahmedabdou14/o2router/internal/identity"
 )
 
-// CallTicketHeader carries the short-lived per-call relay ticket between
-// PreMCPHook and the in-process loopback SSRF relay. Operators enabling a
-// TokenExchanger must include this header name in each target MCP client's
-// AllowedExtraHeaders (and must not include Authorization, Proxy-Authorization,
-// Cookie, or "*") so Bifrost forwards only the ticket to the loopback relay.
-// The relay always strips CallTicketHeader before sending requests upstream.
-const CallTicketHeader = "x-o2router-mcp-call-ticket"
-
 const (
 	defaultExchangeTimeout = 5 * time.Second
-	defaultMaxTicketTTL    = 5 * time.Minute
-	ticketTTLSlack         = 30 * time.Second
+	defaultMaxCallRouteTTL = 5 * time.Minute
+	callRouteTTLSlack      = 30 * time.Second
 
 	errCodeTokenExchangeFailed = "mcp_token_exchange_failed" //nolint:gosec // error code identifier, not a credential
 )
@@ -59,14 +50,15 @@ type CallAuthRequest struct {
 }
 
 // CallCredentials holds per-call outbound HTTP headers injected exclusively
-// for the single upstream MCP request associated with a CallAuthRequest.
+// for the single ephemeral upstream MCP connection associated with a
+// CallAuthRequest.
 type CallCredentials struct {
 	// Headers maps outbound HTTP header names to values injected on the single
 	// upstream MCP call (for example Authorization). At least one valid header
 	// must be returned; empty maps fail closed. Values are never logged and
 	// never shared across calls or tenants.
 	Headers map[string]string
-	// TTL optionally caps how long the per-call relay ticket remains valid.
+	// TTL optionally caps how long the per-call relay route remains valid.
 	// Zero or values larger than the call deadline use the call ceiling.
 	TTL time.Duration
 	// Cleanup is an optional idempotent teardown callback invoked once when
@@ -115,12 +107,7 @@ func sanitizeTargetURL(u *url.URL) string {
 	if u == nil {
 		return ""
 	}
-	clean := url.URL{
-		Scheme: u.Scheme,
-		Host:   u.Host,
-		Path:   u.Path,
-	}
-	return clean.String()
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}).String()
 }
 
 func sanitizeResourceURL(raw string) string {
@@ -174,24 +161,13 @@ func validateInjectedHeaders(raw map[string]string) (map[string]string, error) {
 }
 
 func validHeaderValue(v string) bool {
-	if strings.ContainsAny(v, "\r\n\x00") {
-		return false
-	}
-	return httpguts.ValidHeaderFieldValue(v)
+	return !strings.ContainsAny(v, "\r\n\x00") && httpguts.ValidHeaderFieldValue(v)
 }
 
 func isForbiddenInjectedHeader(lower string) bool {
 	switch lower {
-	case "host",
-		"content-length",
-		"transfer-encoding",
-		"connection",
-		"keep-alive",
-		"proxy-connection",
-		"te",
-		"trailer",
-		"upgrade",
-		CallTicketHeader:
+	case "host", "content-length", "transfer-encoding", "connection",
+		"keep-alive", "proxy-connection", "te", "trailer", "upgrade":
 		return true
 	default:
 		return false
@@ -216,23 +192,20 @@ func hasAnyCallerAuthHeader(headers map[string]string) bool {
 	return false
 }
 
-// sanitizeMCPExtraHeaders clones any BifrostContextKeyMCPExtraHeaders map on
-// ctx while removing CallTicketHeader (always) and caller auth headers (when
-// stripCaller is true). It returns the sanitized clone so PreMCPHook can
-// layer a fresh CallTicketHeader without mutating any parent map.
-func sanitizeMCPExtraHeaders(ctx *schemas.BifrostContext, stripCaller bool) map[string][]string {
+// stripMCPExtraAuthHeaders removes caller auth headers from a clone of
+// BifrostContextKeyMCPExtraHeaders without mutating any parent map.
+func stripMCPExtraAuthHeaders(ctx *schemas.BifrostContext) {
 	if ctx == nil {
-		return nil
+		return
 	}
 	existing, ok := ctx.Value(schemas.BifrostContextKeyMCPExtraHeaders).(map[string][]string)
 	if !ok || len(existing) == 0 {
-		return nil
+		return
 	}
 	cleaned := make(map[string][]string, len(existing))
 	changed := false
 	for k, vals := range existing {
-		lower := strings.ToLower(strings.TrimSpace(k))
-		if lower == CallTicketHeader || (stripCaller && isCallerAuthHeader(lower)) {
+		if isCallerAuthHeader(strings.ToLower(strings.TrimSpace(k))) {
 			changed = true
 			continue
 		}
@@ -241,28 +214,4 @@ func sanitizeMCPExtraHeaders(ctx *schemas.BifrostContext, stripCaller bool) map[
 	if changed {
 		ctx.SetValue(schemas.BifrostContextKeyMCPExtraHeaders, cleaned)
 	}
-	return cleaned
-}
-
-func attachCallTicketHeader(ctx *schemas.BifrostContext, base map[string][]string, ticket string) {
-	if ctx == nil {
-		return
-	}
-	next := make(map[string][]string, len(base)+1)
-	maps.Copy(next, base)
-	next[CallTicketHeader] = []string{ticket}
-	ctx.SetValue(schemas.BifrostContextKeyMCPExtraHeaders, next)
-}
-
-func restoreMCPExtraHeaders(ctx *schemas.BifrostContext, base map[string][]string) {
-	if ctx == nil {
-		return
-	}
-	if base == nil {
-		ctx.SetValue(schemas.BifrostContextKeyMCPExtraHeaders, map[string][]string{})
-		return
-	}
-	restored := make(map[string][]string, len(base))
-	maps.Copy(restored, base)
-	ctx.SetValue(schemas.BifrostContextKeyMCPExtraHeaders, restored)
 }

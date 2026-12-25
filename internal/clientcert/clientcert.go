@@ -60,18 +60,17 @@ func Thumbprint(cert *x509.Certificate) string {
 // (43-character unpadded base64url encoding of a 32-byte SHA-256 digest) and
 // returns its raw digest bytes. Non-canonical trailing base64 bits are rejected.
 func ParseThumbprint(s string) ([sha256.Size]byte, bool) {
-	var zero [sha256.Size]byte
+	var sum [sha256.Size]byte
 	if len(s) != thumbprintLen {
-		return zero, false
+		return sum, false
 	}
 	decoded, err := base64.RawURLEncoding.DecodeString(s)
 	if err != nil || len(decoded) != sha256.Size {
-		return zero, false
+		return sum, false
 	}
-	var sum [sha256.Size]byte
 	copy(sum[:], decoded)
 	if base64.RawURLEncoding.EncodeToString(sum[:]) != s {
-		return zero, false
+		return [sha256.Size]byte{}, false
 	}
 	return sum, true
 }
@@ -81,16 +80,12 @@ func ParseThumbprint(s string) ([sha256.Size]byte, bool) {
 func Equal(a, b string) bool {
 	da, okA := ParseThumbprint(a)
 	db, okB := ParseThumbprint(b)
-	if !okA || !okB {
-		return false
-	}
-	return subtle.ConstantTimeCompare(da[:], db[:]) == 1
+	return okA && okB && subtle.ConstantTimeCompare(da[:], db[:]) == 1
 }
 
 // ParseThumbprintHeader parses a trusted-proxy thumbprint header value in
 // either canonical RFC 8705 base64url-no-pad form or 64-character hex form
-// (optionally colon-separated, as emitted by common reverse proxies) and
-// returns the canonical RFC 8705 thumbprint.
+// (optionally colon-separated) and returns the canonical RFC 8705 thumbprint.
 func ParseThumbprintHeader(raw string) (string, bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -108,19 +103,12 @@ func ParseThumbprintHeader(raw string) (string, bool) {
 func ParseHexThumbprint(raw string) (string, bool) {
 	s := strings.TrimSpace(raw)
 	if len(s) == 95 && strings.Count(s, ":") == 31 {
-		parts := strings.Split(s, ":")
-		if len(parts) != sha256.Size {
-			return "", false
-		}
-		var b strings.Builder
-		b.Grow(64)
-		for _, p := range parts {
-			if len(p) != 2 {
+		for i := 2; i < len(s); i += 3 {
+			if s[i] != ':' {
 				return "", false
 			}
-			b.WriteString(p)
 		}
-		s = b.String()
+		s = strings.ReplaceAll(s, ":", "")
 	}
 	if len(s) != sha256.Size*2 {
 		return "", false
@@ -135,7 +123,7 @@ func ParseHexThumbprint(raw string) (string, bool) {
 // ParsePEMLeafThumbprint parses a single X.509 certificate in PEM form (either
 // raw PEM or URL-encoded PEM as emitted by nginx $ssl_client_escaped_cert) and
 // returns its canonical RFC 8705 thumbprint. Trailing certificates or trailing
-// non-whitespace data are rejected so an ambiguous chain fails closed.
+// non-whitespace data fail closed.
 func ParsePEMLeafThumbprint(raw string) (string, bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" || len(s) > maxPEMBytes {
@@ -155,10 +143,7 @@ func ParsePEMLeafThumbprint(raw string) (string, bool) {
 		return "", false
 	}
 	block, rest := pem.Decode([]byte(s))
-	if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
-		return "", false
-	}
-	if len(strings.TrimSpace(string(rest))) != 0 {
+	if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 || len(strings.TrimSpace(string(rest))) != 0 {
 		return "", false
 	}
 	cert, err := x509.ParseCertificate(block.Bytes)
@@ -169,10 +154,9 @@ func ParsePEMLeafThumbprint(raw string) (string, bool) {
 }
 
 // ParseXFCC extracts the client certificate thumbprint from Envoy
-// X-Forwarded-Client-Cert header lines using a fixed hop count from the right
-// (matching edge's fixed-hop X-Forwarded-For rule). If the selected element
-// carries both Hash and Cert, both must parse cleanly and match in constant
-// time. Duplicate Hash or Cert fields fail closed.
+// X-Forwarded-Client-Cert header lines using a fixed hop count from the right.
+// If the selected element carries both Hash and Cert, both must parse cleanly
+// and match in constant time. Duplicate Hash or Cert fields fail closed.
 func ParseXFCC(lines [][]byte, hops int) (string, bool) {
 	if hops <= 0 || len(lines) == 0 {
 		return "", false
@@ -194,8 +178,7 @@ func ParseXFCC(lines [][]byte, hops int) (string, bool) {
 	if len(elements) < hops {
 		return "", false
 	}
-	selected := elements[len(elements)-hops]
-	return parseXFCCElement(selected)
+	return parseXFCCElement(elements[len(elements)-hops])
 }
 
 func parseXFCCElement(elem string) (string, bool) {
@@ -205,80 +188,54 @@ func parseXFCCElement(elem string) (string, bool) {
 	}
 	var hashThumb, certThumb string
 	var seenHash, seenCert bool
-
-	for _, rawField := range fields {
-		k, val, ok, skip := parseXFCCField(rawField)
+	for _, raw := range fields {
+		field := strings.TrimSpace(raw)
+		if field == "" {
+			continue
+		}
+		key, val, ok := parseXFCCField(field)
 		if !ok {
 			return "", false
 		}
-		if skip {
-			continue
-		}
-		switch k {
+		switch key {
 		case "hash":
-			if seenHash {
-				return "", false
-			}
-			seenHash = true
 			t, valid := ParseHexThumbprint(val)
-			if !valid {
+			if seenHash || !valid {
 				return "", false
 			}
-			hashThumb = t
+			hashThumb, seenHash = t, true
 		case "cert":
-			if seenCert {
-				return "", false
-			}
-			seenCert = true
 			t, valid := ParsePEMLeafThumbprint(val)
-			if !valid {
+			if seenCert || !valid {
 				return "", false
 			}
-			certThumb = t
+			certThumb, seenCert = t, true
 		}
 	}
-
-	return reconcileXFCCThumbprints(hashThumb, seenHash, certThumb, seenCert)
+	if seenHash && seenCert {
+		return hashThumb, Equal(hashThumb, certThumb)
+	}
+	if seenHash {
+		return hashThumb, true
+	}
+	return certThumb, seenCert
 }
 
-func parseXFCCField(rawField string) (key, val string, ok, skip bool) {
-	field := strings.TrimSpace(rawField)
-	if field == "" {
-		return "", "", true, true
-	}
+func parseXFCCField(field string) (string, string, bool) {
 	k, rawVal, hasEq := strings.Cut(field, "=")
 	if !hasEq {
-		return "", "", false, false
+		return "", "", false
 	}
-	val, valid := unquoteXFCCValue(strings.TrimSpace(rawVal))
+	val, valid := unquoteXFCC(strings.TrimSpace(rawVal))
 	if !valid {
-		return "", "", false, false
+		return "", "", false
 	}
-	return strings.ToLower(strings.TrimSpace(k)), val, true, false
-}
-
-func reconcileXFCCThumbprints(hashThumb string, seenHash bool, certThumb string, seenCert bool) (string, bool) {
-	switch {
-	case seenHash && seenCert:
-		if !Equal(hashThumb, certThumb) {
-			return "", false
-		}
-		return hashThumb, true
-	case seenHash:
-		return hashThumb, true
-	case seenCert:
-		return certThumb, true
-	default:
-		return "", false
-	}
+	return strings.ToLower(strings.TrimSpace(k)), val, true
 }
 
 func splitUnquoted(s string, sep byte) ([]string, bool) {
 	var parts []string
-	start := 0
-	inQuote := false
-	escaped := false
-
+	start, inQuote, escaped := 0, false, false
 	for i := range len(s) {
 		c := s[i]
 		if escaped {
@@ -294,11 +251,10 @@ func splitUnquoted(s string, sep byte) ([]string, bool) {
 			}
 			continue
 		}
-		if c == '"' {
+		switch c {
+		case '"':
 			inQuote = true
-			continue
-		}
-		if c == sep {
+		case sep:
 			parts = append(parts, s[start:i])
 			start = i + 1
 		}
@@ -306,19 +262,15 @@ func splitUnquoted(s string, sep byte) ([]string, bool) {
 	if inQuote || escaped {
 		return nil, false
 	}
-	parts = append(parts, s[start:])
-	return parts, true
+	return append(parts, s[start:]), true
 }
 
-func unquoteXFCCValue(s string) (string, bool) {
+func unquoteXFCC(s string) (string, bool) {
 	if s == "" {
 		return "", true
 	}
 	if s[0] != '"' {
-		if strings.ContainsRune(s, '"') {
-			return "", false
-		}
-		return s, true
+		return s, !strings.ContainsRune(s, '"')
 	}
 	if len(s) < 2 || s[len(s)-1] != '"' {
 		return "", false
@@ -342,8 +294,5 @@ func unquoteXFCCValue(s string) (string, bool) {
 		}
 		b.WriteByte(c)
 	}
-	if escaped {
-		return "", false
-	}
-	return b.String(), true
+	return b.String(), !escaped
 }
