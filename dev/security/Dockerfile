@@ -24,7 +24,7 @@ COPY . .
 RUN --network=none sh dev/security/controls.sh govulncheck
 RUN --network=none ["govulncheck", "-db", "file:///vulndb", "./..."]
 
-FROM ghcr.io/betterleaks/betterleaks:v1.10.1@sha256:f345c1ac502abc51ec334c3d815ad18a79fb1509555fc4496b2cb88e760681b3 AS betterleaks
+FROM ghcr.io/betterleaks/betterleaks:v2.0.3@sha256:71cbc4c4a4e5778ee99f178c0ddd1cfd5c7df2619c95b159fe3514e0dab27cf3 AS betterleaks
 WORKDIR /repo
 COPY . .
 RUN --network=none sh dev/security/controls.sh betterleaks
