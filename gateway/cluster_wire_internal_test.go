@@ -107,7 +107,7 @@ func TestSingleNodeGovernanceGuard(t *testing.T) {
 	ctx.Request.Header.SetMethod("POST")
 	ctx.Request.SetRequestURI("/api/governance/budgets")
 	h(&ctx)
-	const want = `{"error":{"code":"single_node_feature_blocked","message":"Bifrost native budgets and rate limits use per-node memory and are blocked in cluster mode. Use plugins/limits with Valkey, or set cluster.block_single_node_governance: false to override."}}`
+	const want = `{"error":{"code":"single_node_feature_blocked","message":"Bifrost native budgets and rate limits use per-node memory and are blocked in cluster mode. Use plugins/limits with Valkey or Postgres, or set cluster.block_single_node_governance: false to override."}}`
 	if string(ctx.Response.Body()) != want {
 		t.Fatalf("body = %s", ctx.Response.Body())
 	}
@@ -239,6 +239,9 @@ func TestReadinessInputReadsLimitsBudgets(t *testing.T) {
 	}
 	if in := readinessInput(nil, map[string]any{"limits": map[string]any{"backend": "valkey", "valkey_degraded": true}}); !in.LimitsDegraded {
 		t.Fatal("valkey_degraded not read")
+	}
+	if in := readinessInput(nil, map[string]any{"limits": map[string]any{"backend": "postgres", "postgres_degraded": true}}); !in.LimitsDegraded {
+		t.Fatal("postgres_degraded not read")
 	}
 }
 

@@ -24,11 +24,11 @@ COPY . .
 RUN --network=none sh dev/security/controls.sh govulncheck
 RUN --network=none ["govulncheck", "-db", "file:///vulndb", "./..."]
 
-FROM ghcr.io/betterleaks/betterleaks:v1.10.1@sha256:f345c1ac502abc51ec334c3d815ad18a79fb1509555fc4496b2cb88e760681b3 AS betterleaks
+FROM ghcr.io/betterleaks/betterleaks:v2.0.3@sha256:71cbc4c4a4e5778ee99f178c0ddd1cfd5c7df2619c95b159fe3514e0dab27cf3 AS betterleaks
 WORKDIR /repo
 COPY . .
 RUN --network=none sh dev/security/controls.sh betterleaks
-RUN --network=none ["betterleaks", "dir", "--config", ".gitleaks.toml", "--redact", "--no-banner", "--no-color", "."]
+RUN --network=none ["betterleaks", "filesystem", "--config", ".gitleaks.toml", "--redact", "--no-banner", "--no-color", "."]
 
 FROM aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 AS trivy-base
 ENV TRIVY_CACHE_DIR=/trivy \

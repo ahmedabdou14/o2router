@@ -2,7 +2,7 @@
 
 # Headless gateway image, built from the repository root.
 
-FROM golangci/golangci-lint:v2.15.0@sha256:fbfcfd12a6f8d7f1b97b3362ca80fc2a244d46863148c73cb88e7793af96c481 AS golangci-lint
+FROM golangci/golangci-lint:v2.16.0@sha256:8e228091f8898f4c47250baee41ec2a45efe3a4e8d34872a3d041b05ce86ff93 AS golangci-lint
 FROM postgres:19.0-alpine3.24@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f AS postgres
 
 # Tests and lint run on glibc, where the race detector and cgo SQLite are supported upstream.
@@ -27,7 +27,7 @@ RUN --network=none --mount=type=cache,id=o2router-go-api-test,target=/root/.cach
     set -e; for p in cluster plugins/limits plugins/routing testkit/conformance; do go test -c -race -o "/out/${p##*/}.test" "./$p"; done
 
 # Runs them against a standalone Valkey and a three-shard Valkey Cluster on loopback.
-FROM valkey/valkey:9.2.0@sha256:1c2b25b09f354c66fe994733acdf12fcfd4bdf6f3bd92b88a93a70378d884056 AS valkey-test
+FROM valkey/valkey:9.2.2@sha256:1789cb9924bde095461d6d1f4543deefa5929aaff7808a86f4b8f0f275a60b91 AS valkey-test
 COPY --from=valkey-test-build /out /tests
 RUN --network=none <<'SH'
 set -eu

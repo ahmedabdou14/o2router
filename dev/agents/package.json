@@ -4,9 +4,9 @@
   "type": "module",
   "scripts": { "test": "node smoke.mjs" },
   "dependencies": {
-    "@anthropic-ai/claude-code": "2.1.337",
+    "@anthropic-ai/claude-code": "2.1.347",
     "@copilotkit/aimock": "1.59.0",
-    "@openai/codex": "0.174.0",
+    "@openai/codex": "0.177.4",
     "opencode-ai": "1.19.6"
   }
 }

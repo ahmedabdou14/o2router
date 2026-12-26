@@ -23,7 +23,7 @@ A second production replica or a second production cluster requires a [paid plan
 
 The Postgres example uses `verify-full`. Set `O2ROUTER_PG_HOST` to a name on the Postgres certificate and provide the database CA, for example through `PGSSLROOTCERT` pointing at a mounted PEM file. Use a separate Valkey `cluster.key_prefix` for each O2 Router deployment that uses the same Valkey service.
 
-Strict startup checks are on by default. Keep them on for production replicas: a local SQLite store, missing encryption key, or unavailable bus can stop startup. Bifrost's per-node budgets and rate limits are blocked by default in this mode. Use [`plugins.limits` with Valkey](/docs/configuration/#quotas-and-budgets-pluginslimits) for shared budgets and quotas.
+Strict startup checks are on by default. Keep them on for production replicas: a local SQLite store, missing encryption key, or unavailable bus can stop startup. Bifrost's per-node budgets and rate limits are blocked by default in this mode. Use [`plugins.limits` with Valkey or Postgres](/docs/configuration/#quotas-and-budgets-pluginslimits) for shared budgets and quotas.
 
 ## Deploy the replicas
 

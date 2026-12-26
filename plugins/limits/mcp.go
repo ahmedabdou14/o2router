@@ -21,8 +21,12 @@ func (p *Plugin) PreMCPHook(ctx *schemas.BifrostContext, req *schemas.BifrostMCP
 		return req, nil, nil
 	}
 	id := identity.FromContext(ctx)
-	if parent, ok := ctx.Value(recordKey{}).(*trackedRequest); ok && id.VirtualKeyRaw == "" {
-		id.VirtualKeyRaw = parent.headerVK
+	var tier string
+	if parent, ok := ctx.Value(recordKey{}).(*trackedRequest); ok {
+		tier = parent.priorityTier
+		if id.VirtualKeyRaw == "" {
+			id.VirtualKeyRaw = parent.headerVK
+		}
 	}
 	scopes := toolScopes(livepolicy.Part(livepolicy.From(ctx), PluginName, p.policy).resolveScopes(id, budgetsubject.From(ctx)))
 	if len(scopes) == 0 {
@@ -30,7 +34,7 @@ func (p *Plugin) PreMCPHook(ctx *schemas.BifrostContext, req *schemas.BifrostMCP
 	}
 	// Parallel tools may share their caller's request ID but never a lease.
 	id.RequestID = rand.Text()
-	rec := &trackedRequest{requestType: schemas.MCPToolExecutionRequest}
+	rec := &trackedRequest{requestType: schemas.MCPToolExecutionRequest, priorityTier: tier}
 	if sc := p.admitAndRecord(ctx, &schemas.BifrostRequest{RequestType: rec.requestType}, rec, id, scopes); sc != nil {
 		return req, &schemas.MCPPluginShortCircuit{Error: sc.Error}, nil
 	}

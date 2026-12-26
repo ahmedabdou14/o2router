@@ -1,6 +1,6 @@
 ---
 title: Mask or block PII
-description: Mask personal data and secrets in prompts before logging, caching or the provider sees them, then restore them in responses.
+description: Mask personal data and secrets in prompts before logging, caching or the provider sees them, restore them in responses, and inspect what the model writes.
 ---
 
 import ConfigExample from '../../../../components/ConfigExample.astro';
@@ -39,7 +39,39 @@ Set memory and PID limits for each replica. Size them with the deployed language
 | `max_chars` | `256000` | Longest prompt text inspected. Longer requests are refused. |
 | `emit_header` | `true` | Add `X-O2Router-PII-Masked` to the response with entity counts, never values. |
 
-Prompt injection screening is configured in the same section under `prompt_injection`.
+Prompt injection screening is configured in the same section under `prompt_injection`, and [inspection of model output](#inspect-what-the-model-writes) under `output`.
+
+## Inspect what the model writes
+
+Masking covers what a caller sends. Set `output.mode` to also inspect what the model writes itself, such as an address it remembers or a value a tool returned. It is off by default.
+
+```yaml
+plugins:
+  pii:
+    enabled: true
+    secret_scanner: true
+    output:
+      mode: redact
+```
+
+| Option | Default | Effect |
+|---|---|---|
+| `output.mode` | off | `redact` replaces a finding with a marker such as `[REDACTED_EMAIL_ADDRESS]`. `block` withholds the response. `detect` only counts findings. |
+| `output.entities` | the entities checked in the request | Entities to look for in output. |
+| `output.fail_closed` | `true` | Withhold output that could not be inspected or verified. When off, it passes if the analyzer fails. |
+| `output.timeout` | `10s` | Longest wait for one analyzer call. |
+
+Inspection covers assistant text, reasoning, refusals, tool call arguments and every other text field, in unary and streaming responses. The caller's own masked values are restored and never reported.
+
+**Streams arrive later and in larger pieces.** The gateway holds the newest 256 bytes of each text so that a value split across chunks is found. JSON answers and tool arguments are held until they are complete. A longer key or token is held to its end. In a Responses stream, each event after the first text also waits for the next one.
+
+**Do not combine Responses streams with Bifrost's `injected_tools`.** Such a stream can end after its first turn while `redact` or `block` is on. Use a unary request or chat completions instead.
+
+**Some requests are refused** while `redact` or `block` runs with `fail_closed` on: speech, transcription, image, video and realtime routes, chat requests for spoken answers, streamed text completions from Amazon Bedrock, and the Responses WebSocket connection straight to the provider. Gemini Interactions requests with fields that only Google serves, such as `safety_settings`, are refused even with `fail_closed` off.
+
+**Some data is left out** in `redact` and `block`: log probabilities, the raw provider request and response, and stream events that Bifrost cannot convert, such as Google Maps results.
+
+The request log and semantic cache keep the response from before redaction, with the caller's values still masked. To keep output out of storage, see [zero data retention](/docs/operations/zero-data-retention/).
 
 ## Add protection for a customer or key
 
@@ -92,6 +124,12 @@ curl -fsS -H "X-Bifrost-Setup-Token: $O2ROUTER_SETUP_TOKEN" \
 | `400` | `pii_unsupported_request` | The request type or a message part cannot be inspected and `fail_closed` is on. |
 | `413` | `pii_input_too_long` | The prompt text is longer than `max_chars`. |
 | `503` | `pii_unavailable` | The analyzer failed, for example Presidio could not be reached, and `fail_closed` is on. `analyzer_errors_total` counts these. |
+| `400` | `pii_output_unsupported` | Output inspection cannot read this kind of response and `output.fail_closed` is on, or the request uses Interactions fields that only Google serves. |
+| `422` | `pii_output_blocked` | `output.mode: block` found an entity in the response. The message names the entity types. |
+| `502` | `pii_output_unverified` | The response changed after inspection or was never inspected. `output.release_refused_total` counts these. |
+| `503` | `pii_output_unavailable` | The response could not be inspected, for example because the analyzer failed, and `output.fail_closed` is on. `output.errors_total` counts these. |
+
+A stream that already started ends with an error event instead. The model call is still metered.
 
 At startup the gateway refuses an unknown `mode` or `backend`, and an entity the chosen backend cannot detect.
 

@@ -28,50 +28,71 @@ type taggerConfig struct {
 	Environment string `json:"environment,omitempty"`
 }
 
+const taggerSection = "custom_tagger"
+
 type taggerPlugin struct {
 	env string
 	log *slog.Logger
 }
 
-var _ schemas.LLMPlugin = (*taggerPlugin)(nil)
+var (
+	_ schemas.LLMPlugin     = (*taggerPlugin)(nil)
+	_ plugin.PolicyCompiler = (*taggerPlugin)(nil)
+)
 
 func (p *taggerPlugin) GetName() string { return "custom.tagger" }
 func (p *taggerPlugin) Cleanup() error  { return nil }
+
+func (p *taggerPlugin) PolicySection() string  { return taggerSection }
+func (p *taggerPlugin) PolicyFields() []string { return []string{"environment"} }
+
+func (p *taggerPlugin) CompilePolicy(_ context.Context, raw any) (any, error) {
+	return taggerEnvironment(raw)
+}
 
 func (p *taggerPlugin) PreRequestHook(_ *schemas.BifrostContext, _ *schemas.BifrostRequest) error {
 	return nil
 }
 
-func (p *taggerPlugin) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+func (p *taggerPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
 	if req != nil {
 		provider, model, _ := req.GetRequestFields()
-		p.log.Debug("custom tagger observed request", "environment", p.env, "provider", provider, "model", model)
+		p.log.Debug("custom tagger observed request", "environment", plugin.PolicyFrom(ctx, p, p.env), "provider", provider, "model", model)
 	}
 	return req, nil, nil
 }
 
-func (p *taggerPlugin) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+func (p *taggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	p.log.Debug("custom tagger observed response", "environment", plugin.PolicyFrom(ctx, p, p.env), "failed", bifrostErr != nil)
 	return resp, bifrostErr, nil
+}
+
+// taggerEnvironment serves both startup and reload, so they share validation.
+func taggerEnvironment(raw any) (string, error) {
+	var cfg taggerConfig
+	if err := (plugin.Deps{}).DecodeSection(raw, &cfg); err != nil {
+		return "", fmt.Errorf("custom_tagger config: %w", err)
+	}
+	if cfg.Environment == "" {
+		return "production", nil
+	}
+	return cfg.Environment, nil
 }
 
 func taggerFactory() plugin.Factory {
 	return plugin.Factory{
-		Name:      "custom_tagger",
+		Name:      taggerSection,
 		Placement: schemas.PluginPlacementPostBuiltin,
 		Order:     100,
 		New: func(_ context.Context, raw any, deps plugin.Deps) (schemas.BasePlugin, error) {
-			var cfg taggerConfig
-			if err := deps.DecodeSection(raw, &cfg); err != nil {
-				return nil, fmt.Errorf("custom_tagger config: %w", err)
+			env, err := taggerEnvironment(raw)
+			if err != nil {
+				return nil, err
 			}
-			if cfg.Environment == "" {
-				cfg.Environment = "production"
-			}
-			p := &taggerPlugin{env: cfg.Environment, log: deps.Logger}
-			deps.Status.Register("custom_tagger", func() any {
-				return map[string]any{"enabled": true, "environment": p.env}
+			deps.Status.Register(taggerSection, func() any {
+				return map[string]any{"enabled": true}
 			})
-			return p, nil
+			return &taggerPlugin{env: env, log: deps.Logger}, nil
 		},
 	}
 }

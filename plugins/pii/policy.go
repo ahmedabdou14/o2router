@@ -153,7 +153,12 @@ func (p *Plugin) CompilePolicy(ctx context.Context, raw any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	_, remote := splitLocalEntities(policyEntities(entities, cfg.Overrides))
+	// Output settings only change with a restart, so they are the running ones.
+	var output []Entity
+	if p.output != nil {
+		output = p.output.entities
+	}
+	_, remote := splitLocalEntities(unionEntities(policyEntities(entities, cfg.Overrides), output))
 	switch a := p.analyzer.(type) {
 	case *RegexAnalyzer:
 		if len(remote) > 0 {
@@ -165,7 +170,7 @@ func (p *Plugin) CompilePolicy(ctx context.Context, raw any) (any, error) {
 		}
 		// Startup already checked these (or deferred to the existing
 		// request-time check during an outage). Only additions need a probe.
-		known := policyEntities(p.entities, p.overrides)
+		known := unionEntities(policyEntities(p.entities, p.overrides), output)
 		added := slices.DeleteFunc(remote, func(e Entity) bool { return slices.Contains(known, e) })
 		if pa, ok := a.remote.(*PresidioAnalyzer); ok && len(added) > 0 {
 			if err := pa.checkEntities(ctx, added); err != nil {

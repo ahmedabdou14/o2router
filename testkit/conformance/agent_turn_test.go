@@ -54,22 +54,9 @@ func TestMCPAgentTurnAdmissionAndUsage(t *testing.T) {
 			}), stackConfig{
 				limitsCfg:  limits.Config{Rules: []limits.ScopeRule{{Scope: "vk", RequestsPerMinute: tt.rpm, MaxInFlight: 1}}},
 				limitsOpts: []limits.Option{limits.WithStore(store)},
-				configure:  withAutoExecutedEcho(t),
+				configure:  withAutoExecutedEcho(t, "echo result"),
 			})
-			// Boot dials MCP clients asynchronously. Until discovery finishes,
-			// Bifrost returns the tool call to the caller instead of executing it.
-			waitCondition(t, 5*time.Second, "MCP discovery of tools-echo", func() bool {
-				clients, err := s.Gateway.Server().Client.GetMCPClients()
-				if err != nil {
-					t.Fatal(err)
-				}
-				for _, c := range clients {
-					if c.Config != nil && c.Config.Name == "tools" && c.State == schemas.MCPConnectionStateHealthy {
-						return len(c.Tools) == 1 && c.Tools[0].Name == "echo"
-					}
-				}
-				return false
-			})
+			waitForEchoTool(t, s)
 			resp := s.Do("POST", "/v1/chat/completions", map[string]string{"Content-Type": "application/json", "x-bf-vk": "sk-bf-vk-agent"},
 				[]byte(`{"model":"openai/gpt-4o","messages":[{"role":"user","content":"use the tool"}]}`))
 			if resp.StatusCode() != tt.status || int(calls.Load()) != tt.turns {
@@ -107,15 +94,34 @@ func TestMCPAgentTurnAdmissionAndUsage(t *testing.T) {
 	}
 }
 
+// waitForEchoTool waits for tool discovery, which boot starts but does not wait
+// for. Until it finishes, Bifrost returns the tool call to the caller instead of
+// executing it.
+func waitForEchoTool(t *testing.T, s *stackHarness) {
+	t.Helper()
+	waitCondition(t, 5*time.Second, "MCP discovery of tools-echo", func() bool {
+		clients, err := s.Gateway.Server().Client.GetMCPClients()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range clients {
+			if c.Config != nil && c.Config.Name == "tools" && c.State == schemas.MCPConnectionStateHealthy {
+				return len(c.Tools) == 1 && c.Tools[0].Name == "echo"
+			}
+		}
+		return false
+	})
+}
+
 // withAutoExecutedEcho configures an MCP client named "tools" on a loopback
-// server whose echo tool Bifrost auto-executes. A virtual key can only be
-// granted tools of a configured client, so this cannot use core's in-process
-// tool registry.
-func withAutoExecutedEcho(t *testing.T) func(*testkit.Harness) {
+// server whose echo tool answers with result and which Bifrost auto-executes. A
+// virtual key can only be granted tools of a configured client, so this cannot
+// use core's in-process tool registry.
+func withAutoExecutedEcho(t *testing.T, result string) func(*testkit.Harness) {
 	t.Helper()
 	srv := mcpserver.NewMCPServer("tools", "1.0.0")
 	srv.AddTool(mcpgo.NewTool("echo"), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
-		return mcpgo.NewToolResultText("echo result"), nil
+		return mcpgo.NewToolResultText(result), nil
 	})
 	upstream := httptest.NewServer(mcpserver.NewStreamableHTTPServer(srv))
 	t.Cleanup(upstream.Close)

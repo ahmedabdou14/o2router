@@ -289,6 +289,7 @@ func TestExplicitProxyAndBypass(t *testing.T) {
 
 	opts.ProxyBypass = []string{"public.test"}
 	direct := testClient(t, opts)
+	opts.ProxyBypass[0] = "reused.test" // The client keeps its own list.
 	req, err = http.NewRequestWithContext(t.Context(), http.MethodGet, "http://public.test:"+u.Port()+"/direct", nil)
 	if err != nil {
 		t.Fatal(err)

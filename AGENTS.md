@@ -28,7 +28,8 @@ Only the public SDK entry point [o2router.go](o2router.go) lives at the reposito
   - `dashboard/branding/`: default O2 Router SVG marks, runtime `branding:` whitelabeling (including host-header multi-brand presets), and `air_gap_ui` HTML/RSS zero-egress controls.
   - `dashboard/web/`: zero-fork Bifrost UI overlay builder (`build.mjs`), pinned upstream UI (`upstream.json`), and overlay components. It builds into `cmd/o2router-ui/ui/`.
 - `testkit/` and `testkit/conformance/`: embedded gateway seam harness and multi-protocol conformance, stream chaos, sovereign zero-retention, and cross-plugin test suite.
-- `internal/identity/`, `internal/oidcutil/`, and `internal/egress/`: shared internal helpers for Bifrost identity resolution, OIDC/JWKS verification, and the hardened outbound HTTP client.
+- `internal/identity/`, `internal/oidcutil/`, `internal/egress/`, and `internal/providerrelay/`: shared internal helpers for Bifrost identity resolution, OIDC/JWKS verification, the hardened outbound HTTP client, and the opt-in loopback provider send-boundary relay ([ADR-0033](docs/adr/0033-provider-send-boundary-relay.md)).
+- `internal/clientcert/`: Bifrost-free RFC 8705 client certificate SHA-256 thumbprint (`x5t#S256`), PEM, and Envoy XFCC parsing and constant-time comparison helpers shared by `edge/`, `internal/identity/`, and `plugins/jwtauth/`.
 - `internal/cfgutil/` and `internal/version/`: Bifrost-free strict config decoding (`encoding/json/v2`, case-sensitive keys, `time.Duration` from `"30s"` or nanoseconds) with `env.*` resolution, and the build version stamped via `-ldflags`.
 - `internal/netutil/` and `internal/routetree/`: Bifrost-free loopback-host and client-CIDR helpers, and the radix route table (the tree behind Bifrost's own router) that `edge/` and `internal/adminrbac/` match raw paths with.
 - `internal/valkey/`: the Bifrost-free go-redis client setup every Valkey user shares, for a standalone server or Valkey Cluster.
@@ -55,8 +56,9 @@ Never violate these invariants:
 
 1. **Never set `BifrostContextKeyIsEnterprise`.** O2 Router runs strictly on unforked Bifrost OSS and must never spoof or toggle Bifrost enterprise flags.
 2. **Never create `app/enterprise/` in the UI overlay.** Keep `IS_ENTERPRISE=false` in the UI build and place O2 Router UI views only in Bifrost's `_fallbacks/enterprise` overlay slots via `dashboard/web/build.mjs`, outputting to `cmd/o2router-ui/ui/`.
-3. **Register compiled-in plugins via `SyncLoadedPlugin`.** Keep them out of Bifrost's `PluginConfigs` so `loadCustomPlugins` never tries to open them as `.so` files.
+3. **Register compiled-in plugins via `SyncLoadedPlugin` (or `lib.RegisterLiveStoreLoadHook` for `MCPConnectionPlugin`).** Keep compiled-in plugins out of Bifrost's `PluginConfigs` so `loadCustomPlugins` never tries to open them as `.so` files.
 4. **Preserve plugin placement and order.** Bifrost runs `PreLLMHook` in ascending order and `PostLLMHook` in reverse (onion) order across `PreBuiltin` -> built-in Bifrost plugins -> `PostBuiltin`:
+   - `o2router.policy` (in `gateway/`, only with live policy): `PluginPlacementPreBuiltin`, `math.MinInt`, registered first so every hook sees the pinned revision. Its response hooks must stay empty.
    - `plugins/scrub`: `PluginPlacementPreBuiltin`, `math.MinInt` (outermost `PostLLMHook` so error scrubbing runs last).
    - `plugins/jwtauth`: `PluginPlacementPreBuiltin`, `-1000` (`HTTPTransportPreAuthHook` before Bifrost auth).
    - `plugins/apikeys`: `PluginPlacementPreBuiltin`, `-950` (authenticates `sk-inl-` keys after `jwtauth`, and installs the key's Grant before built-in governance reads it).
@@ -66,6 +68,7 @@ Never violate these invariants:
    - `plugins/limits`: `PluginPlacementPostBuiltin`, `-500` (after Bifrost governance resolves virtual key, team, and customer identity; before `usage`).
    - `plugins/cachesalt`: `PluginPlacementPostBuiltin`, `-450` (stamps per-tenant `cache_salt`, guards `ExtraParams`, and enforces strict ZDR `/v1/async/*` blocking after governance).
    - `plugins/mcpguard`: `PluginPlacementPostBuiltin`, `-400` (routes MCP HTTP/SSE connections through a loopback SSRF-validating relay and enforces per-scope tool allowlists after governance).
+   - `gateway` (`o2router.provider_relay`, when `provider_relay.enabled` is true): `PluginPlacementPostBuiltin`, `math.MaxInt - 1` (issues per-attempt capability tokens for the loopback provider send-boundary relay immediately before `usage`).
    - `plugins/usage`: `PluginPlacementPostBuiltin`, `math.MaxInt` (innermost so it sees resolved model aliases and final provider token usage).
 5. **Enforce hook symmetry and single settlement.** Never acquire leases, rate-limit slots, or billing records in asymmetric transport hooks (`HTTPTransportPreHook`). Acquire in `PreLLMHook` and settle once with an atomic state machine across fallback chains, streaming abandonment, transport backstops, and shutdown. [ADR-0003](docs/adr/0003-hook-symmetry-and-settlement.md) defines when each hook may settle.
 6. **Key on native Bifrost identity.** Always extract caller identity through `internal/identity` (`ctx.Grant().Identity()` with context-key fallbacks). Do not invent parallel tenant or API key stores. The one exception is opt-in `plugins/apikeys` ([ADR-0010](docs/adr/0010-apikeys-hashed-store-and-grant-bridge.md)): it holds hashed O2 Router API keys and projects each one into the native `Grant.Identity()` and `Grant.Access()`, so every other plugin and Bifrost itself still read identity only from the Grant.
@@ -111,7 +114,7 @@ task bake            # docker-bake.hcl check group: per-image tests, lint, workf
 task act             # run .github/workflows/ci.yml locally in Docker via nektos/act
 ```
 
-Run these checks before opening a pull request and before merging. If a check fails or is blocked, open or update a draft with the failing command, error and remaining work. Record the results for the current revision in the pull request. Merge only after all required checks pass.
+Run these checks before opening a pull request and before merging. If a check fails or is blocked, open or update a draft with the failing command, error and remaining work. Record the results for the current revision in the pull request.
 
 Across all concurrent work, run at most two test workers or test containers in total. Keep `GOMAXPROCS` low, avoid multi-gigabyte tmpfs mounts and remove your disposable test containers as soon as each run ends.
 

@@ -1,30 +1,21 @@
-# Read by betterleaks in the bake "betterleaks" target. The rule IDs below are betterleaks rules,
-# so gitleaks itself cannot load this file.
+# Read by betterleaks in the bake "betterleaks" target. A finding is discarded when any case holds.
+filter = '''
+// Public mock API keys and dev-only defaults used only in local dev compose and unit tests.
+matchesAny(finding.secret, [`^sk-mock-[a-z0-9-]+$`, `^sk-dev-[a-z0-9-]+$`, `O2Router-dev-only-[a-z0-9-]+`])
+// env.NAME references and field names, which the generic rules read as values.
+|| matchesAny(finding.secret, [`^env\.[A-Z][A-Z0-9_]*$`, `^admin_password$`])
+// Made-up credentials in Go test fixtures; provider-specific rules still apply there.
+|| (finding.rule_id in ["generic-api-key", "generic-credential-uri", "generic-password"]
+  && attributes.path endsWith "_test.go")
+// The made-up GitHub token in the PII plugin's secret detection fuzz seeds.
+|| (finding.rule_id == "github-pat"
+  && attributes.path endsWith "/plugins/pii/engine_test.go"
+  && finding.secret == "ghp_9xK2mP8qR4vW7zN1bC5tY3hJ6fD0sL2aE8uI")
+// The fixed key derivation salt, which is public by design.
+|| finding.secret == "inland-cluster-kv-v1-pbkdf2-sha256-salt"
+// Credential URIs for throwaway test servers on loopback.
+|| (finding.rule_id == "generic-credential-uri" && matchesAny(finding.match, [`@127\.0\.0\.1[:/]`]))
+'''
+
 [extend]
 useDefault = true
-
-[[allowlists]]
-description = "Public mock API keys and dev-only defaults used only in local dev compose and unit tests"
-regexes = ['''^sk-mock-[a-z0-9-]+$''', '''^sk-dev-[a-z0-9-]+$''', '''O2Router-dev-only-[a-z0-9-]+''']
-
-[[allowlists]]
-description = "env.NAME references and field names, which the generic rules read as values"
-regexes = ['''^env\.[A-Z][A-Z0-9_]*$''', '''^admin_password$''']
-
-[[allowlists]]
-description = "Made-up credentials in Go test fixtures; provider-specific rules still apply there"
-targetRules = ["generic-api-key", "generic-credential-uri", "generic-password"]
-paths = ['''_test\.go$''']
-
-[[allowlists]]
-description = "The made-up GitHub token in the PII plugin's secret detection fuzz seeds"
-condition = "AND"
-targetRules = ["github-pat"]
-paths = ['''^plugins/pii/engine_test\.go$''']
-regexes = ['''^ghp_9xK2mP8qR4vW7zN1bC5tY3hJ6fD0sL2aE8uI$''']
-
-[[allowlists]]
-description = "Credential URIs for throwaway test servers on loopback"
-targetRules = ["generic-credential-uri"]
-regexTarget = "match"
-regexes = ['''@127\.0\.0\.1[:/]''']
