@@ -2,10 +2,11 @@
 // reconciliation), leased in-flight concurrency caps, request and token quotas over
 // longer windows, and USD budgets as a standard Bifrost plugin.
 //
-// It runs behind a clean Store port with two built-in backends: MemoryStore (zero
-// external dependencies, process-local exact) and ValkeyStore (cluster-exact Lua
+// It runs behind a clean Store port with three built-in backends: MemoryStore (zero
+// external dependencies, process-local exact), ValkeyStore (cluster-exact Lua
 // scripts with background lease renewal and configurable fail_open, fail_closed, or
-// local_fallback behavior). Each logical request is counted once across fallback attempts,
+// local_fallback behavior), and PostgresStore (shared counters in PostgreSQL).
+// Each logical request is counted once across fallback attempts,
 // and its cost, priced by Bifrost's model catalog, is charged once when it settles.
 package limits
 
@@ -40,6 +41,12 @@ import (
 // PluginName is the Bifrost plugin name for limits.
 const PluginName = "o2router.limits"
 
+const (
+	backendValkey   = "valkey"
+	backendPostgres = "postgres"
+	scopeGlobal     = "global"
+)
+
 // ScopeRule defines rate and concurrency limits for one identity scope.
 type ScopeRule struct {
 	Scope             string       `json:"scope" yaml:"scope"` // "vk", "team", "customer", "user", "global"
@@ -70,16 +77,20 @@ type QuotaRule struct {
 
 // Config configures the limits plugin.
 type Config struct {
-	TokenCountsPerMinute *int          `json:"token_counts_per_minute,omitempty" yaml:"token_counts_per_minute,omitempty"`
-	Enabled              bool          `json:"enabled,omitempty" yaml:"enabled,omitempty"`
-	Backend              string        `json:"backend,omitempty" yaml:"backend,omitempty"` // "memory" (default) or "valkey"
-	ValkeyURL            string        `json:"valkey_url,omitempty" yaml:"valkey_url,omitempty"`
-	FailMode             FailMode      `json:"fail_mode,omitempty" yaml:"fail_mode,omitempty"` // "fail_open" (default), "fail_closed", "local_fallback"
-	Timeout              time.Duration `json:"timeout,omitempty" yaml:"timeout,omitempty"`
-	Lease                time.Duration `json:"lease,omitempty" yaml:"lease,omitempty"`
-	Window               time.Duration `json:"window,omitempty" yaml:"window,omitempty"`
-	MaxHold              time.Duration `json:"max_hold,omitempty" yaml:"max_hold,omitempty"`
-	Rules                []ScopeRule   `json:"rules,omitempty" yaml:"rules,omitempty"`
+	TokenCountsPerMinute *int            `json:"token_counts_per_minute,omitempty" yaml:"token_counts_per_minute,omitempty"`
+	Enabled              bool            `json:"enabled,omitempty" yaml:"enabled,omitempty"`
+	Backend              string          `json:"backend,omitempty" yaml:"backend,omitempty"` // "memory" (default), "valkey", or "postgres"
+	ValkeyURL            string          `json:"valkey_url,omitempty" yaml:"valkey_url,omitempty"`
+	Postgres             *PostgresConfig `json:"postgres,omitempty" yaml:"postgres,omitempty"`
+	Rolling              *RollingConfig  `json:"rolling,omitempty" yaml:"rolling,omitempty"`
+	Priority             *PriorityConfig `json:"priority,omitempty" yaml:"priority,omitempty"`
+	Pressure             *PressureConfig `json:"pressure,omitempty" yaml:"pressure,omitempty"`
+	FailMode             FailMode        `json:"fail_mode,omitempty" yaml:"fail_mode,omitempty"` // "fail_open" (default), "fail_closed", "local_fallback"
+	Timeout              time.Duration   `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+	Lease                time.Duration   `json:"lease,omitempty" yaml:"lease,omitempty"`
+	Window               time.Duration   `json:"window,omitempty" yaml:"window,omitempty"`
+	MaxHold              time.Duration   `json:"max_hold,omitempty" yaml:"max_hold,omitempty"`
+	Rules                []ScopeRule     `json:"rules,omitempty" yaml:"rules,omitempty"`
 	// Overrides maps "<scope>:<id>" (e.g. "vk:vk-vip") to custom limits overriding Rules for that scope.
 	Overrides map[string]ScopeRule `json:"overrides,omitempty" yaml:"overrides,omitempty"`
 }
@@ -96,18 +107,21 @@ const (
 )
 
 type trackedRequest struct {
-	headerVK    string
-	tenant      string
-	requestID   string
-	scopes      []ScopeLimit
-	held        Held
-	requestType schemas.RequestType
-	admitted    time.Time
-	needsRenew  bool
-	budgeted    bool
-	state       atomic.Int32
-	retryAfter  atomic.Int64
-	transport   *trackedRequest
+	headerVK      string
+	priorityTier  string
+	routeProvider string
+	routeModel    string
+	tenant        string
+	requestID     string
+	scopes        []ScopeLimit
+	held          Held
+	requestType   schemas.RequestType
+	admitted      time.Time
+	needsRenew    bool
+	budgeted      bool
+	state         atomic.Int32
+	retryAfter    atomic.Int64
+	transport     *trackedRequest
 	// attemptActive is true only while a single synchronous PreLLMHook->upstream->PostLLMHook
 	// attempt (or pre-stream attempt before the first chunk) is executing.
 	attemptActive atomic.Bool
@@ -153,6 +167,10 @@ type Plugin struct {
 	costEstimator CostEstimator
 	refresher     LeaseRefresher
 	valkeyRef     *ValkeyStore
+	postgresRef   *PostgresStore
+	aimd          *pressure
+	priorityPol   priorityPolicy
+	shedTotal     atomic.Int64
 	lease         time.Duration
 	maxHold       time.Duration
 	nowFn         func() time.Time
@@ -238,8 +256,8 @@ func (p *Plugin) initMetrics() {
 	p.metrics.budgetAlerts, _ = m.Int64Counter("o2router.limits.budget.alerts", metric.WithUnit("{alert}"))
 	p.metrics.costSettled, _ = m.Int64Counter("o2router.limits.cost.settled", metric.WithUnit("{micro_usd}"))
 
-	scopes := []string{"vk", "team", customerScope, "user", "global", "token_count"}
-	kinds := []Kind{KindRequests, KindTokens, KindInFlight, KindBudget, KindUnavailable}
+	scopes := []string{"vk", "team", customerScope, "user", scopeGlobal, "token_count"}
+	kinds := []Kind{KindRequests, KindTokens, KindInFlight, KindBudget, KindUnavailable, KindPriority}
 	p.metrics.refuseOpts = make(map[refuseKey]metric.AddOption, len(scopes)*len(kinds))
 	for _, sc := range scopes {
 		for _, k := range kinds {
@@ -328,7 +346,9 @@ func New(cfg Config, log *slog.Logger, opts ...Option) (*Plugin, error) {
 	}
 	customStore := p.store != nil
 	backend := resolveBackend(cfg, customStore)
-	if err := validateConfig(cfg, backend, customStore); err != nil {
+	var err error
+	cfg, err = prepareConfig(cfg, backend, customStore)
+	if err != nil {
 		return nil, err
 	}
 
@@ -353,8 +373,10 @@ func resolveBackend(cfg Config, customStore bool) string {
 	switch {
 	case customStore:
 		return "custom"
-	case cfg.ValkeyURL != "":
-		return "valkey"
+	case strings.TrimSpace(cfg.ValkeyURL) != "":
+		return backendValkey
+	case strings.TrimSpace(cfg.postgresCfg().DSN) != "":
+		return backendPostgres
 	default:
 		return "memory"
 	}
@@ -376,11 +398,21 @@ func buildBackendStore(cfg Config, backend string, log *slog.Logger) (Store, *Va
 	switch backend {
 	case "memory":
 		return NewMemoryStoreWithOptions(MemoryOptions{
-			Window:  window,
-			Lease:   lease,
-			MaxHold: maxHold,
+			Window:      window,
+			Lease:       lease,
+			MaxHold:     maxHold,
+			Rolling:     cfg.rollingCfg().Enabled,
+			RollingSpan: cfg.rollingCfg().Window,
+			BurstSpan:   cfg.rollingCfg().BurstWindow,
+			PriorityOn:  cfg.priorityCfg().Enabled,
 		}), nil, nil
-	case "valkey":
+	case backendPostgres:
+		store, err := NewPostgresStore(context.Background(), postgresOptions(cfg), log)
+		if err != nil {
+			return nil, nil, err
+		}
+		return store, nil, nil
+	case backendValkey:
 		rdb, err := dialValkey(cfg.ValkeyURL, cfg.Timeout, log)
 		if err != nil {
 			return nil, nil, err
@@ -394,7 +426,7 @@ func buildBackendStore(cfg Config, backend string, log *slog.Logger) (Store, *Va
 		}, log)
 		return vstore, vstore, nil
 	default:
-		return nil, nil, fmt.Errorf("limits: unknown backend %q (want memory or valkey)", backend)
+		return nil, nil, fmt.Errorf("limits: unknown backend %q (want memory, valkey, or postgres)", backend)
 	}
 }
 
@@ -453,13 +485,30 @@ func (p *Plugin) finishInit(cfg Config, backend string, vstore *ValkeyStore) {
 	p.backend = backend
 	p.refresher = refresher
 	p.valkeyRef = vstore
+	if pg, ok := p.store.(*PostgresStore); ok {
+		p.postgresRef = pg
+	} else if pg, ok := baseStore.(*PostgresStore); ok {
+		p.postgresRef = pg
+	}
+	p.priorityPol = policyFrom(cfg.priorityCfg())
+	if cfg.pressureCfg().Enabled {
+		p.aimd = newPressure(aimdFrom(cfg.pressureCfg()))
+	}
 	p.lease = lease
 	p.maxHold = maxHold
 	p.policy = compileRules(cfg)
-	if vstore != nil {
-		vstore.onSettled(func(cost int64, alerts []BudgetAlert) { p.settled(context.Background(), cost, alerts) })
-	}
+	p.wireLateSettlement(vstore)
 	p.initMetrics()
+}
+
+func (p *Plugin) wireLateSettlement(vstore *ValkeyStore) {
+	fn := func(cost int64, alerts []BudgetAlert) { p.settled(context.Background(), cost, alerts) }
+	if vstore != nil {
+		vstore.onSettled(fn)
+	}
+	if p.postgresRef != nil {
+		p.postgresRef.onSettled(fn)
+	}
 }
 
 // SetClusterPublish implements plugin.ClusterPublisher: budget alerts are
@@ -505,8 +554,11 @@ func validateConfig(cfg Config, backend string, customStore bool) error {
 	if cfg.TokenCountsPerMinute != nil && *cfg.TokenCountsPerMinute < 0 {
 		return errors.New("limits: token_counts_per_minute must not be negative")
 	}
-	if !customStore && backend == "valkey" && strings.TrimSpace(cfg.ValkeyURL) == "" {
+	if !customStore && backend == backendValkey && strings.TrimSpace(cfg.ValkeyURL) == "" {
 		return errors.New("limits: valkey_url is required when backend is valkey")
+	}
+	if !customStore && backend == backendPostgres && strings.TrimSpace(cfg.postgresCfg().DSN) == "" {
+		return errors.New("limits: postgres.dsn is required when backend is postgres")
 	}
 	if cfg.FailMode != "" && cfg.FailMode != FailOpen && cfg.FailMode != FailClosed && cfg.FailMode != LocalFallback {
 		return fmt.Errorf("limits: unknown fail_mode %q", cfg.FailMode)
@@ -540,7 +592,7 @@ func validateRules(cfg Config) error {
 
 func knownScope(s string) bool {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "vk", "virtual_key", "key", "team", customerScope, "tenant", "user", "global":
+	case "vk", "virtual_key", "key", "team", customerScope, "tenant", "user", scopeGlobal:
 		return true
 	}
 	return false
@@ -784,6 +836,9 @@ func (p *Plugin) Ready(ctx context.Context) error {
 	if p.valkeyRef != nil && p.cfg.FailMode == FailClosed && !p.valkeyRef.ready(ctx) {
 		return plugin.NotReadyError("valkey_unavailable")
 	}
+	if p.postgresRef != nil && p.cfg.FailMode == FailClosed && !p.postgresRef.ready(ctx) {
+		return plugin.NotReadyError("postgres_unavailable")
+	}
 	return nil
 }
 
@@ -839,7 +894,40 @@ func (p *Plugin) PolicyStatus(s *livepolicy.Snapshot) map[string]any {
 		out["valkey_degraded"] = p.valkeyRef.IsDegraded()
 		out["valkey_errors_total"] = p.valkeyRef.ErrorsTotal()
 	}
+	if p.postgresRef != nil {
+		out["postgres_degraded"] = p.postgresRef.Degraded()
+		out["postgres_errors_total"] = p.postgresRef.ErrorsTotal()
+	}
+	out["pressure"] = p.pressureStatus()
 	return out
+}
+
+func (p *Plugin) pressureStatus() map[string]any {
+	util := 0.0
+	if rep, ok := p.store.(interface{ RollingUtilization() float64 }); ok && rep != nil {
+		util = math.Round(rep.RollingUtilization()*aimdFull) / aimdFull
+	}
+	snap := map[string]any{
+		"enabled":             p.cfg.pressureCfg().Enabled,
+		"rolling_utilization": util,
+		"tier_shed_total":     p.shedTotal.Load(),
+		"buckets":             []any{},
+	}
+	if p.aimd == nil {
+		return snap
+	}
+	rows := p.aimd.bucketsAt(p.nowFn())
+	buckets := make([]any, 0, len(rows))
+	for _, row := range rows {
+		buckets = append(buckets, map[string]any{
+			"provider":           row.Provider,
+			"model":              row.Model,
+			"multiplier":         roundMilli(row.Milli),
+			"upstream_429_total": row.Hits,
+		})
+	}
+	snap["buckets"] = buckets
+	return snap
 }
 
 // configured reports whether any rule or override sets a budget or a quota.
@@ -866,11 +954,17 @@ func (p *Plugin) HTTPTransportPreAuthHook(_ *schemas.BifrostContext, _ *schemas.
 // HTTPTransportPreHook allocates the shared trackedRequest pointer so LLM hooks,
 // HTTPTransportResponseHeadersHook, and HTTPTransportPostHook observe the same state.
 func (p *Plugin) HTTPTransportPreHook(ctx *schemas.BifrostContext, req *schemas.HTTPRequest) (*schemas.HTTPResponse, error) {
-	var hdrVK string
+	var hdrVK, tier string
 	if req != nil {
 		hdrVK = strings.TrimSpace(req.CaseInsensitiveHeaderLookup("x-bf-vk"))
+		if p.priorityPol.enabled && p.priorityPol.header != "" {
+			tier = strings.TrimSpace(req.CaseInsensitiveHeaderLookup(p.priorityPol.header))
+			if len(tier) > 32 {
+				tier = tier[:32]
+			}
+		}
 	}
-	ctx.SetValue(recordKey{}, &trackedRequest{headerVK: hdrVK})
+	ctx.SetValue(recordKey{}, &trackedRequest{headerVK: hdrVK, priorityTier: tier})
 	ctx.SetValue(retryMillisKey{}, new(atomic.Int64))
 	return nil, nil
 }
@@ -966,6 +1060,132 @@ func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 	return req, nil, nil
 }
 
+func (p *Plugin) prepareScopes(ctx context.Context, req *schemas.BifrostRequest, rec *trackedRequest, scopes []ScopeLimit) []ScopeLimit {
+	provider, model := "", ""
+	if req != nil {
+		prov, mod, _ := req.GetRequestFields()
+		provider, model = string(prov), mod
+	}
+	if rec != nil {
+		rec.routeProvider, rec.routeModel = provider, model
+	}
+	milli := aimdFull
+	if p.aimd != nil {
+		milli = p.headroomMilli(ctx, provider, model)
+	}
+	return p.applyPriority(rec, req, scaleScopes(scopes, milli))
+}
+
+func (p *Plugin) headroomMilli(ctx context.Context, provider, model string) int {
+	now := p.nowFn()
+	if p.postgresRef != nil {
+		milli, updated, cool, hits, err := p.postgresRef.HeadroomMilli(ctx, provider, model, now)
+		if err == nil {
+			if hits > 0 || milli < aimdFull {
+				p.aimd.adopt(provider, model, milli, updated, cool, hits)
+			}
+			return milli
+		}
+	}
+	return p.aimd.milli(provider, model, now)
+}
+
+func (p *Plugin) applyPriority(rec *trackedRequest, req *schemas.BifrostRequest, scopes []ScopeLimit) []ScopeLimit {
+	if !p.priorityPol.enabled {
+		return scopes
+	}
+	name := ""
+	if rec != nil {
+		name = rec.priorityTier
+	}
+	if name == "" {
+		name = metadataTier(req, p.priorityPol.metadataKey)
+		if rec != nil {
+			rec.priorityTier = name
+		}
+	}
+	cp := p.priorityPol.bind(name)
+	out := make([]ScopeLimit, len(scopes))
+	for i, s := range scopes {
+		out[i] = s
+		out[i].Windows = slices.Clone(s.Windows)
+		out[i].priority = cp
+	}
+	return out
+}
+
+func metadataTier(req *schemas.BifrostRequest, key string) string {
+	if req == nil || req.ChatRequest == nil || req.ChatRequest.Params == nil || key == "" {
+		return ""
+	}
+	v, ok := req.ChatRequest.Params.ExtraParams[key]
+	if !ok {
+		return ""
+	}
+	s, ok := v.(string)
+	if !ok {
+		return ""
+	}
+	s = strings.TrimSpace(s)
+	if len(s) > 32 {
+		s = s[:32]
+	}
+	return s
+}
+
+func (p *Plugin) observeUpstream(ctx *schemas.BifrostContext, rec *trackedRequest, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) {
+	if p.aimd == nil || bifrostErr == nil || bifrostErr.IsBifrostError || ownRefusal(bifrostErr) {
+		return
+	}
+	if bifrostErr.EffectiveHTTPStatus() != http.StatusTooManyRequests {
+		return
+	}
+	provider, model := routeOf(ctx, resp, bifrostErr)
+	if provider == "" && rec != nil {
+		provider, model = rec.routeProvider, rec.routeModel
+	}
+	if provider == "" {
+		provider = "unknown"
+	}
+	now := p.nowFn()
+	if p.postgresRef != nil {
+		if milli, updated, cool, hits, err := p.postgresRef.ObserveUpstream429(ctx, provider, model, now); err == nil {
+			p.aimd.adopt(provider, model, milli, updated, cool, hits)
+			return
+		}
+	}
+	p.aimd.observe429(provider, model, now)
+}
+
+func ownRefusal(err *schemas.BifrostError) bool {
+	if err == nil || err.Error == nil || err.Error.Code == nil {
+		return false
+	}
+	switch Kind(*err.Error.Code) {
+	case KindRequests, KindTokens, KindInFlight, KindBudget, KindUnavailable, KindPriority:
+		return true
+	default:
+		return false
+	}
+}
+
+func routeOf(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, failure *schemas.BifrostError) (string, string) {
+	if failure != nil && failure.ExtraFields.RoutingInfo.Provider != "" {
+		return string(failure.ExtraFields.RoutingInfo.Provider), failure.ExtraFields.RoutingInfo.Model
+	}
+	if resp != nil {
+		if fields := resp.GetExtraFields(); fields != nil && fields.RoutingInfo.Provider != "" {
+			return string(fields.RoutingInfo.Provider), fields.RoutingInfo.Model
+		}
+	}
+	if ctx != nil {
+		if route, ok := ctx.Value(schemas.BifrostContextKeyRoutingInfo).(schemas.RoutingInfo); ok && route.Provider != "" {
+			return string(route.Provider), route.Model
+		}
+	}
+	return "", ""
+}
+
 func (p *Plugin) admitStore(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, tenant, reqID string, scopes []ScopeLimit, estimate int, budgeted bool) (Held, *Refusal) {
 	if br, ok := p.store.(BudgetReserver); ok {
 		var reserveMicroUSD int64
@@ -988,6 +1208,7 @@ func (p *Plugin) admitAndRecord(ctx *schemas.BifrostContext, req *schemas.Bifros
 		estimate = estimateInputTokens(req)
 	}
 
+	scopes = p.prepareScopes(ctx, req, rec, scopes)
 	budgeted := hasBudget(scopes)
 	held, refusal := p.admitStore(ctx, req, tenant, reqID, scopes, estimate, budgeted)
 	if refusal != nil {
@@ -1045,6 +1266,9 @@ func (p *Plugin) rejectAdmission(ctx *schemas.BifrostContext, rec *trackedReques
 	if c, opt := p.metrics.refused, p.metrics.refuseOpts[refuseKey{scope: refusal.Scope, kind: refusal.Kind}]; c != nil && opt != nil {
 		c.Add(ctx, 1, opt)
 	}
+	if refusal.Kind == KindPriority {
+		p.shedTotal.Add(1)
+	}
 	if refusal.Kind == KindBudget {
 		p.budgetRefused.Add(1)
 		if c, opt := p.metrics.budgetRefused, p.metrics.budgetOpts[budgetKey{scope: refusal.Scope, window: refusal.Window}]; c != nil && opt != nil {
@@ -1067,6 +1291,7 @@ func (p *Plugin) rejectAdmission(ctx *schemas.BifrostContext, rec *trackedReques
 // request's final attempt (or final stream chunk) completes.
 func (p *Plugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
 	rec, ok := ctx.Value(recordKey{}).(*trackedRequest)
+	p.observeUpstream(ctx, rec, resp, bifrostErr)
 	if !ok || rec == nil {
 		return resp, bifrostErr, nil
 	}
@@ -1329,7 +1554,7 @@ func (p *Plugin) turnRecord(ctx *schemas.BifrostContext, rt schemas.RequestType)
 	if first == nil {
 		first = ended
 	}
-	rec := &trackedRequest{headerVK: ended.headerVK, transport: first}
+	rec := &trackedRequest{headerVK: ended.headerVK, priorityTier: ended.priorityTier, transport: first}
 	ctx.Root().SetValue(recordKey{}, rec)
 	return rec
 }
@@ -1656,6 +1881,8 @@ func refusalMessage(r *Refusal, waitSecs int64) string {
 		return "Rate limiter backend unavailable; retry shortly."
 	case r.Kind == KindBudget:
 		return fmt.Sprintf("Budget exceeded (%s budget on scope %s). Retry in %ds.", r.Window, r.Scope, waitSecs)
+	case r.Kind == KindPriority:
+		return fmt.Sprintf("Lower priority traffic is shedding on scope %s. Retry in %ds.", r.Scope, waitSecs)
 	case r.Window != "":
 		return fmt.Sprintf("Quota exceeded (%s per %s on scope %s). Retry in %ds.", r.Kind, r.Window, r.Scope, waitSecs)
 	}

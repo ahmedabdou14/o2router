@@ -253,6 +253,21 @@ func appendPrivateKeySpans(spans []Span, text string) []Span {
 	return spans
 }
 
+// openPrivateKey returns where a private key starts whose end has not arrived
+// yet, or -1. Encrypted keys carry header lines, so the lines so far do not
+// match on their own.
+func openPrivateKey(text string) int {
+	if !strings.Contains(text, "PRIVATE KEY-----") {
+		return -1
+	}
+	for _, idx := range privateKeyBeginPattern.FindAllStringIndex(text, -1) {
+		if len(text)-idx[1] < maxPrivateKeyBlockBytes && !privateKeyEndPattern.MatchString(text[idx[1]:]) {
+			return idx[0]
+		}
+	}
+	return -1
+}
+
 func appendRegexSecretSpans(spans []Span, text string, entity Entity, score float64, pat *regex, validate func(string) bool) []Span {
 	for _, idx := range pat.FindAllStringIndex(text, -1) {
 		sub := text[idx[0]:idx[1]]

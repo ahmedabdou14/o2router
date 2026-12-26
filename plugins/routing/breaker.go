@@ -583,7 +583,7 @@ func isLocalPolicyCode(raw string) bool {
 		return true
 	}
 	switch s {
-	case "requests", "tokens", "in_flight", "limiter_unavailable",
+	case "requests", "tokens", "in_flight", "priority", "limiter_unavailable",
 		"rate_limit_exceeded", "concurrency_limit_exceeded",
 		"budget_exceeded", "virtual_key_required", "provider_blocked",
 		"zdr_async_blocked", "disallowed_extra_param", "missing_tenant_identity",

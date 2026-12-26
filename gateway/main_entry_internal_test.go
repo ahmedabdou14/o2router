@@ -84,15 +84,22 @@ func (stubPlugin) Cleanup() error  { return nil }
 
 func TestLoadPluginsEmitsClientIPOnlyForAPIKeys(t *testing.T) {
 	newStub := func(context.Context, any, plugin.Deps) (schemas.BasePlugin, error) { return stubPlugin{}, nil }
-	factories := []plugin.Factory{{Name: "apikeys", New: newStub}, {Name: "mcpguard", New: newStub}}
+	factories := []plugin.Factory{{Name: "apikeys", New: newStub}, {Name: "jwtauth", New: newStub}, {Name: "mcpguard", New: newStub}}
 	on := map[string]any{"enabled": true}
-	for name, want := range map[string]bool{"apikeys": true, "mcpguard": false} {
+	for name, want := range map[string]struct{ ip, cert bool }{
+		"apikeys":  {ip: true, cert: false},
+		"jwtauth":  {ip: false, cert: true},
+		"mcpguard": {ip: false, cert: false},
+	} {
 		var o options
 		if err := o.loadPlugins(t.Context(), map[string]any{name: on}, "o2router.yaml", factories); err != nil {
 			t.Fatal(err)
 		}
-		if got := o.edgeCfg != nil && o.edgeCfg.EmitClientIPHeader; got != want {
-			t.Errorf("%s: EmitClientIPHeader = %v, want %v", name, got, want)
+		if got := o.edgeCfg != nil && o.edgeCfg.EmitClientIPHeader; got != want.ip {
+			t.Errorf("%s: EmitClientIPHeader = %v, want %v", name, got, want.ip)
+		}
+		if got := o.edgeCfg != nil && o.edgeCfg.EmitClientCertHeader; got != want.cert {
+			t.Errorf("%s: EmitClientCertHeader = %v, want %v", name, got, want.cert)
 		}
 	}
 }
@@ -219,5 +226,24 @@ func TestConstructorFailureCleansOnlyFilePlugins(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), tc.want) || owned.cleaned != 1 || supplied.cleaned != 0 {
 			t.Fatalf("construction error %v, cleanup calls %d (file), %d (caller)", err, owned.cleaned, supplied.cleaned)
 		}
+	}
+}
+
+func TestFactoriesCannotChangeEachOthersEgress(t *testing.T) {
+	o := options{egressOpts: plugin.EgressOptions{DenyCIDRs: []string{"10.0.0.0/8"}}}
+	sections := map[string]any{}
+	var factories []plugin.Factory
+	for _, name := range []string{"one", "two"} {
+		sections[name] = map[string]any{"enabled": true}
+		factories = append(factories, plugin.Factory{Name: name, New: func(_ context.Context, _ any, deps plugin.Deps) (schemas.BasePlugin, error) {
+			if got := deps.Egress.DenyCIDRs[0]; got != "10.0.0.0/8" {
+				t.Errorf("factory %s received %s", name, got)
+			}
+			deps.Egress.DenyCIDRs[0] = "192.0.2.0/24"
+			return nil, nil
+		}})
+	}
+	if err := o.loadPlugins(t.Context(), sections, "o2router.yaml", factories); err != nil {
+		t.Fatal(err)
 	}
 }

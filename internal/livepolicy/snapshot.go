@@ -35,14 +35,26 @@ func (p *Publisher) Publish(hash string, parts map[string]any) {
 
 func (p *Publisher) Current() *Snapshot { return p.current.Load() }
 
+// Lookup returns the compiled part stored under name.
+func (s *Snapshot) Lookup(name string) (any, bool) {
+	if s == nil {
+		return nil, false
+	}
+	v, ok := s.parts[name]
+	return v, ok
+}
+
 func Part[T any](s *Snapshot, name string, fallback T) T {
-	if s != nil {
-		if v, ok := s.parts[name].(T); ok {
-			return v
-		}
+	part, _ := s.Lookup(name)
+	if v, ok := part.(T); ok {
+		return v
 	}
 	return fallback
 }
+
+// SectionKey names the part of a plugin.PolicyCompiler. The prefix keeps a
+// section from replacing a built-in part of the same name, such as "edge".
+func SectionKey(section string) string { return "plugins." + section }
 
 func From(ctx context.Context) *Snapshot {
 	if ctx == nil {
