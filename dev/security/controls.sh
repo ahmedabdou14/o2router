@@ -43,7 +43,7 @@ betterleaks)
   mkdir fixture
   # Same fake value as the PII fuzz seed, outside its allowed path.
   printf 'ghp_%s%s\n' '9xK2mP8qR4vW7zN1bC' '5tY3hJ6fD0sL2aE8uI' > fixture/control.txt
-  reject github-pat betterleaks dir --config "$repo/.gitleaks.toml" --redact --verbose --no-color fixture
+  reject github-pat betterleaks filesystem --config "$repo/.gitleaks.toml" --redact --no-color fixture
   ;;
 actionlint|zizmor)
   mkdir -p .github/workflows
