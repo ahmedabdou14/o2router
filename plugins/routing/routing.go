@@ -37,6 +37,7 @@ import (
 	"github.com/ahmedabdou14/o2router/internal/egress"
 	"github.com/ahmedabdou14/o2router/internal/keypolicy"
 	"github.com/ahmedabdou14/o2router/internal/livepolicy"
+	"github.com/ahmedabdou14/o2router/internal/websearchctx"
 	"github.com/ahmedabdou14/o2router/plugin"
 )
 
@@ -888,7 +889,7 @@ func (p *Plugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 	shadowTarget, shadowReq := att.takeShadowLocked()
 	provider, model, startedAt, wasProbe := att.finishLocked()
 	p.tracker.RecordOutcome(provider, model, time.Since(startedAt), "", wasProbe)
-	p.maybeDispatchShadow(st, isStream, shadowTarget, shadowReq)
+	p.maybeDispatchShadow(ctx, st, isStream, shadowTarget, shadowReq)
 	return resp, bifrostErr, nil
 }
 
@@ -913,8 +914,14 @@ func (p *Plugin) finishUnscoredAttemptLocked(att *attemptMeta) {
 	}
 }
 
-func (p *Plugin) maybeDispatchShadow(st *routeState, isStream bool, target *shadowTarget, req *schemas.BifrostRequest) {
+func (p *Plugin) maybeDispatchShadow(ctx *schemas.BifrostContext, st *routeState, isStream bool, target *shadowTarget, req *schemas.BifrostRequest) {
 	if isStream || target == nil || req == nil {
+		return
+	}
+	if websearchctx.ShadowSuppressed(ctx) {
+		return
+	}
+	if executed, _ := ctx.Value(schemas.BifrostContextKeyInjectedToolsExecuted).(bool); executed {
 		return
 	}
 	if st.shadowDispatched.CompareAndSwap(false, true) {

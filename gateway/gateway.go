@@ -73,6 +73,7 @@ type options struct {
 	providerRelayCfg *ProviderRelayConfig
 	auditSinks       []AuditSink
 	plugins          []pluginEntry
+	factoryOverrides []plugin.Factory
 	routes           []publicRoute
 	policy           *policySource
 }
@@ -185,6 +186,18 @@ func WithPlugin(p schemas.BasePlugin, placement schemas.PluginPlacement, order i
 	}
 }
 
+// WithFactory overrides or appends a plugin.Factory used by Main when loading
+// plugins from o2router.yaml. Replacing a built-in factory with the same Name
+// lets Go embedders customize plugin construction (for example custom search
+// backends or middleware on websearch).
+func WithFactory(f plugin.Factory) Option {
+	return func(o *options) {
+		if f.Name != "" && f.New != nil {
+			o.factoryOverrides = append(o.factoryOverrides, f)
+		}
+	}
+}
+
 // Gateway owns one unforked BifrostHTTPServer plus attached middleware and plugins.
 type Gateway struct {
 	opts          options
@@ -196,6 +209,7 @@ type Gateway struct {
 	drainers      []plugin.Drainer
 	policy        *policyReload
 	providerRelay *providerRelayRuntime
+	webSearch     *webSearchRuntime
 
 	clusterCfg cluster.Config
 	bus        cluster.EventBus
@@ -258,7 +272,7 @@ func (o *options) initDependencies() error {
 	return nil
 }
 
-func newGateway(o options) (*Gateway, error) {
+func validatePluginNames(o options) error {
 	names := make(map[string]bool, len(o.plugins)+1)
 	if o.policy != nil {
 		names[policyPin{}.GetName()] = true
@@ -266,9 +280,16 @@ func newGateway(o options) (*Gateway, error) {
 	for _, entry := range o.plugins {
 		name := entry.plugin.GetName()
 		if names[name] {
-			return nil, fmt.Errorf("o2router: duplicate plugin %q", name)
+			return fmt.Errorf("o2router: duplicate plugin %q", name)
 		}
 		names[name] = true
+	}
+	return nil
+}
+
+func newGateway(o options) (*Gateway, error) {
+	if err := validatePluginNames(o); err != nil {
+		return nil, err
 	}
 	if err := validateRoutes(o.routes); err != nil {
 		return nil, err
@@ -326,6 +347,9 @@ func newGateway(o options) (*Gateway, error) {
 	srv.AppDir = o.appDir
 	srv.LogLevel = o.logLevel
 	g.srv = srv
+	if host := findWebSearchHost(o.plugins); host != nil {
+		g.webSearch = newWebSearchRuntime(host, g.srv, g.policy, o.plugins, g.log)
+	}
 	return g, nil
 }
 
@@ -364,9 +388,9 @@ func (g *Gateway) bootstrap(ctx context.Context) error {
 		bifrostserver.SetLogger(sharedBifrostLogger)
 		handlers.SetLogger(sharedBifrostLogger)
 	})
-	preRegistered, clearMCPHook := g.installPreBootstrapMCPPlugins()
+	preRegistered, clearHook := g.installPreBootstrapHooks()
 	err := g.bootstrapWithRelay(ctx)
-	clearMCPHook()
+	clearHook()
 	// Drain under the bootstrap lock even on error; see ADR-0001.
 	startupChanges := lib.DrainStartupAuditChanges()
 	bootstrapGlobalMu.Unlock()
@@ -380,6 +404,11 @@ func (g *Gateway) bootstrap(ctx context.Context) error {
 		}
 		g.providerRelay.attachRemovals(g.srv.Config.LiveStore)
 		g.status.Register("provider_relay", func() any { return g.providerRelay.relay.Status() })
+	}
+	if g.webSearch != nil {
+		if err := g.webSearch.postBootstrap(); err != nil {
+			return err
+		}
 	}
 	if g.srv.BasePath != "" {
 		return errBasePath
@@ -409,41 +438,52 @@ func (g *Gateway) bootstrap(ctx context.Context) error {
 	return nil
 }
 
-// installPreBootstrapMCPPlugins pre-registers compiled-in MCPConnectionPlugin
-// instances on Bifrost's Config via RegisterLiveStoreLoadHook before
-// LoadPlugins, bifrost.Init, and DialBootMCPClients run, so every boot-time MCP
-// client (http, sse, stdio, openapi) is governed from its very first dial.
-// Plugins are kept out of PluginConfigs so loadCustomPlugins never touches them.
-func (g *Gateway) installPreBootstrapMCPPlugins() (map[string]bool, func()) {
+func preRegisterMCPPlugin(cfg *lib.Config, entry pluginEntry) error {
+	name := entry.plugin.GetName()
+	if cfg.IsPluginLoaded(name) ||
+		lib.IsBuiltinPlugin(name) ||
+		lib.IsFixedBuiltinPlugin(name) ||
+		slices.ContainsFunc(cfg.PluginConfigs, func(pc *schemas.PluginConfig) bool {
+			return pc != nil && pc.Name == name && pc.Enabled && pc.Path != nil && strings.TrimSpace(*pc.Path) != ""
+		}) {
+		return fmt.Errorf("o2router: duplicate plugin %q already loaded by Bifrost", name)
+	}
+	placement, order := entry.placement, entry.order
+	if err := cfg.ReloadPlugin(entry.plugin); err != nil {
+		return fmt.Errorf("o2router: register plugin %q: %w", name, err)
+	}
+	cfg.SetPluginOrderInfo(name, &placement, &order)
+	cfg.UpdatePluginOverallStatus(name, name, schemas.PluginStatusActive,
+		[]string{fmt.Sprintf("plugin %s loaded", name)}, bifrostserver.InferPluginTypes(entry.plugin))
+	return nil
+}
+
+// installPreBootstrapHooks pre-registers compiled-in MCPConnectionPlugin
+// instances and runs pre-bootstrap websearch store validation and discovery
+// store wiring via RegisterLiveStoreLoadHook before LoadPlugins, bifrost.Init,
+// and DialBootMCPClients run.
+func (g *Gateway) installPreBootstrapHooks() (map[string]bool, func()) {
 	var mcpEntries []pluginEntry
 	for _, entry := range g.opts.plugins {
 		if _, ok := entry.plugin.(schemas.MCPConnectionPlugin); ok {
 			mcpEntries = append(mcpEntries, entry)
 		}
 	}
-	if len(mcpEntries) == 0 {
+	if len(mcpEntries) == 0 && g.webSearch == nil {
 		return nil, func() {}
 	}
 	preRegistered := make(map[string]bool, len(mcpEntries))
-	lib.RegisterLiveStoreLoadHook(func(_ context.Context, cfg *lib.Config) error {
+	lib.RegisterLiveStoreLoadHook(func(ctx context.Context, cfg *lib.Config) error {
 		for _, entry := range mcpEntries {
-			name := entry.plugin.GetName()
-			if cfg.IsPluginLoaded(name) ||
-				lib.IsBuiltinPlugin(name) ||
-				lib.IsFixedBuiltinPlugin(name) ||
-				slices.ContainsFunc(cfg.PluginConfigs, func(pc *schemas.PluginConfig) bool {
-					return pc != nil && pc.Name == name && pc.Enabled && pc.Path != nil && strings.TrimSpace(*pc.Path) != ""
-				}) {
-				return fmt.Errorf("o2router: duplicate plugin %q already loaded by Bifrost", name)
+			if err := preRegisterMCPPlugin(cfg, entry); err != nil {
+				return err
 			}
-			placement, order := entry.placement, entry.order
-			if err := cfg.ReloadPlugin(entry.plugin); err != nil {
-				return fmt.Errorf("o2router: register plugin %q: %w", name, err)
+			preRegistered[entry.plugin.GetName()] = true
+		}
+		if g.webSearch != nil {
+			if err := g.webSearch.validatePreBootstrap(ctx, cfg); err != nil {
+				return err
 			}
-			cfg.SetPluginOrderInfo(name, &placement, &order)
-			cfg.UpdatePluginOverallStatus(name, name, schemas.PluginStatusActive,
-				[]string{fmt.Sprintf("plugin %s loaded", name)}, bifrostserver.InferPluginTypes(entry.plugin))
-			preRegistered[name] = true
 		}
 		return nil
 	})
@@ -495,6 +535,27 @@ func (g *Gateway) registerPlugins(preRegistered map[string]bool) error {
 		}
 		if p, ok := entry.plugin.(plugin.ClusterPublisher); ok && g.sync != nil {
 			p.SetClusterPublish(g.sync.publishEvent)
+		}
+	}
+	return g.registerInternalGatewayPlugins()
+}
+
+func (g *Gateway) registerInternalGatewayPlugins() error {
+	if g.webSearch != nil {
+		internalPlugins := []struct {
+			plugin    schemas.BasePlugin
+			placement schemas.PluginPlacement
+			order     int
+		}{
+			{g.webSearch.settleGuard, schemas.PluginPlacementPreBuiltin, webSearchSettleGuardOrder},
+			{g.webSearch.cacheGuard, schemas.PluginPlacementBuiltin, webSearchCacheGuardOrder},
+			{g.webSearch.postBuiltin, schemas.PluginPlacementPostBuiltin, webSearchPostBuiltinOrder},
+		}
+		for _, ip := range internalPlugins {
+			placement, order := ip.placement, ip.order
+			if err := g.srv.SyncLoadedPlugin(g.srv.PluginInitContext(), ip.plugin.GetName(), ip.plugin, &placement, &order); err != nil {
+				return fmt.Errorf("o2router: register plugin %q: %w", ip.plugin.GetName(), err)
+			}
 		}
 	}
 	if g.providerRelay != nil {
@@ -725,7 +786,10 @@ func (g *Gateway) installHandlers() error {
 	if err := g.wrapProviderRelayAdminRoutes(); err != nil {
 		return err
 	}
-	bifrost := withRelayHeaderStrip(g.withUsageLabels(g.srv.Server.Handler))
+	if err := g.wrapWebSearchAdminRoutes(); err != nil {
+		return err
+	}
+	bifrost := g.withWebSearchHeaders(withRelayHeaderStrip(g.withUsageLabels(g.srv.Server.Handler)))
 	routes := g.srv.Router.List()
 
 	publicCfg := edge.Config{Mode: edge.ModePassthrough}
@@ -844,7 +908,16 @@ func (g *Gateway) compactHandler(next fasthttp.RequestHandler) fasthttp.RequestH
 	mayClassify := compactRoutingCheck(cfg)
 	injectsTools := func(provider string) bool {
 		record, ok := cfg.LiveStore.Collections.Providers.Get(provider)
-		return !ok || len(record.Config.InjectedTools) != 0
+		if !ok {
+			return true
+		}
+		for _, it := range record.Config.InjectedTools {
+			if g.webSearch != nil && g.webSearch.isSyntheticInjectedTool(it) {
+				continue
+			}
+			return true
+		}
+		return false
 	}
 	return func(ctx *fasthttp.RequestCtx) {
 		if string(ctx.Request.URI().PathOriginal()) != compactapi.Path || !cfg.IsPluginLoaded(compactapi.PluginName) {

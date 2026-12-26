@@ -23,7 +23,7 @@ func (r *Reported) Observe(ctx *schemas.BifrostContext, resp *schemas.BifrostRes
 	}
 	m := &measurement{usage: u.DeepCopy()}
 	if price {
-		m.cost = MicroUSD(ctx.CalculateCost(resp))
+		m.cost = CalculateCost(ctx, resp, nil)
 	}
 	r.last.Store(m)
 }
@@ -33,4 +33,10 @@ func (r *Reported) Last() (*schemas.BifrostLLMUsage, int64) {
 		return m.usage, m.cost
 	}
 	return nil, 0
+}
+
+// Reset clears the last observed chunk measurement when an attempt is discarded
+// or folded as intermediate so a later settlement never reuses stale stream usage.
+func (r *Reported) Reset() {
+	r.last.Store(nil)
 }

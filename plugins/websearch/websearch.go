@@ -1,0 +1,1426 @@
+package websearch
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/schemas"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
+
+	"github.com/ahmedabdou14/o2router/internal/compactapi"
+	"github.com/ahmedabdou14/o2router/internal/identity"
+	"github.com/ahmedabdou14/o2router/internal/livepolicy"
+	"github.com/ahmedabdou14/o2router/internal/settle"
+	"github.com/ahmedabdou14/o2router/internal/websearchbridge"
+	"github.com/ahmedabdou14/o2router/internal/websearchctx"
+	"github.com/ahmedabdou14/o2router/plugin"
+)
+
+// Bridge connects plugins/websearch to gateway-owned services without violating
+// package import boundaries.
+type Bridge = websearchbridge.Bridge
+
+type (
+	requestStateKey    struct{}
+	attemptDecisionKey struct{}
+)
+
+type requestState struct {
+	edge      websearchctx.EdgeInput
+	usesCount atomic.Int32
+
+	mu       sync.Mutex
+	mode     string
+	provider string
+	tool     string
+}
+
+func (s *requestState) setOutcome(mode, provider, tool string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.mode = mode
+	s.provider = provider
+	s.tool = tool
+	s.mu.Unlock()
+}
+
+func (s *requestState) outcome() (mode, provider, tool string) {
+	if s == nil {
+		return "", "", ""
+	}
+	s.mu.Lock()
+	mode, provider, tool = s.mode, s.provider, s.tool
+	s.mu.Unlock()
+	return mode, provider, tool
+}
+
+// attemptDecision is a passive per-attempt authorization token pinned directly
+// on the inference BifrostContext. It registers zero context.AfterFunc callbacks.
+type attemptDecision struct {
+	fallbackIdx       int
+	active            atomic.Bool
+	committed         atomic.Bool
+	rootCanceled      func() bool // nil when BifrostIsAsyncRequest == true
+	syntheticRowCount int
+
+	authorizedTools map[string]SyntheticToolSpec
+	authorizedNames []string
+	pinnedPolicy    EffectivePolicy
+	targetProvider  string
+	jwtSensitivity  string
+	edgeInput       websearchctx.EdgeInput
+	overrideChain   []string
+	fallbackUses    atomic.Int32
+
+	mu               sync.Mutex
+	epochSeen        bool
+	lastRetryCount   int
+	remainingLookups int
+}
+
+func (d *attemptDecision) deactivate() {
+	if d == nil {
+		return
+	}
+	d.active.Store(false)
+	d.committed.Store(true)
+}
+
+func (d *attemptDecision) isExecutable(ctx *schemas.BifrostContext) bool {
+	if d == nil || !d.active.Load() || ctx == nil {
+		return false
+	}
+	if d.fallbackIdx != currentFallbackIdx(ctx) {
+		return false
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	if d.rootCanceled != nil && d.rootCanceled() {
+		return false
+	}
+	return true
+}
+
+func (d *attemptDecision) consumeDiscovery(ctx *schemas.BifrostContext) bool {
+	if !d.isExecutable(ctx) || d.committed.Load() {
+		return false
+	}
+	if lc := settle.LifecycleFromContext(ctx); lc != nil && lc.StreamHandedOff() {
+		return false
+	}
+	retryCount, hasRetries := ctx.Value(schemas.BifrostContextKeyNumberOfRetries).(int)
+	if !hasRetries {
+		return false
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.epochSeen {
+		if retryCount != 0 {
+			return false
+		}
+		d.epochSeen = true
+		d.lastRetryCount = 0
+		d.remainingLookups = d.syntheticRowCount
+	} else if retryCount > d.lastRetryCount {
+		d.lastRetryCount = retryCount
+		d.remainingLookups = d.syntheticRowCount
+	}
+	if d.remainingLookups <= 0 {
+		return false
+	}
+	d.remainingLookups--
+	return true
+}
+
+func currentFallbackIdx(ctx *schemas.BifrostContext) int {
+	if ctx == nil {
+		return 0
+	}
+	v, _ := ctx.Value(schemas.BifrostContextKeyFallbackIndex).(int)
+	return v
+}
+
+type websearchMetrics struct {
+	requestsTotal         metric.Int64Counter
+	backendCallsTotal     metric.Int64Counter
+	backendAbandonedTotal metric.Int64Counter
+}
+
+// Plugin implements first-class web search governance, provider-native
+// normalization, and gateway-managed search execution.
+type Plugin struct {
+	cfg            Config
+	initialPolicy  *CompiledPolicy
+	knownProviders map[string]bool
+	backends       map[string]registeredBackend
+	chainMWs       []Middleware
+	toolSpecs      []SyntheticToolSpec
+	extraToolSpecs []SyntheticToolSpec
+	toolByName     map[string]SyntheticToolSpec
+	searchSem      chan struct{}
+	logger         *slog.Logger
+	metrics        websearchMetrics
+
+	bridgeMu sync.RWMutex
+	bridge   Bridge
+
+	requestsCount  atomic.Int64
+	deniedCount    atomic.Int64
+	gatewayCount   atomic.Int64
+	nativeCount    atomic.Int64
+	strippedCount  atomic.Int64
+	abandonedCount atomic.Int64
+}
+
+var (
+	_ schemas.BasePlugin          = (*Plugin)(nil)
+	_ schemas.HTTPTransportPlugin = (*Plugin)(nil)
+	_ schemas.LLMPlugin           = (*Plugin)(nil)
+	_ schemas.MCPPlugin           = (*Plugin)(nil)
+	_ plugin.PolicyCompiler       = (*Plugin)(nil)
+	_ websearchbridge.Host        = (*Plugin)(nil)
+)
+
+// Factory returns the plugin.Factory registering websearch at PreBuiltin (-190).
+func Factory(opts ...Option) plugin.Factory {
+	return plugin.Factory{
+		Name:      SectionName,
+		Placement: schemas.PluginPlacementPreBuiltin,
+		Order:     -190,
+		New: func(_ context.Context, raw any, deps plugin.Deps) (schemas.BasePlugin, error) {
+			var cfg Config
+			if err := deps.DecodeSection(raw, &cfg); err != nil {
+				return nil, fmt.Errorf("websearch config: %w", err)
+			}
+			p, err := New(cfg, deps, opts...)
+			if err != nil {
+				return nil, err
+			}
+			deps.Status.Register(SectionName, func() any { return p.Status() })
+			return p, nil
+		},
+	}
+}
+
+// New validates cfg and constructs a websearch Plugin.
+func New(cfg Config, deps plugin.Deps, opts ...Option) (*Plugin, error) {
+	applyConfigDefaults(&cfg)
+	var fopts factoryOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&fopts)
+		}
+	}
+
+	backends, err := buildRegisteredBackends(cfg.SearchProviders, deps, fopts)
+	if err != nil {
+		return nil, err
+	}
+	knownProviders := make(map[string]bool, len(backends))
+	for name := range backends {
+		knownProviders[name] = true
+	}
+
+	toolSpecs, err := validateExtraTools(cfg.Tools, knownProviders)
+	if err != nil {
+		return nil, err
+	}
+	toolByName := make(map[string]SyntheticToolSpec, len(toolSpecs))
+	for _, s := range toolSpecs {
+		toolByName[s.Name] = s
+	}
+
+	compiled, err := compilePolicy(cfg.PolicyConfig, knownProviders)
+	if err != nil {
+		return nil, err
+	}
+
+	logger := deps.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	p := &Plugin{
+		cfg:            cfg,
+		initialPolicy:  compiled,
+		knownProviders: knownProviders,
+		backends:       backends,
+		chainMWs:       slices.Clone(fopts.chainMWs),
+		toolSpecs:      toolSpecs,
+		extraToolSpecs: toolSpecs[1:],
+		toolByName:     toolByName,
+		searchSem:      make(chan struct{}, cfg.MaxConcurrentSearches),
+		logger:         logger,
+	}
+	p.initMetrics(deps.Meter)
+	return p, nil
+}
+
+func (p *Plugin) initMetrics(m metric.Meter) {
+	if m == nil {
+		return
+	}
+	p.metrics.requestsTotal, _ = m.Int64Counter("o2router_websearch_requests_total", metric.WithUnit("{request}"))
+	p.metrics.backendCallsTotal, _ = m.Int64Counter("o2router_websearch_backend_calls_total", metric.WithUnit("{call}"))
+	p.metrics.backendAbandonedTotal, _ = m.Int64Counter("o2router_websearch_backend_abandoned_total", metric.WithUnit("{call}"))
+}
+
+// SetBridge wires gateway-owned services into the plugin after construction.
+func (p *Plugin) SetBridge(b Bridge) {
+	p.bridgeMu.Lock()
+	p.bridge = b
+	p.bridgeMu.Unlock()
+	if b != nil {
+		if maxDepth := b.MaxAgentDepth(); maxDepth > 0 && p.cfg.GatewayMaxUses > maxDepth {
+			p.logger.Warn("websearch gateway_max_uses exceeds Bifrost MaxAgentDepth",
+				"gateway_max_uses", p.cfg.GatewayMaxUses,
+				"max_agent_depth", maxDepth)
+		}
+	}
+}
+
+func (p *Plugin) getBridge() Bridge {
+	p.bridgeMu.RLock()
+	b := p.bridge
+	p.bridgeMu.RUnlock()
+	return b
+}
+
+func (p *Plugin) GetName() string { return PluginName }
+func (p *Plugin) Cleanup() error  { return nil }
+
+// Config returns a copy of the plugin's boot configuration.
+func (p *Plugin) Config() Config { return p.cfg }
+
+// AllowWebRTCRealtime reports whether opt-in WebRTC session creation is enabled.
+func (p *Plugin) AllowWebRTCRealtime() bool { return p.cfg.AllowWebRTCRealtime }
+
+// RequiresGatewayExecution reports whether the configured policy or extra tools
+// require gateway-managed search execution (requiring ConfigStore in Bifrost).
+func (p *Plugin) RequiresGatewayExecution() bool {
+	return len(p.extraToolSpecs) > 0 || p.initialPolicy.allowsGatewayExecution
+}
+
+// SyntheticToolSpecs returns copies of all registered synthetic tool specs
+// (o2_web_search plus configured extra tools).
+func (p *Plugin) SyntheticToolSpecs() []SyntheticToolSpec {
+	return slices.Clone(p.toolSpecs)
+}
+
+// SyntheticTools returns the gateway-bridge descriptors and JSON schemas for
+// all registered synthetic tools.
+func (p *Plugin) SyntheticTools() []websearchbridge.SyntheticTool {
+	out := make([]websearchbridge.SyntheticTool, 0, len(p.toolSpecs))
+	for _, spec := range p.toolSpecs {
+		out = append(out, websearchbridge.SyntheticTool{
+			Name:        spec.Name,
+			Description: spec.Description,
+			ChatTool:    buildSyntheticChatTool(spec),
+		})
+	}
+	return out
+}
+
+const (
+	jsonFieldType        = "type"
+	jsonFieldDescription = "description"
+	jsonTypeString       = "string"
+)
+
+func buildSyntheticChatTool(spec SyntheticToolSpec) schemas.ChatTool {
+	props := schemas.NewOrderedMapFromPairs(
+		schemas.KV("query", map[string]any{
+			jsonFieldType:        jsonTypeString,
+			jsonFieldDescription: "Search query string.",
+		}),
+		schemas.KV("max_results", map[string]any{
+			jsonFieldType:        "integer",
+			jsonFieldDescription: "Maximum number of search results to return.",
+		}),
+		schemas.KV("domains", map[string]any{
+			jsonFieldType:        "array",
+			jsonFieldDescription: "Optional list of domains to restrict search results to.",
+			"items":              map[string]any{jsonFieldType: jsonTypeString},
+		}),
+		schemas.KV("time_range", map[string]any{
+			jsonFieldType:        jsonTypeString,
+			jsonFieldDescription: "Optional recency filter.",
+			"enum":               []string{"day", "week", "month", "year"},
+		}),
+		schemas.KV("country", map[string]any{
+			jsonFieldType:        jsonTypeString,
+			jsonFieldDescription: "Optional ISO-3166-1 alpha-2 country code.",
+		}),
+	)
+	return schemas.ChatTool{
+		Type: schemas.ChatToolTypeFunction,
+		Function: &schemas.ChatToolFunction{
+			Name:        spec.Name,
+			Description: new(spec.Description),
+			Parameters: &schemas.ToolFunctionParameters{
+				Type:       "object",
+				Properties: props,
+				Required:   []string{"query"},
+			},
+		},
+	}
+}
+
+// IsSyntheticToolName reports whether name is one of this plugin's synthetic tools.
+func (p *Plugin) IsSyntheticToolName(name string) bool {
+	_, ok := p.toolByName[name]
+	return ok
+}
+
+// IsReservedToolName reports whether name collides with any reserved websearch tool name.
+func (p *Plugin) IsReservedToolName(name string) bool {
+	return buildReservedToolNames(p.toolSpecs, p.hasCodeModeMCPClients())[name]
+}
+
+// IsGatewayPolicyRestrictive reports whether the active policy is restrictive on
+// global scope, any llm_provider_modes entry, or any scoped rule.
+func (p *Plugin) IsGatewayPolicyRestrictive() bool {
+	return p.currentPolicy().gatewayRestrictive
+}
+
+// AllowsGatewayExecutionAnyPolicy reports whether any active policy rule or
+// provider override permits gateway-managed search execution.
+func (p *Plugin) AllowsGatewayExecutionAnyPolicy(ctx *schemas.BifrostContext) bool {
+	if len(p.extraToolSpecs) > 0 {
+		return true
+	}
+	return p.policyForContext(ctx).allowsGatewayExecution
+}
+
+// ConsumeDiscovery returns the authorized synthetic tool names for ctx during
+// Bifrost's post-PreLLMHook injected tool discovery window.
+func (p *Plugin) ConsumeDiscovery(ctx *schemas.BifrostContext) []string {
+	d := decisionFromContext(ctx)
+	if d == nil || !d.consumeDiscovery(ctx) {
+		return nil
+	}
+	return slices.Clone(d.authorizedNames)
+}
+
+// Status returns a secret-free runtime summary for /api/o2router/status.
+func (p *Plugin) Status() map[string]any {
+	return p.PolicyStatus(nil)
+}
+
+// PolicyStatus renders status pinned to snap when non-nil.
+func (p *Plugin) PolicyStatus(snap *livepolicy.Snapshot) map[string]any {
+	cp := compiledPolicyFromSnapshot(snap)
+	if cp == nil {
+		cp = p.currentPolicy()
+	}
+	providers := make([]map[string]any, 0, len(p.backends))
+	names := make([]string, 0, len(p.backends))
+	for name := range p.backends {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		b := p.backends[name]
+		providers = append(providers, map[string]any{
+			"name":        b.name,
+			jsonFieldType: b.typ,
+			"vpc_safe":    b.vpcSafe,
+		})
+	}
+	tools := make([]string, 0, len(p.toolSpecs))
+	for _, s := range p.toolSpecs {
+		tools = append(tools, s.Name)
+	}
+	return map[string]any{
+		"enabled":                 true,
+		"mode":                    cp.mode,
+		"airgap_mode":             cp.airgapMode,
+		"vpc_only":                cp.vpcOnly,
+		"allow_webrtc_realtime":   p.cfg.AllowWebRTCRealtime,
+		"per_call_timeout":        p.cfg.PerCallTimeout.String(),
+		"max_concurrent_searches": p.cfg.MaxConcurrentSearches,
+		"providers":               providers,
+		"tools":                   tools,
+		"requests_total":          p.requestsCount.Load(),
+		"denied_total":            p.deniedCount.Load(),
+		"gateway_total":           p.gatewayCount.Load(),
+		"native_total":            p.nativeCount.Load(),
+		"stripped_total":          p.strippedCount.Load(),
+		"abandoned_total":         p.abandonedCount.Load(),
+	}
+}
+
+func (p *Plugin) currentPolicy() *CompiledPolicy {
+	b := p.getBridge()
+	if b == nil {
+		return p.initialPolicy
+	}
+	if cp := compiledPolicyFromSnapshot(b.CurrentPolicySnapshot()); cp != nil {
+		return cp
+	}
+	return p.initialPolicy
+}
+
+func (p *Plugin) policyForContext(ctx *schemas.BifrostContext) *CompiledPolicy {
+	if ctx != nil {
+		if cp := compiledPolicyFromSnapshot(livepolicy.From(ctx)); cp != nil {
+			return cp
+		}
+	}
+	return p.currentPolicy()
+}
+
+func compiledPolicyFromSnapshot(snap *livepolicy.Snapshot) *CompiledPolicy {
+	if snap == nil {
+		return nil
+	}
+	raw, ok := snap.Lookup(livepolicy.SectionKey(SectionName))
+	if !ok {
+		return nil
+	}
+	cp, _ := raw.(*CompiledPolicy)
+	return cp
+}
+
+func (p *Plugin) baseProvider(ctx *schemas.BifrostContext, prov schemas.ModelProvider) schemas.ModelProvider {
+	if b := p.getBridge(); b != nil {
+		if bp := b.BaseProvider(ctx, prov); bp != "" {
+			return bp
+		}
+	}
+	return schemas.ResolveBaseProvider(ctx, prov)
+}
+
+func (p *Plugin) bootAliases(prov schemas.ModelProvider, model string) []string {
+	if b := p.getBridge(); b != nil {
+		return b.BootAliases(prov, model)
+	}
+	return nil
+}
+
+func (p *Plugin) modelCaps(ctx *schemas.BifrostContext, prov schemas.ModelProvider, model string) ModelCapabilities {
+	if b := p.getBridge(); b != nil {
+		return b.ModelCaps(ctx, prov, model)
+	}
+	return ModelCapabilities{}
+}
+
+func (p *Plugin) hasPIIOutputGate() bool {
+	if b := p.getBridge(); b != nil {
+		return b.HasPIIOutputGate()
+	}
+	return false
+}
+
+func (p *Plugin) hasExpectedBodySHA256(ctx *schemas.BifrostContext) bool {
+	if b := p.getBridge(); b != nil {
+		return b.HasExpectedBodySHA256(ctx)
+	}
+	return false
+}
+
+func (p *Plugin) hasCodeModeMCPClients() bool {
+	if b := p.getBridge(); b != nil {
+		return b.HasCodeModeMCPClients()
+	}
+	return false
+}
+
+func (p *Plugin) stampCacheIsolation(ctx *schemas.BifrostContext) {
+	if b := p.getBridge(); b != nil {
+		b.StampCacheIsolation(ctx)
+	}
+}
+
+func (p *Plugin) restoreCacheIsolation(ctx *schemas.BifrostContext) {
+	if b := p.getBridge(); b != nil {
+		b.RestoreCacheIsolation(ctx)
+	}
+}
+
+func (p *Plugin) isCacheIsolated(ctx *schemas.BifrostContext) bool {
+	if b := p.getBridge(); b != nil {
+		return b.IsCacheIsolated(ctx)
+	}
+	return false
+}
+
+// HTTPTransportPreAuthHook is a no-op; edge middleware captures headers before Bifrost auth.
+func (p *Plugin) HTTPTransportPreAuthHook(_ *schemas.BifrostContext, _ *schemas.HTTPRequest) (*schemas.HTTPResponse, error) {
+	return nil, nil
+}
+
+// HTTPTransportPreHook allocates one shared parent-context requestState for HTTP requests.
+func (p *Plugin) HTTPTransportPreHook(ctx *schemas.BifrostContext, _ *schemas.HTTPRequest) (*schemas.HTTPResponse, error) {
+	if ctx == nil {
+		return nil, nil
+	}
+	// Bifrost hides pooled fasthttp.RequestCtx values behind BifrostContext.Value during
+	// transport hooks; read through GetParentCtxWithUserValues just like gateway/policy_pin.go.
+	state := &requestState{edge: websearchctx.EdgeInputFrom(ctx.Root().GetParentCtxWithUserValues())}
+	ctx.SetValue(requestStateKey{}, state)
+	return nil, nil
+}
+
+// HTTPTransportPostHook deactivates any synchronous decision and restores cache overrides.
+func (p *Plugin) HTTPTransportPostHook(ctx *schemas.BifrostContext, _ *schemas.HTTPRequest, _ *schemas.HTTPResponse) error {
+	if ctx == nil {
+		return nil
+	}
+	if isAsync, _ := ctx.Value(schemas.BifrostIsAsyncRequest).(bool); isAsync {
+		return nil
+	}
+	deactivateDecision(ctx)
+	p.restoreCacheIsolation(ctx)
+	return nil
+}
+
+// HTTPTransportResponseHeadersHook stamps low-cardinality search outcome headers.
+func (p *Plugin) HTTPTransportResponseHeadersHook(ctx *schemas.BifrostContext, _ *schemas.HTTPRequest, resp *schemas.HTTPResponseMetadata) error {
+	if ctx == nil || resp == nil {
+		return nil
+	}
+	state, _ := ctx.Value(requestStateKey{}).(*requestState)
+	mode, provider, tool := state.outcome()
+	if mode != "" {
+		resp.SetHeader(websearchctx.HeaderMode, mode)
+	}
+	if provider != "" {
+		resp.SetHeader(websearchctx.HeaderProvider, provider)
+	}
+	if tool != "" {
+		resp.SetHeader(websearchctx.HeaderTool, tool)
+	}
+	return nil
+}
+
+// HTTPTransportStreamChunkHook passes chunks through unchanged.
+func (p *Plugin) HTTPTransportStreamChunkHook(_ *schemas.BifrostContext, _ *schemas.HTTPRequest, chunk *schemas.BifrostStreamChunk) (*schemas.BifrostStreamChunk, error) {
+	return chunk, nil
+}
+
+// PreRequestHook resets per-request decision, prompt, cache-override, and tracker state.
+func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, _ *schemas.BifrostRequest) error {
+	if ctx == nil {
+		return nil
+	}
+	deactivateDecision(ctx)
+	clearSelectedPromptKeys(ctx)
+	p.restoreCacheIsolation(ctx)
+	websearchctx.ResetTracker(ctx)
+	return nil
+}
+
+func clearSelectedPromptKeys(ctx *schemas.BifrostContext) {
+	ctx.ClearValue(schemas.BifrostContextKeySelectedPromptID)
+	ctx.ClearValue(schemas.BifrostContextKeySelectedPromptName)
+	ctx.ClearValue(schemas.BifrostContextKeySelectedPromptVersion)
+}
+
+func deactivateDecision(ctx *schemas.BifrostContext) {
+	if d := decisionFromContext(ctx); d != nil {
+		d.deactivate()
+	}
+}
+
+func decisionFromContext(ctx *schemas.BifrostContext) *attemptDecision {
+	if ctx == nil {
+		return nil
+	}
+	d, _ := ctx.Value(attemptDecisionKey{}).(*attemptDecision)
+	return d
+}
+
+// PreLLMHook evaluates search policy, enforces fail-closed surface guards, and
+// rewrites/normalizes/authorizes native or gateway-managed search.
+func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	if ctx == nil || req == nil || req.ListModelsRequest != nil {
+		return req, nil, nil
+	}
+	p.prepareAttemptState(ctx)
+
+	if req.CountTokensRequest != nil || req.RequestType == schemas.CountTokensRequest {
+		return req, nil, nil
+	}
+
+	cp := p.policyForContext(ctx)
+	provider, model, _ := req.GetRequestFields()
+	baseProvider := p.baseProvider(ctx, provider)
+	eff, edge, jwtSens := p.resolveEffectivePolicy(ctx, cp, provider, baseProvider)
+
+	if sc := p.checkPreScanGates(ctx, req, eff, edge, jwtSens); sc != nil {
+		return req, sc, nil
+	}
+
+	aliases := p.bootAliases(provider, model)
+	rep := scanRequestSurface(ctx, req, scanOptions{
+		eff:           eff,
+		restrictive:   eff.IsRestrictive(),
+		isNova2Target: isNova2BedrockTarget(baseProvider, model, aliases),
+		reservedNames: buildReservedToolNames(p.toolSpecs, p.hasCodeModeMCPClients()),
+		aliases:       aliases,
+		model:         model,
+	})
+	if rep.denied() {
+		return req, p.denyShortCircuit(rep.denyStatus, rep.denyCode, rep.denyMsg), nil
+	}
+	if eff.IdentityUnresolved && (rep.hasSearchSurface || len(p.extraToolSpecs) > 0) {
+		return req, p.denyShortCircuit(http.StatusForbidden, "policy_websearch_identity_required",
+			"Caller identity is required when scoped websearch rules are configured."), nil
+	}
+
+	if req.SafeguardStage() != 0 || compactapi.IsSummaryCall(ctx) {
+		return p.handleSummaryOrSafeguard(ctx, req, baseProvider, eff, rep)
+	}
+
+	return p.dispatchSearchBranch(ctx, req, provider, baseProvider, model, aliases, eff, edge, jwtSens, rep)
+}
+
+func (p *Plugin) prepareAttemptState(ctx *schemas.BifrostContext) {
+	if websearchctx.Tracker(ctx) == nil {
+		websearchctx.ResetTracker(ctx)
+	}
+	deactivateDecision(ctx)
+	clearSelectedPromptKeys(ctx)
+	p.restoreCacheIsolation(ctx)
+	if lc := settle.LifecycleFromContext(ctx); lc != nil {
+		lc.RegisterCleanup(func() {
+			deactivateDecision(ctx)
+			p.restoreCacheIsolation(ctx)
+		})
+	}
+}
+
+func (p *Plugin) resolveEffectivePolicy(
+	ctx *schemas.BifrostContext,
+	cp *CompiledPolicy,
+	provider, baseProvider schemas.ModelProvider,
+) (EffectivePolicy, websearchctx.EdgeInput, string) {
+	target := string(provider)
+	if _, ok := cp.llmProviderModes[strings.ToLower(strings.TrimSpace(target))]; !ok {
+		target = string(baseProvider)
+	}
+	eff := cp.Evaluate(identity.Resolved(ctx), target)
+	edge := edgeInputForContext(ctx)
+	jwtSens, _ := websearchctx.JWTSensitivity(ctx)
+	return eff, edge, jwtSens
+}
+
+func edgeInputForContext(ctx *schemas.BifrostContext) websearchctx.EdgeInput {
+	if state, _ := ctx.Value(requestStateKey{}).(*requestState); state != nil {
+		return state.edge
+	}
+	return websearchctx.EdgeInputFrom(ctx)
+}
+
+func (p *Plugin) checkPreScanGates(
+	ctx *schemas.BifrostContext,
+	req *schemas.BifrostRequest,
+	eff EffectivePolicy,
+	edge websearchctx.EdgeInput,
+	jwtSens string,
+) *schemas.LLMPluginShortCircuit {
+	if eff.IdentityUnresolved && eff.HasAnyRestrictiveRule {
+		return p.denyShortCircuit(http.StatusForbidden, "policy_websearch_identity_required",
+			"Caller identity is required under restrictive scoped websearch rules.")
+	}
+	if _, unknownLabel := CheckSensitivity(eff, jwtSens, edge); unknownLabel {
+		return p.denyShortCircuit(http.StatusForbidden, "policy_websearch_sensitivity_denied",
+			"Unrecognized sensitivity label.")
+	}
+	if eff.IsRestrictive() && isRealtimeRequestType(req.RequestType) {
+		return p.denyShortCircuit(http.StatusForbidden, "policy_websearch_realtime_denied",
+			"Realtime and WebSocket requests are denied under restrictive websearch policy.")
+	}
+	if req.SafeguardStage() == 0 && (eff.IsRestrictive() || eff.SearchDenied()) {
+		if sc := p.checkSafeguardClassifierHeaders(eff, edge); sc != nil {
+			return sc
+		}
+	}
+	_ = ctx
+	return nil
+}
+
+func (p *Plugin) checkSafeguardClassifierHeaders(eff EffectivePolicy, edge websearchctx.EdgeInput) *schemas.LLMPluginShortCircuit {
+	for _, raw := range edge.SafeguardClassifiers {
+		prov, mod := schemas.ParseModelString(strings.TrimSpace(raw), "")
+		if isImplicitSearchModel(raw, eff.AdditionalImplicit) || isImplicitSearchModel(mod, eff.AdditionalImplicit) {
+			return p.denyShortCircuit(http.StatusForbidden, "policy_websearch_denied",
+				"Safeguard classifier cannot target an implicit web search model under restrictive policy.")
+		}
+		for _, alias := range p.bootAliases(prov, mod) {
+			if isImplicitSearchModel(alias, eff.AdditionalImplicit) {
+				return p.denyShortCircuit(http.StatusForbidden, "policy_websearch_denied",
+					"Safeguard classifier alias cannot target an implicit web search model under restrictive policy.")
+			}
+		}
+	}
+	return nil
+}
+
+func (p *Plugin) handleSummaryOrSafeguard(
+	ctx *schemas.BifrostContext,
+	req *schemas.BifrostRequest,
+	baseProvider schemas.ModelProvider,
+	eff EffectivePolicy,
+	rep surfaceReport,
+) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	if eff.SearchDenied() && rep.hasSearchSurface {
+		return req, p.denyShortCircuit(http.StatusForbidden, "policy_websearch_denied",
+			"Web search is denied by policy."), nil
+	}
+	if eff.IsRestrictive() {
+		cloned := cloneBifrostRequest(req)
+		clearRawPassthrough(ctx, cloned, true)
+		p.stampCacheIsolation(ctx)
+		return cloned, nil, nil
+	}
+	if isPerplexityProvider(baseProvider) && eff.SearchDenied() {
+		cloned := cloneBifrostRequest(req)
+		stripSearchSurfaces(cloned, baseProvider, false, false)
+		clearRawPassthrough(ctx, cloned, true)
+		return cloned, nil, nil
+	}
+	return req, nil, nil
+}
+
+func (p *Plugin) dispatchSearchBranch(
+	ctx *schemas.BifrostContext,
+	req *schemas.BifrostRequest,
+	provider, baseProvider schemas.ModelProvider,
+	model string,
+	aliases []string,
+	eff EffectivePolicy,
+	edge websearchctx.EdgeInput,
+	jwtSens string,
+	rep surfaceReport,
+) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	sensDenied, _ := CheckSensitivity(eff, jwtSens, edge)
+	if sensDenied {
+		eff.Denied = true
+		eff.Mode = ModeDeny
+	}
+
+	activeExtras := p.resolveActiveExtraTools(req, eff, edge)
+	if !rep.hasSearchSurface && len(activeExtras) == 0 {
+		return p.handleNoSearchBranch(ctx, req, baseProvider, eff)
+	}
+
+	if eff.SearchDenied() {
+		return p.handleDeniedBranch(ctx, req, baseProvider, eff, rep, sensDenied)
+	}
+
+	return p.handleAllowedBranch(ctx, req, provider, baseProvider, model, aliases, eff, edge, jwtSens, rep, activeExtras)
+}
+
+func (p *Plugin) handleNoSearchBranch(
+	ctx *schemas.BifrostContext,
+	req *schemas.BifrostRequest,
+	baseProvider schemas.ModelProvider,
+	eff EffectivePolicy,
+) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	out := req
+	if eff.IsRestrictive() {
+		out = cloneBifrostRequest(req)
+		if isPerplexityProvider(baseProvider) && out.ChatRequest != nil {
+			stripChatSearch(out.ChatRequest, baseProvider, false)
+		}
+		clearRawPassthrough(ctx, out, true)
+		p.stampCacheIsolation(ctx)
+		return out, nil, nil
+	}
+	if hasPromptHeaderOrSelection(ctx) {
+		p.stampCacheIsolation(ctx)
+	}
+	return out, nil, nil
+}
+
+func hasPromptHeaderOrSelection(ctx *schemas.BifrostContext) bool {
+	if ctx == nil {
+		return false
+	}
+	if id, _ := ctx.Value(schemas.BifrostContextKeySelectedPromptID).(string); id != "" {
+		return true
+	}
+	if extra, _ := ctx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string); len(extra) > 0 {
+		for k := range extra {
+			if strings.EqualFold(k, "x-bf-prompt-id") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (p *Plugin) handleDeniedBranch(
+	ctx *schemas.BifrostContext,
+	req *schemas.BifrostRequest,
+	baseProvider schemas.ModelProvider,
+	eff EffectivePolicy,
+	rep surfaceReport,
+	sensDenied bool,
+) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	unstrippable := rep.forcedSearch || rep.hasNova2History || (rep.hasImplicitModelSearch && !rep.hasColonOnline)
+	if eff.OnDenied != OnDeniedStrip || unstrippable {
+		code := "policy_websearch_denied"
+		msg := "Web search is denied by policy."
+		if sensDenied {
+			code = "policy_websearch_sensitivity_denied"
+			msg = "Web search is denied because request sensitivity exceeds max_sensitivity."
+		}
+		return req, p.denyShortCircuit(http.StatusForbidden, code, msg), nil
+	}
+
+	cloned := cloneBifrostRequest(req)
+	stripSearchSurfaces(cloned, baseProvider, false, true)
+	clearRawPassthrough(ctx, cloned, true)
+	websearchctx.SuppressShadow(ctx)
+	p.stampCacheIsolation(ctx)
+	p.recordRequestOutcome(ctx, "stripped", "", "")
+	return cloned, nil, nil
+}
+
+func (p *Plugin) handleAllowedBranch(
+	ctx *schemas.BifrostContext,
+	req *schemas.BifrostRequest,
+	provider, baseProvider schemas.ModelProvider,
+	model string,
+	aliases []string,
+	eff EffectivePolicy,
+	edge websearchctx.EdgeInput,
+	jwtSens string,
+	rep surfaceReport,
+	activeExtras []SyntheticToolSpec,
+) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	websearchctx.SuppressShadow(ctx)
+
+	mode, overrideChain, sc := p.applyClientOverrides(eff, edge)
+	if sc != nil {
+		return req, sc, nil
+	}
+
+	useNative, useGateway, sc := p.chooseExecutionMode(req, baseProvider, model, aliases, eff, mode, overrideChain, edge, rep)
+	if sc != nil {
+		return req, sc, nil
+	}
+
+	if useGateway && rep.hasImplicitModelSearch && !rep.hasColonOnline && !isPerplexityProvider(baseProvider) {
+		return req, p.denyShortCircuit(http.StatusForbidden, "policy_websearch_denied",
+			"Implicit web search model cannot be remapped to gateway search."), nil
+	}
+	if rep.ambiguousWebSearchChoice && useGateway {
+		return req, p.denyShortCircuit(http.StatusBadRequest, "policy_websearch_ambiguous_tool_choice",
+			"Ambiguous tool_choice \"web_search\" when both hosted web_search and client function \"web_search\" are declared."), nil
+	}
+	if ok, reason := validateForcedChoice(ctx, baseProvider, req, model, rep, p.modelCaps(ctx, provider, model), useGateway); !ok {
+		return req, p.denyShortCircuit(http.StatusBadRequest, "policy_websearch_forced_choice_unsupported", reason), nil
+	}
+
+	authSpecs := buildAuthorizedTools(p.toolSpecs[0], useGateway, activeExtras)
+	if len(authSpecs) > 0 {
+		return p.activateGatewayTools(ctx, req, baseProvider, eff, edge, jwtSens, overrideChain, rep, useNative, useGateway, authSpecs)
+	}
+	return p.activatePureNative(ctx, req, baseProvider, eff)
+}
+
+func (p *Plugin) applyClientOverrides(eff EffectivePolicy, edge websearchctx.EdgeInput) (string, []string, *schemas.LLMPluginShortCircuit) {
+	mode := eff.Mode
+	var overrideChain []string
+	if !eff.AllowClientOverride {
+		return mode, nil, nil
+	}
+	if requestedMode := strings.ToLower(strings.TrimSpace(edge.Mode)); requestedMode != "" {
+		if err := validateMode(requestedMode); err != nil {
+			return "", nil, p.denyShortCircuit(http.StatusBadRequest, "policy_websearch_invalid_override", err.Error())
+		}
+		if modeStrictness(requestedMode) >= modeStrictness(mode) {
+			mode = requestedMode
+		}
+	}
+	if requestedProv := strings.TrimSpace(edge.Provider); requestedProv != "" {
+		if !slices.Contains(eff.Chain, requestedProv) {
+			return "", nil, p.denyShortCircuit(http.StatusForbidden, "policy_websearch_provider_denied",
+				fmt.Sprintf("Requested search provider %q is not allowed by policy.", requestedProv))
+		}
+		overrideChain = []string{requestedProv}
+	}
+	return mode, overrideChain, nil
+}
+
+func (p *Plugin) chooseExecutionMode(
+	req *schemas.BifrostRequest,
+	baseProvider schemas.ModelProvider,
+	model string,
+	aliases []string,
+	eff EffectivePolicy,
+	mode string,
+	overrideChain []string,
+	edge websearchctx.EdgeInput,
+	rep surfaceReport,
+) (useNative, useGateway bool, sc *schemas.LLMPluginShortCircuit) {
+	if !rep.hasSearchSurface {
+		return false, false, nil
+	}
+	clientOff := strings.EqualFold(strings.TrimSpace(edge.WebSearch), "off")
+	eligibleGateway := !clientOff && p.hasEligibleGatewayBackend(eff, overrideChain)
+	if eff.VPCOnly {
+		if !eligibleGateway {
+			return false, false, p.denyShortCircuit(http.StatusForbidden, "policy_websearch_vpc_backend_unavailable",
+				"No VPC-safe gateway search backend is available under vpc_only policy.")
+		}
+		return false, true, nil
+	}
+	return p.chooseNonVPCMode(req.ResponsesRequest != nil, baseProvider, model, aliases, eff, mode, eligibleGateway)
+}
+
+func (p *Plugin) chooseNonVPCMode(
+	isResponses bool,
+	baseProvider schemas.ModelProvider,
+	model string,
+	aliases []string,
+	eff EffectivePolicy,
+	mode string,
+	eligibleGateway bool,
+) (useNative, useGateway bool, sc *schemas.LLMPluginShortCircuit) {
+	caps := resolveNativeCapabilities(baseProvider, isResponses, model)
+	aliasesOK := aliasesPreserveNative(baseProvider, isResponses, aliases, eff)
+	filtersOK := nativeSupportsExplicitFilters(caps, eff)
+
+	switch mode {
+	case ModeGatewayOnly:
+		if !eligibleGateway {
+			return false, false, p.denyShortCircuit(http.StatusForbidden, "policy_websearch_denied",
+				"Gateway-only search mode requires an available gateway search backend.")
+		}
+		return false, true, nil
+	case ModeNativeOnly:
+		return p.chooseNativeOnlyMode(caps.supported && aliasesOK, filtersOK)
+	default: // ModeNativeWithFallback
+		if caps.supported && aliasesOK && filtersOK {
+			return true, false, nil
+		}
+		if !eligibleGateway {
+			return false, false, p.denyShortCircuit(http.StatusForbidden, "policy_websearch_denied",
+				"Native search is unavailable or cannot enforce policy filters and no gateway backend is enabled.")
+		}
+		return false, true, nil
+	}
+}
+
+func (p *Plugin) chooseNativeOnlyMode(nativeOK, filtersOK bool) (bool, bool, *schemas.LLMPluginShortCircuit) {
+	if !nativeOK {
+		return false, false, p.denyShortCircuit(http.StatusForbidden, "policy_websearch_native_unavailable",
+			"Native web search is not supported by the target provider/model.")
+	}
+	if !filtersOK {
+		return false, false, p.denyShortCircuit(http.StatusForbidden, "policy_websearch_filter_unsupported",
+			"Target provider cannot enforce all configured websearch policy filters natively.")
+	}
+	return true, false, nil
+}
+
+func aliasesPreserveNative(baseProvider schemas.ModelProvider, isResponses bool, aliases []string, eff EffectivePolicy) bool {
+	for _, alias := range aliases {
+		caps := resolveNativeCapabilities(baseProvider, isResponses, alias)
+		if !nativeSupportsExplicitFilters(caps, eff) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *Plugin) resolveActiveExtraTools(req *schemas.BifrostRequest, eff EffectivePolicy, edge websearchctx.EdgeInput) []SyntheticToolSpec {
+	if len(p.extraToolSpecs) == 0 || eff.SearchDenied() || eff.Mode == ModeNativeOnly {
+		return nil
+	}
+	if req.ChatRequest == nil && req.ResponsesRequest == nil {
+		return nil
+	}
+	if strings.EqualFold(strings.TrimSpace(edge.WebSearch), "off") {
+		return nil
+	}
+	var out []SyntheticToolSpec
+	for _, spec := range p.extraToolSpecs {
+		chain := spec.Chain
+		if len(chain) == 0 {
+			chain = eff.Chain
+		}
+		if len(p.filterEligibleBackends(chain, eff.VPCOnly)) > 0 {
+			out = append(out, spec)
+		}
+	}
+	return out
+}
+
+func (p *Plugin) hasEligibleGatewayBackend(eff EffectivePolicy, overrideChain []string) bool {
+	chain := eff.Chain
+	if len(overrideChain) > 0 {
+		chain = overrideChain
+	}
+	return len(p.filterEligibleBackends(chain, eff.VPCOnly)) > 0
+}
+
+func (p *Plugin) filterEligibleBackends(chain []string, vpcOnly bool) []registeredBackend {
+	out := make([]registeredBackend, 0, len(chain))
+	for _, name := range chain {
+		b, ok := p.backends[name]
+		if !ok {
+			continue
+		}
+		if vpcOnly && !b.vpcSafe {
+			continue
+		}
+		out = append(out, b)
+	}
+	return out
+}
+
+func buildAuthorizedTools(canonical SyntheticToolSpec, useGateway bool, extras []SyntheticToolSpec) []SyntheticToolSpec {
+	out := make([]SyntheticToolSpec, 0, 1+len(extras))
+	if useGateway {
+		out = append(out, canonical)
+	}
+	out = append(out, extras...)
+	return out
+}
+
+func (p *Plugin) activateGatewayTools(
+	ctx *schemas.BifrostContext,
+	req *schemas.BifrostRequest,
+	baseProvider schemas.ModelProvider,
+	eff EffectivePolicy,
+	edge websearchctx.EdgeInput,
+	jwtSens string,
+	overrideChain []string,
+	rep surfaceReport,
+	useNative, useGateway bool,
+	authSpecs []SyntheticToolSpec,
+) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	if sc := p.checkGatewayGuards(ctx, req); sc != nil {
+		return req, sc, nil
+	}
+
+	cloned := cloneBifrostRequest(req)
+	if useGateway {
+		stripSearchSurfaces(cloned, baseProvider, rep.hasNova2History, false)
+		remapSearchToolChoice(cloned, rep.hasClientWebSearchFunc)
+	} else if useNative {
+		if _, denyAll := applyNativeFilters(cloned, baseProvider, eff); denyAll {
+			return req, p.denyShortCircuit(http.StatusForbidden, "policy_websearch_denied",
+				"Intersecting request allowed_domains with policy allowed_domains produced an empty set."), nil
+		}
+	}
+	clearRawPassthrough(ctx, cloned, true)
+	p.stampCacheIsolation(ctx)
+
+	decision := p.newAttemptDecision(ctx, string(baseProvider), eff, edge, jwtSens, overrideChain, authSpecs)
+	ctx.SetValue(attemptDecisionKey{}, decision)
+
+	modeLabel := "gateway"
+	if useNative && !useGateway {
+		modeLabel = "native"
+	}
+	p.recordRequestOutcome(ctx, modeLabel, "", "")
+	return cloned, nil, nil
+}
+
+func (p *Plugin) checkGatewayGuards(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) *schemas.LLMPluginShortCircuit {
+	if hasUnsupportedChatGatewayParam(req.ChatRequest) {
+		return p.denyShortCircuit(http.StatusBadRequest, "policy_websearch_unsupported_param",
+			"Gateway web search does not support Chat completions with n > 1.")
+	}
+	if hasUnsupportedResponsesGatewayParam(req.ResponsesRequest) {
+		return p.denyShortCircuit(http.StatusBadRequest, "policy_websearch_unsupported_param",
+			"Gateway web search does not support previous_response_id, conversation, or background Responses requests.")
+	}
+	if p.hasExpectedBodySHA256(ctx) {
+		return p.denyShortCircuit(http.StatusBadRequest, "policy_websearch_unsupported_param",
+			"Gateway web search cannot be combined with provider_relay expected_body_sha256 pinning.")
+	}
+	if req.RequestType == schemas.ResponsesStreamRequest && p.hasPIIOutputGate() {
+		return p.denyShortCircuit(http.StatusBadRequest, "policy_websearch_responses_stream_pii_unsupported",
+			"Gateway web search on streaming Responses requests is not supported while PII output redaction is enabled.")
+	}
+	return nil
+}
+
+func hasUnsupportedChatGatewayParam(cr *schemas.BifrostChatRequest) bool {
+	return cr != nil && cr.Params != nil && cr.Params.N != nil && *cr.Params.N > 1
+}
+
+func hasUnsupportedResponsesGatewayParam(rr *schemas.BifrostResponsesRequest) bool {
+	if rr == nil || rr.Params == nil {
+		return false
+	}
+	rp := rr.Params
+	return (rp.PreviousResponseID != nil && strings.TrimSpace(*rp.PreviousResponseID) != "") ||
+		rp.Conversation != nil ||
+		(rp.Background != nil && *rp.Background) ||
+		rp.BackgroundOptions != nil
+}
+
+func (p *Plugin) newAttemptDecision(
+	ctx *schemas.BifrostContext,
+	targetProvider string,
+	eff EffectivePolicy,
+	edge websearchctx.EdgeInput,
+	jwtSens string,
+	overrideChain []string,
+	authSpecs []SyntheticToolSpec,
+) *attemptDecision {
+	authMap := make(map[string]SyntheticToolSpec, len(authSpecs))
+	authNames := make([]string, 0, len(authSpecs))
+	for _, s := range authSpecs {
+		authMap[s.Name] = s
+		authNames = append(authNames, s.Name)
+	}
+	var rootCanceled func() bool
+	if isAsync, _ := ctx.Value(schemas.BifrostIsAsyncRequest).(bool); !isAsync {
+		root := ctx.Root()
+		rootCanceled = func() bool { return root.Err() != nil }
+	}
+	d := &attemptDecision{
+		fallbackIdx:       currentFallbackIdx(ctx),
+		rootCanceled:      rootCanceled,
+		syntheticRowCount: len(p.toolSpecs),
+		authorizedTools:   authMap,
+		authorizedNames:   authNames,
+		pinnedPolicy:      eff,
+		targetProvider:    targetProvider,
+		jwtSensitivity:    jwtSens,
+		edgeInput:         edge,
+		overrideChain:     slices.Clone(overrideChain),
+	}
+	d.active.Store(true)
+	return d
+}
+
+func (p *Plugin) activatePureNative(
+	ctx *schemas.BifrostContext,
+	req *schemas.BifrostRequest,
+	baseProvider schemas.ModelProvider,
+	eff EffectivePolicy,
+) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	cloned := cloneBifrostRequest(req)
+	modified, denyAll := applyNativeFilters(cloned, baseProvider, eff)
+	if denyAll {
+		return req, p.denyShortCircuit(http.StatusForbidden, "policy_websearch_denied",
+			"Intersecting request allowed_domains with policy allowed_domains produced an empty set."), nil
+	}
+	out := req
+	if modified || eff.IsRestrictive() {
+		out = cloned
+		clearRawPassthrough(ctx, out, true)
+	}
+	p.stampCacheIsolation(ctx)
+	p.recordRequestOutcome(ctx, "native", string(baseProvider), "")
+	return out, nil, nil
+}
+
+// PostLLMHook observes pre-PII accounting, updates commit/deferral state, cleans
+// up decision and cache isolation on terminal completion, and prevents post-search fallback.
+func (p *Plugin) PostLLMHook(
+	ctx *schemas.BifrostContext,
+	resp *schemas.BifrostResponse,
+	bifrostErr *schemas.BifrostError,
+) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	settle.ObservePrePII(ctx, resp, bifrostErr)
+
+	lc := settle.LifecycleFromContext(ctx)
+	d := decisionFromContext(ctx)
+	if lc != nil && lc.IsStream() && bifrostErr == nil && !bifrost.IsFinalChunk(ctx) {
+		if d != nil && settle.HasOutput(resp) {
+			d.committed.Store(true)
+		}
+		return resp, bifrostErr, nil
+	}
+
+	committed := (lc != nil && lc.IsStreamCommitted()) || (d != nil && d.committed.Load())
+	if !shouldDeferAttemptCleanup(ctx, committed, resp, bifrostErr) {
+		deactivateDecision(ctx)
+		p.restoreCacheIsolation(ctx)
+	}
+	return resp, blockPostSearchFallback(ctx, bifrostErr), nil
+}
+
+func shouldDeferAttemptCleanup(
+	ctx *schemas.BifrostContext,
+	committed bool,
+	resp *schemas.BifrostResponse,
+	bifrostErr *schemas.BifrostError,
+) bool {
+	return settle.ShouldDeferStreamStartupError(ctx, committed, bifrostErr) ||
+		settle.ShouldDeferStreamStartupSuccess(ctx, resp, bifrostErr)
+}
+
+func blockPostSearchFallback(ctx *schemas.BifrostContext, bifrostErr *schemas.BifrostError) *schemas.BifrostError {
+	if bifrostErr == nil || !websearchctx.Executed(ctx) {
+		return bifrostErr
+	}
+	if bifrostErr.AllowFallbacks != nil && !*bifrostErr.AllowFallbacks {
+		return bifrostErr
+	}
+	cp := *bifrostErr
+	cp.AllowFallbacks = new(false)
+	return &cp
+}
+
+// InspectCacheGuard runs at Builtin 6 (after prompts/governance/routing, before
+// semanticcache) to stamp cache isolation if a post--190 builtin introduced search
+// or prompt state or resolved a restrictive policy.
+func (p *Plugin) InspectCacheGuard(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) {
+	if ctx == nil || req == nil || req.ListModelsRequest != nil || p.isCacheIsolated(ctx) {
+		return
+	}
+	if id, _ := ctx.Value(schemas.BifrostContextKeySelectedPromptID).(string); id != "" {
+		p.stampCacheIsolation(ctx)
+		return
+	}
+	if ver, _ := ctx.Value(schemas.BifrostContextKeySelectedPromptVersion).(string); ver != "" {
+		p.stampCacheIsolation(ctx)
+		return
+	}
+	cp := p.policyForContext(ctx)
+	provider, model, _ := req.GetRequestFields()
+	baseProvider := p.baseProvider(ctx, provider)
+	eff, _, _ := p.resolveEffectivePolicy(ctx, cp, provider, baseProvider)
+	if eff.IsRestrictive() {
+		p.stampCacheIsolation(ctx)
+		return
+	}
+	aliases := p.bootAliases(provider, model)
+	rep := scanRequestSurface(ctx, req, scanOptions{
+		eff:           eff,
+		restrictive:   false,
+		isNova2Target: isNova2BedrockTarget(baseProvider, model, aliases),
+		reservedNames: buildReservedToolNames(p.toolSpecs, p.hasCodeModeMCPClients()),
+		aliases:       aliases,
+		model:         model,
+	})
+	if rep.hasSearchSurface {
+		p.stampCacheIsolation(ctx)
+	}
+}
+
+// VerifyPostBuiltin runs at PostBuiltin -520 (after all Builtin plugins) and
+// short-circuits any policy violation introduced after -190.
+func (p *Plugin) VerifyPostBuiltin(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) *schemas.LLMPluginShortCircuit {
+	if shouldSkipPostBuiltinCheck(ctx, req) {
+		return nil
+	}
+	cp := p.policyForContext(ctx)
+	provider, model, _ := req.GetRequestFields()
+	baseProvider := p.baseProvider(ctx, provider)
+	eff, edge, jwtSens := p.resolveEffectivePolicy(ctx, cp, provider, baseProvider)
+
+	if sc := p.checkPreScanGates(ctx, req, eff, edge, jwtSens); sc != nil {
+		return sc
+	}
+	sensDenied, _ := CheckSensitivity(eff, jwtSens, edge)
+	if sensDenied {
+		eff.Denied = true
+		eff.Mode = ModeDeny
+	}
+	return p.verifyPostBuiltinSurface(ctx, req, provider, baseProvider, model, eff, sensDenied)
+}
+
+func shouldSkipPostBuiltinCheck(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) bool {
+	return ctx == nil || req == nil || req.ListModelsRequest != nil ||
+		req.CountTokensRequest != nil || req.RequestType == schemas.CountTokensRequest
+}
+
+func (p *Plugin) verifyPostBuiltinSurface(
+	ctx *schemas.BifrostContext,
+	req *schemas.BifrostRequest,
+	provider, baseProvider schemas.ModelProvider,
+	model string,
+	eff EffectivePolicy,
+	sensDenied bool,
+) *schemas.LLMPluginShortCircuit {
+	aliases := p.bootAliases(provider, model)
+	rep := scanRequestSurface(ctx, req, scanOptions{
+		eff:           eff,
+		restrictive:   eff.IsRestrictive(),
+		isNova2Target: isNova2BedrockTarget(baseProvider, model, aliases),
+		reservedNames: buildReservedToolNames(p.toolSpecs, p.hasCodeModeMCPClients()),
+		aliases:       aliases,
+		model:         model,
+	})
+	if rep.denied() {
+		return p.denyShortCircuit(rep.denyStatus, rep.denyCode, rep.denyMsg)
+	}
+	if eff.IdentityUnresolved && (rep.hasSearchSurface || len(p.extraToolSpecs) > 0) {
+		return p.denyShortCircuit(http.StatusForbidden, "policy_websearch_identity_required",
+			"Caller identity is required when scoped websearch rules are configured.")
+	}
+	if eff.SearchDenied() && rep.hasSearchSurface {
+		code := "policy_websearch_denied"
+		if sensDenied {
+			code = "policy_websearch_sensitivity_denied"
+		}
+		return p.denyShortCircuit(http.StatusForbidden, code, "Web search is denied by policy.")
+	}
+	if (eff.VPCOnly || eff.Mode == ModeGatewayOnly) && rep.hasNativeToolSearch {
+		return p.denyShortCircuit(http.StatusForbidden, "policy_websearch_denied",
+			"Native web search is denied under gateway_only or vpc_only policy.")
+	}
+	if d := decisionFromContext(ctx); d != nil && d.active.Load() {
+		return p.checkGatewayGuards(ctx, req)
+	}
+	return nil
+}
+
+func (p *Plugin) denyShortCircuit(status int, code, msg string) *schemas.LLMPluginShortCircuit {
+	p.deniedCount.Add(1)
+	p.addRequestMetric("denied", code)
+	return &schemas.LLMPluginShortCircuit{
+		Error: &schemas.BifrostError{
+			IsBifrostError: true,
+			StatusCode:     new(status),
+			AllowFallbacks: new(false),
+			Error: &schemas.ErrorField{
+				Type:    new(code),
+				Code:    new(code),
+				Message: msg,
+			},
+		},
+	}
+}
+
+func (p *Plugin) recordRequestOutcome(ctx *schemas.BifrostContext, mode, provider, tool string) {
+	p.requestsCount.Add(1)
+	switch mode {
+	case "gateway":
+		p.gatewayCount.Add(1)
+	case "native":
+		p.nativeCount.Add(1)
+	case "stripped":
+		p.strippedCount.Add(1)
+	}
+	p.addRequestMetric(mode, "allowed")
+	if state, _ := ctx.Value(requestStateKey{}).(*requestState); state != nil {
+		state.setOutcome(mode, provider, tool)
+	}
+}
+
+func (p *Plugin) addRequestMetric(mode, outcome string) {
+	if p.metrics.requestsTotal != nil {
+		p.metrics.requestsTotal.Add(context.Background(), 1,
+			metric.WithAttributes(
+				attribute.String("mode", mode),
+				attribute.String("outcome", outcome),
+			))
+	}
+}

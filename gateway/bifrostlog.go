@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -23,6 +24,32 @@ import (
 type bifrostLogger struct {
 	log   atomic.Pointer[slog.Logger]
 	level atomic.Int64
+
+	wsToolsMu                sync.RWMutex
+	suppressedWebSearchTools map[string]bool
+}
+
+func (l *bifrostLogger) addSuppressedWebSearchTools(names []string) {
+	if len(names) == 0 {
+		return
+	}
+	l.wsToolsMu.Lock()
+	if l.suppressedWebSearchTools == nil {
+		l.suppressedWebSearchTools = make(map[string]bool, len(names))
+	}
+	for _, name := range names {
+		if name != "" {
+			l.suppressedWebSearchTools[name] = true
+		}
+	}
+	l.wsToolsMu.Unlock()
+}
+
+func (l *bifrostLogger) isSuppressedWebSearchTool(name string) bool {
+	l.wsToolsMu.RLock()
+	ok := l.suppressedWebSearchTools[name]
+	l.wsToolsMu.RUnlock()
+	return ok
 }
 
 func newBifrostLogger(l *slog.Logger, lv slog.Level) *bifrostLogger {
@@ -83,7 +110,13 @@ var accessFieldMap = map[string]string{
 	"request_id":         "request_id",
 }
 
+const injectedToolUnavailableTemplate = "injected tool %s (%s/%s) unavailable, sending request without it: %v"
+
 func (l *bifrostLogger) logf(level slog.Level, msg string, args []any) {
+	if level == slog.LevelWarn && msg == injectedToolUnavailableTemplate && len(args) >= 3 &&
+		fmt.Sprint(args[1]) == mcp.BifrostMCPClientKey && l.isSuppressedWebSearchTool(fmt.Sprint(args[2])) {
+		return
+	}
 	ctx := context.Background()
 	sl := l.current()
 	if !sl.Enabled(ctx, level) {

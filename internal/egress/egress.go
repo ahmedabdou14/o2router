@@ -70,7 +70,14 @@ type Options struct {
 	// AllowPrivate permits loopback, RFC1918, ULA, and CGNAT addresses.
 	// Link-local, metadata, multicast, and unspecified addresses stay blocked.
 	AllowPrivate bool
-	AllowedHosts []string
+	// RequirePrivate restricts dials strictly to RFC1918 IPv4 and RFC4193 IPv6 ULA
+	// addresses (plus loopback when AllowLoopback is true). Public, CGNAT,
+	// link-local, metadata, multicast, and unspecified addresses are blocked, and
+	// ProxyURL is refused.
+	RequirePrivate bool
+	// AllowLoopback permits 127.0.0.0/8 and ::1 (including under RequirePrivate).
+	AllowLoopback bool
+	AllowedHosts  []string
 	// AllowCIDRs unlocks addresses that would otherwise be blocked.
 	AllowCIDRs []string
 	// DenyCIDRs blocks addresses even when AllowCIDRs or AllowPrivate allow them.
@@ -150,6 +157,9 @@ func NewClient(opts Options) (*http.Client, error) {
 	if opts.MaxRedirects != 0 {
 		return nil, errors.New("egress: redirects are not followed")
 	}
+	if opts.RequirePrivate && strings.TrimSpace(opts.ProxyURL) != "" {
+		return nil, errors.New("egress: proxy_url is not allowed when require_private is enabled")
+	}
 	tr, err := NewTransport(opts)
 	if err != nil {
 		return nil, err
@@ -174,6 +184,9 @@ func NewClient(opts Options) (*http.Client, error) {
 func NewTransport(opts Options) (*http.Transport, error) {
 	if opts.MaxRedirects != 0 {
 		return nil, errors.New("egress: redirects are not followed")
+	}
+	if opts.RequirePrivate && strings.TrimSpace(opts.ProxyURL) != "" {
+		return nil, errors.New("egress: proxy_url is not allowed when require_private is enabled")
 	}
 	roots, err := rootsFrom(opts)
 	if err != nil {

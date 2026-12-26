@@ -20,6 +20,7 @@ import (
 	"github.com/ahmedabdou14/o2router/plugins/routing"
 	"github.com/ahmedabdou14/o2router/plugins/scrub"
 	"github.com/ahmedabdou14/o2router/plugins/usage"
+	"github.com/ahmedabdou14/o2router/plugins/websearch"
 )
 
 type (
@@ -37,6 +38,12 @@ func New(ctx context.Context, opts ...Option) (*Gateway, error) {
 // WithPlugin registers a compiled Bifrost plugin at its declared hook position.
 func WithPlugin(p schemas.BasePlugin, placement schemas.PluginPlacement, order int) Option {
 	return gateway.WithPlugin(p, placement, order)
+}
+
+// WithFactory overrides or registers a declarative plugin factory matched by
+// f.Name before o2router.yaml plugin sections are loaded.
+func WithFactory(f plugin.Factory) Option {
+	return gateway.WithFactory(f)
 }
 
 // WithEgress sets the outbound HTTP policy for the gateway and its plugins. It
@@ -62,6 +69,7 @@ func Factories() []plugin.Factory {
 		apikeys.Factory(),
 		routing.Factory(),
 		pii.Factory(),
+		websearch.Factory(),
 		compaction.Factory(),
 		limits.Factory(),
 		cachesalt.Factory(),

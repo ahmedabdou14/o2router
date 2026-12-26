@@ -14,6 +14,8 @@ import (
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
+
+	"github.com/ahmedabdou14/o2router/internal/websearchctx"
 )
 
 // Grace is how long an abandoned stream waits for Bifrost's cancellation
@@ -77,19 +79,39 @@ type Fallbacks struct {
 // Observe records the fallbacks of one attempt's request. Call it on every
 // PreLLMHook.
 func (f *Fallbacks) Observe(req *schemas.BifrostRequest) {
+	if req == nil {
+		f.ObserveList(nil)
+		return
+	}
 	_, _, fallbacks := req.GetRequestFields()
+	f.ObserveList(fallbacks)
+}
+
+// ObserveList records an explicit fallback slice.
+func (f *Fallbacks) ObserveList(fallbacks []schemas.Fallback) {
 	f.n.Store(int32(min(len(fallbacks), math.MaxInt32)))
 	f.inferred.Store(len(fallbacks) > 0 && fallbacks[0].Inferred)
+}
+
+// Total returns the number of fallbacks observed on the latest attempt.
+func (f *Fallbacks) Total() int {
+	return int(f.n.Load())
 }
 
 // Continue reports whether Bifrost will run another attempt after err, so the
 // request must stay open. committed is whether the stream already sent the
 // client output, after which nothing falls back.
 func (f *Fallbacks) Continue(ctx *schemas.BifrostContext, committed bool, err *schemas.BifrostError) bool {
-	if committed || ctx.Err() != nil || Cancelled(err) {
+	if err == nil {
 		return false
 	}
-	if err.AllowFallbacks != nil && !*err.AllowFallbacks {
+	return f.ContinueSnap(ctx, committed, AccountingSnapshot{Err: err})
+}
+
+// ContinueSnap reports whether Bifrost will run another attempt after snap,
+// consulting pre-computed cancellation and failure-class fields when present.
+func (f *Fallbacks) ContinueSnap(ctx *schemas.BifrostContext, committed bool, snap AccountingSnapshot) bool {
+	if !canContinueFallback(ctx, committed, snap) {
 		return false
 	}
 	// Bifrost sets the fallback index on every attempt, 0 for the primary, so
@@ -100,13 +122,36 @@ func (f *Fallbacks) Continue(ctx *schemas.BifrostContext, committed bool, err *s
 	if idx >= int(f.n.Load()) {
 		return false
 	}
-	// Mirrors Bifrost's shouldTryFallbacks: fallbacks it inferred itself are
-	// not tried when the primary refused the request.
-	if idx == 0 && f.inferred.Load() && (err.Type == nil || *err.Type != schemas.NoKeySupportsModel) &&
-		bifrost.ClassifyFailure(err) == schemas.FailureClassCallerFault {
+	return !f.isInferredCallerFault(idx, snap)
+}
+
+func canContinueFallback(ctx *schemas.BifrostContext, committed bool, snap AccountingSnapshot) bool {
+	if ctx == nil || snap.Err == nil {
 		return false
 	}
-	return true
+	if committed || ctx.Err() != nil || snap.ErrCancelled || Cancelled(snap.Err) || websearchctx.Executed(ctx) {
+		return false
+	}
+	if lc := LifecycleFromContext(ctx); lc != nil && lc.StreamHandedOff() {
+		return false
+	}
+	return snap.Err.AllowFallbacks == nil || *snap.Err.AllowFallbacks
+}
+
+func (f *Fallbacks) isInferredCallerFault(idx int, snap AccountingSnapshot) bool {
+	// Mirrors Bifrost's shouldTryFallbacks: fallbacks it inferred itself are
+	// not tried when the primary refused the request.
+	if idx != 0 || !f.inferred.Load() {
+		return false
+	}
+	if snap.Err.Type != nil && *snap.Err.Type == schemas.NoKeySupportsModel {
+		return false
+	}
+	fc := snap.ErrFailureClass
+	if fc == "" {
+		fc = bifrost.ClassifyFailure(snap.Err)
+	}
+	return fc == schemas.FailureClassCallerFault
 }
 
 // Cancelled reports whether err is Bifrost's client cancellation.

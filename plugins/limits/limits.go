@@ -124,36 +124,51 @@ type trackedRequest struct {
 	transport     *trackedRequest
 	// attemptActive is true only while a single synchronous PreLLMHook->upstream->PostLLMHook
 	// attempt (or pre-stream attempt before the first chunk) is executing.
-	attemptActive atomic.Bool
-	committed     atomic.Bool
-	overdueLogged atomic.Bool
-	fallbacks     settle.Fallbacks
+	attemptActive          atomic.Bool
+	committed              atomic.Bool
+	sawOutputBeforeHandoff atomic.Bool
+	overdueLogged          atomic.Bool
+	observedAttemptSeq     atomic.Uint64
+	lifecycle              atomic.Pointer[settle.Lifecycle]
+	fallbacks              settle.Fallbacks
 
-	// billedTokens and billedCost accumulate what failed attempts billed, so
-	// the request settles them whichever path ends it.
-	billedMu     sync.Mutex
-	billedTokens int
-	billedCost   int64
+	// billedMu guards accumulated intermediate charges, pending deferred startup
+	// charges, deduplication sequences, and terminal state claims.
+	billedMu              sync.Mutex
+	billedTokens          int
+	billedCost            int64
+	foldedAttemptSeq      uint64
+	chunkAttemptSeq       uint64
+	chunkSeq              uint64
+	pendingErrAttemptSeq  uint64
+	pendingErrTokens      int
+	pendingErrCost        int64
+	pendingRespAttemptSeq uint64
+	pendingRespTokens     int
+	pendingRespCost       int64
 
-	abandon    settle.Abandon
-	reported   settle.Reported
-	streamRoot *schemas.BifrostContext
-	streamDone chan struct{}
+	abandon  settle.Abandon
+	reported settle.Reported
+	root     *schemas.BifrostContext
+	done     chan struct{}
 }
 
-func (r *trackedRequest) addBilled(tokens int, cost int64) {
-	r.billedMu.Lock()
-	r.billedTokens += tokens
-	r.billedCost += cost
-	r.billedMu.Unlock()
+func (r *trackedRequest) isCommitted(ctx *schemas.BifrostContext) bool {
+	return r.committed.Load() || (r.sawOutputBeforeHandoff.Load() && settle.IsStreamHandedOff(ctx))
 }
 
-func (r *trackedRequest) takeBilled() (int, int64) {
-	r.billedMu.Lock()
-	defer r.billedMu.Unlock()
-	tokens, cost := r.billedTokens, r.billedCost
-	r.billedTokens, r.billedCost = 0, 0
-	return tokens, cost
+func (r *trackedRequest) resetAttemptOutputLocked() {
+	r.reported.Reset()
+	r.sawOutputBeforeHandoff.Store(false)
+}
+
+func (r *trackedRequest) clearPendingLocked() {
+	r.pendingErrAttemptSeq = 0
+	r.pendingErrTokens = 0
+	r.pendingErrCost = 0
+	r.pendingRespAttemptSeq = 0
+	r.pendingRespTokens = 0
+	r.pendingRespCost = 0
 }
 
 // Plugin implements Bifrost LLMPlugin, HTTPTransportPlugin (backstop & Retry-After header),
@@ -807,21 +822,22 @@ func (p *Plugin) EndRequests(ctx context.Context) (int, error) {
 
 	settled := 0
 	for _, rec := range snapshot {
-		if rec.streamRoot != nil {
-			rec.streamRoot.Cancel()
-		} else if p.finishOnce(ctx, rec, 0, 0) {
+		if rec.root != nil {
+			rec.root.Cancel()
+		} else if p.settleTerminal(ctx, rec, true, 0, nil, rec.resolveExternalBackstopLocked) {
 			settled++
 		}
 	}
 	for _, rec := range snapshot {
-		if rec.streamDone == nil {
+		if rec.done == nil {
 			continue
 		}
 		select {
-		case <-rec.streamDone:
+		case <-rec.done:
 			settled++
 		case <-ctx.Done():
-			if p.finishOnce(ctx, rec, 0, 0) {
+			rec.lifecycle.Load().ForceAbandon()
+			if p.settleTerminal(ctx, rec, true, 0, nil, rec.resolveExternalBackstopLocked) {
 				settled++
 			}
 		}
@@ -976,13 +992,23 @@ func (p *Plugin) HTTPTransportPostHook(ctx *schemas.BifrostContext, _ *schemas.H
 		return nil
 	}
 	endedSSE := settle.EndedSSE(rec.requestType, resp)
-	if rec.attemptActive.Load() && !endedSSE {
+	if rec.shouldYieldHTTPPostHook(endedSSE) {
 		return nil
 	}
-	if p.finishOnce(ctx, rec, 0, 0) && endedSSE {
+	if p.settleTerminal(ctx, rec, true, 0, nil, rec.resolveExternalBackstopLocked) && endedSSE {
 		p.log.Warn("limits: stream ended without a terminal LLM hook", "request_type", rec.requestType)
 	}
 	return nil
+}
+
+func (r *trackedRequest) shouldYieldHTTPPostHook(endedSSE bool) bool {
+	if endedSSE {
+		return false
+	}
+	if r.attemptActive.Load() {
+		return true
+	}
+	return r.lifecycle.Load() != nil && r.root != nil && r.root.Err() != nil
 }
 
 // HTTPTransportResponseHeadersHook emits Retry-After when limits refused the request.
@@ -1216,6 +1242,19 @@ func (p *Plugin) admitAndRecord(ctx *schemas.BifrostContext, req *schemas.Bifros
 		return p.rejectAdmission(ctx, rec, refusal)
 	}
 
+	p.registerAdmittedRecord(ctx, req, rec, tenant, reqID, scopes, held, budgeted)
+	return nil
+}
+
+func (p *Plugin) registerAdmittedRecord(
+	ctx *schemas.BifrostContext,
+	req *schemas.BifrostRequest,
+	rec *trackedRequest,
+	tenant, reqID string,
+	scopes []ScopeLimit,
+	held Held,
+	budgeted bool,
+) {
 	rec.tenant = tenant
 	rec.requestID = reqID
 	rec.scopes = scopes
@@ -1224,10 +1263,32 @@ func (p *Plugin) admitAndRecord(ctx *schemas.BifrostContext, req *schemas.Bifros
 	rec.needsRenew = hasInFlightCap(scopes) || held.RenewLease
 	rec.budgeted = budgeted
 
-	if bifrost.IsStreamRequestType(req.RequestType) {
-		rec.streamRoot = ctx.Root()
-		rec.streamDone = make(chan struct{})
+	isMCPTool := req.RequestType == schemas.MCPToolExecutionRequest
+	var lc *settle.Lifecycle
+	if !isMCPTool {
+		lc = settle.LifecycleFromContext(ctx)
+		if lc != nil {
+			rec.lifecycle.Store(lc)
+		}
 	}
+	watchAbandon := bifrost.IsStreamRequestType(req.RequestType) || isMCPTool || lc != nil
+	if watchAbandon {
+		rec.root = ctx.Root()
+		rec.done = make(chan struct{})
+	}
+	p.trackOpenAdmitted(ctx, rec)
+	if watchAbandon {
+		root := rec.root
+		rec.abandon.Watch(root, func() {
+			p.settleTerminal(root, rec, true, settle.Grace, nil, rec.resolveExternalBackstopLocked)
+		})
+	}
+	if lc != nil {
+		lc.RegisterBackstop(p.lifecycleBackstop(rec))
+	}
+}
+
+func (p *Plugin) trackOpenAdmitted(ctx *schemas.BifrostContext, rec *trackedRequest) {
 	p.openMu.Lock()
 	if p.open == nil {
 		p.open = map[*trackedRequest]struct{}{}
@@ -1246,12 +1307,6 @@ func (p *Plugin) admitAndRecord(ctx *schemas.BifrostContext, req *schemas.Bifros
 		}
 	}
 	p.openMu.Unlock()
-
-	if bifrost.IsStreamRequestType(req.RequestType) {
-		root := ctx.Root()
-		rec.abandon.Watch(root, func() { p.finishOnce(root, rec, 0, 0) })
-	}
-	return nil
 }
 
 func (p *Plugin) rejectAdmission(ctx *schemas.BifrostContext, rec *trackedRequest, refusal *Refusal) *schemas.LLMPluginShortCircuit {
@@ -1298,62 +1353,375 @@ func (p *Plugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 
 	streamEnd, _ := ctx.Value(schemas.BifrostContextKeyStreamEndIndicator).(bool)
 	if bifrostErr == nil && !streamEnd && bifrost.IsStreamRequestType(rec.requestType) {
-		if settle.HasOutput(resp) {
-			rec.reported.Observe(ctx, resp, rec.budgeted)
-			rec.committed.Store(true)
-		}
-		// Clear attemptActive once streaming chunks begin arriving so HTTPTransportPostHook can
-		// backstop an abandoned stream that never delivers a final streamEnd chunk.
-		rec.attemptActive.Store(false)
+		p.handlePostHookStreamChunk(ctx, rec, resp)
 		return resp, bifrostErr, nil
 	}
 
-	defer rec.attemptActive.Store(false)
+	keepAttemptActive := false
+	defer func() {
+		if !keepAttemptActive {
+			rec.attemptActive.Store(false)
+		}
+	}()
+
+	attemptSeq := settle.CurrentAttemptSeq(ctx)
+	lc := rec.lifecycle.Load()
+	releasePub := beginPrePIIPublish(ctx, lc, resp, bifrostErr)
+	defer releasePub()
 
 	tokens, cost := p.attemptUsage(ctx, rec, resp, bifrostErr)
-	// If this attempt failed and Bifrost may still execute a fallback, keep the
-	// slot open and carry what the attempt billed to the request's settlement.
-	if bifrostErr != nil && rec.fallbacks.Continue(ctx, rec.committed.Load(), bifrostErr) {
-		rec.addBilled(tokens, cost)
+	if p.maybeDeferStartup(ctx, rec, attemptSeq, resp, bifrostErr, tokens, cost) {
+		keepAttemptActive = true
+		releasePub()
 		return resp, bifrostErr, nil
 	}
-	if bifrostErr != nil && bifrostErr.ExtraFields.BilledUsage == nil {
-		p.finishOnce(ctx, rec, tokens, cost)
-	} else {
-		p.finishActual(ctx, rec, tokens, cost)
+
+	if bifrostErr != nil && rec.fallbacks.Continue(ctx, rec.isCommitted(ctx), bifrostErr) {
+		p.foldIntermediateFallback(rec, lc, attemptSeq, bifrostErr, tokens, cost, releasePub)
+		return resp, bifrostErr, nil
 	}
+
+	if attemptSeq != 0 {
+		rec.observedAttemptSeq.Store(attemptSeq)
+	}
+	p.settleTerminal(ctx, rec, false, 0, releasePub, func() (int, int64, bool) {
+		return resolvePostHookTerminalLocked(rec, lc, attemptSeq, resp, bifrostErr, tokens, cost)
+	})
 	return resp, bifrostErr, nil
+}
+
+func (p *Plugin) handlePostHookStreamChunk(ctx *schemas.BifrostContext, rec *trackedRequest, resp *schemas.BifrostResponse) {
+	attemptSeq := settle.CurrentAttemptSeq(ctx)
+	rec.billedMu.Lock()
+	if attemptSeq != rec.chunkAttemptSeq {
+		rec.chunkAttemptSeq = attemptSeq
+		rec.chunkSeq = 0
+	}
+	rec.chunkSeq++
+	rec.billedMu.Unlock()
+
+	pendingTTFT := settle.StreamFirstTokenPending(ctx)
+	if settle.HasOutput(resp) {
+		rec.reported.Observe(ctx, resp, rec.budgeted)
+		if pendingTTFT {
+			rec.sawOutputBeforeHandoff.Store(true)
+		} else {
+			rec.committed.Store(true)
+		}
+	}
+	if !pendingTTFT {
+		// Clear attemptActive once streaming chunks commit so HTTPTransportPostHook can
+		// backstop an abandoned stream that never delivers a final streamEnd chunk.
+		rec.attemptActive.Store(false)
+	}
+}
+
+func beginPrePIIPublish(ctx *schemas.BifrostContext, lc *settle.Lifecycle, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) func() {
+	if lc == nil || !lc.EnteredWorker() {
+		return func() {}
+	}
+	donePub := lc.BeginAccountingPublish()
+	settle.ObservePrePII(ctx, resp, bifrostErr)
+	return func() {
+		if donePub != nil {
+			fn := donePub
+			donePub = nil
+			fn()
+		}
+	}
+}
+
+func isStartupErrDeferCandidate(ctx *schemas.BifrostContext, rec *trackedRequest, bifrostErr *schemas.BifrostError) bool {
+	return bifrostErr != nil &&
+		bifrost.IsStreamRequestType(bifrostErr.ExtraFields.RequestType) &&
+		bifrostErr.ExtraFields.BilledUsage != nil &&
+		!bifrostErr.IsBifrostError &&
+		!settle.Cancelled(bifrostErr) &&
+		ctx.Err() == nil &&
+		!rec.isCommitted(ctx)
+}
+
+func isStartupSuccessDeferCandidate(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) bool {
+	return resp != nil &&
+		bifrostErr == nil &&
+		bifrost.IsFinalChunk(ctx) &&
+		ctx.Value(schemas.BifrostContextKeyStreamAttemptAbort) != nil
+}
+
+// maybeDeferStartup tentatively stores pending startup charges under rec.billedMu
+// BEFORE calling pure ShouldDeferStreamStartup* so a racing abandon/EndRequests sees them.
+func (p *Plugin) maybeDeferStartup(
+	ctx *schemas.BifrostContext,
+	rec *trackedRequest,
+	attemptSeq uint64,
+	resp *schemas.BifrostResponse,
+	bifrostErr *schemas.BifrostError,
+	tokens int,
+	cost int64,
+) bool {
+	if isStartupErrDeferCandidate(ctx, rec, bifrostErr) {
+		rec.storeTentativePendingErr(attemptSeq, tokens, cost)
+		return settle.ShouldDeferStreamStartupError(ctx, rec.isCommitted(ctx), bifrostErr)
+	}
+	if isStartupSuccessDeferCandidate(ctx, resp, bifrostErr) {
+		rec.storeTentativePendingResp(attemptSeq, tokens, cost)
+		return settle.ShouldDeferStreamStartupSuccess(ctx, resp, bifrostErr)
+	}
+	return false
+}
+
+func (r *trackedRequest) storeTentativePendingErr(attemptSeq uint64, tokens int, cost int64) {
+	r.billedMu.Lock()
+	if r.state.Load() == reqStateAdmitted && (attemptSeq == 0 || r.foldedAttemptSeq != attemptSeq) {
+		r.pendingErrAttemptSeq = attemptSeq
+		r.pendingErrTokens = tokens
+		r.pendingErrCost = cost
+	}
+	r.billedMu.Unlock()
+	if attemptSeq != 0 {
+		r.observedAttemptSeq.Store(attemptSeq)
+	}
+}
+
+func (r *trackedRequest) storeTentativePendingResp(attemptSeq uint64, tokens int, cost int64) {
+	r.billedMu.Lock()
+	if r.state.Load() == reqStateAdmitted && (attemptSeq == 0 || r.foldedAttemptSeq != attemptSeq) {
+		r.pendingRespAttemptSeq = attemptSeq
+		r.pendingRespTokens = tokens
+		r.pendingRespCost = cost
+	}
+	r.billedMu.Unlock()
+	if attemptSeq != 0 {
+		r.observedAttemptSeq.Store(attemptSeq)
+	}
+}
+
+func (p *Plugin) foldIntermediateFallback(
+	rec *trackedRequest,
+	lc *settle.Lifecycle,
+	attemptSeq uint64,
+	bifrostErr *schemas.BifrostError,
+	tokens int,
+	cost int64,
+	releasePub func(),
+) {
+	rec.billedMu.Lock()
+	if rec.state.Load() != reqStateAdmitted || (attemptSeq != 0 && rec.foldedAttemptSeq == attemptSeq) {
+		rec.billedMu.Unlock()
+		releasePub()
+		return
+	}
+	if !rec.consumeHeldChargeForFallbackLocked(lc, attemptSeq, bifrostErr) {
+		rec.billedTokens += tokens
+		rec.billedCost += cost
+		if attemptSeq != 0 && rec.pendingErrAttemptSeq == attemptSeq {
+			rec.pendingErrAttemptSeq = 0
+			rec.pendingErrTokens = 0
+			rec.pendingErrCost = 0
+		}
+		if attemptSeq != 0 {
+			rec.foldedAttemptSeq = attemptSeq
+		}
+		if bifrostErr.ExtraFields.BilledUsage != nil || tokens > 0 || cost > 0 {
+			rec.resetAttemptOutputLocked()
+		}
+	}
+	rec.billedMu.Unlock()
+	releasePub()
+	if attemptSeq != 0 {
+		rec.observedAttemptSeq.Store(attemptSeq)
+	}
+}
+
+func (r *trackedRequest) consumeHeldChargeForFallbackLocked(lc *settle.Lifecycle, attemptSeq uint64, bifrostErr *schemas.BifrostError) bool {
+	if attemptSeq == 0 || bifrostErr.ExtraFields.BilledUsage != nil {
+		return false
+	}
+	toks, cost, ok := r.lookupMatchingHeldOrCapturedLocked(lc, attemptSeq)
+	if !ok {
+		return false
+	}
+	r.billedTokens += toks
+	r.billedCost += cost
+	r.clearPendingLocked()
+	r.foldedAttemptSeq = attemptSeq
+	r.resetAttemptOutputLocked()
+	return true
+}
+
+func (r *trackedRequest) lookupMatchingHeldOrCapturedLocked(lc *settle.Lifecycle, attemptSeq uint64) (int, int64, bool) {
+	switch {
+	case r.pendingRespAttemptSeq == attemptSeq:
+		return r.pendingRespTokens, r.pendingRespCost, true
+	case r.pendingErrAttemptSeq == attemptSeq:
+		return r.pendingErrTokens, r.pendingErrCost, true
+	case lc != nil:
+		if captured := lc.LatestCapturedAccounting(); captured != nil && captured.AttemptSeq == attemptSeq && captured.Snap.HasBilledUsage() {
+			var c int64
+			if r.budgeted {
+				c = captured.Snap.CostMicroUSD
+			}
+			return captured.Snap.TotalTokens, c, true
+		}
+	}
+	return 0, 0, false
+}
+
+func resolvePostHookTerminalLocked(
+	rec *trackedRequest,
+	lc *settle.Lifecycle,
+	attemptSeq uint64,
+	resp *schemas.BifrostResponse,
+	bifrostErr *schemas.BifrostError,
+	tokens int,
+	cost int64,
+) (int, int64, bool) {
+	if rec.foldedAttemptSeq != 0 && rec.foldedAttemptSeq == attemptSeq && bifrostErr != nil {
+		return 0, 0, bifrostErr.ExtraFields.BilledUsage == nil
+	}
+	if attemptSeq != 0 && resp == nil && bifrostErr != nil && bifrostErr.ExtraFields.BilledUsage == nil {
+		if toks, c, ok := rec.lookupMatchingHeldOrCapturedLocked(lc, attemptSeq); ok {
+			return toks, c, false
+		}
+	}
+	return tokens, cost, bifrostErr != nil && bifrostErr.ExtraFields.BilledUsage == nil
 }
 
 // attemptUsage returns the tokens and micro-USD one attempt used, including
 // what a failed attempt's provider still billed.
 func (p *Plugin) attemptUsage(ctx *schemas.BifrostContext, rec *trackedRequest, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (int, int64) {
-	tokens := totalTokens(resp, bifrostErr)
+	tokens := settle.TotalTokens(resp, bifrostErr)
 	if !rec.budgeted || rec.state.Load() != reqStateAdmitted {
 		return tokens, 0
 	}
-	// Bifrost's model catalog prices the response; it reads the request's
-	// pricing overrides from ctx, so this must run inside the hook.
-	return tokens, toMicroUSD(ctx.CalculateCost(settle.CostedResponse(resp, bifrostErr)))
+	return tokens, settle.CalculateCost(ctx, resp, bifrostErr)
+}
+
+func (r *trackedRequest) resolveExternalBackstopLocked() (int, int64, bool) {
+	if r.pendingRespAttemptSeq != 0 {
+		return r.pendingRespTokens, r.pendingRespCost, false
+	}
+	if r.pendingErrAttemptSeq != 0 {
+		return r.pendingErrTokens, r.pendingErrCost, false
+	}
+	if lc := r.lifecycle.Load(); lc != nil {
+		if captured := lc.LatestCapturedAccounting(); captured != nil && captured.AttemptSeq != 0 && captured.AttemptSeq != r.foldedAttemptSeq {
+			var cost int64
+			if r.budgeted {
+				cost = captured.Snap.CostMicroUSD
+			}
+			return captured.Snap.TotalTokens, cost, captured.Snap.Resp == nil && !captured.Snap.HasBilledUsage()
+		}
+	}
+	return 0, 0, true
 }
 
 func (p *Plugin) finishOnce(ctx context.Context, rec *trackedRequest, tokens int, cost int64) bool {
-	if tokens == 0 && cost == 0 {
-		if u, c := rec.reported.Last(); u != nil {
-			tokens, cost = llmTokens(u), c
-		}
-	}
-	return p.finishActual(ctx, rec, tokens, cost)
+	return p.settleTerminal(ctx, rec, false, 0, nil, func() (int, int64, bool) {
+		return tokens, cost, true
+	})
 }
 
-func (p *Plugin) finishActual(ctx context.Context, rec *trackedRequest, tokens int, cost int64) bool {
+func (r *trackedRequest) drainTerminalTotalsLocked(resolveLocked func() (int, int64, bool)) (int, int64) {
+	tokens, cost, allowFallback := resolveLocked()
+	if allowFallback && tokens == 0 && cost == 0 {
+		if u, c := r.reported.Last(); u != nil {
+			tokens = settle.LLMTokens(u)
+			if r.budgeted {
+				cost = c
+			}
+		}
+	}
+	tokens += r.billedTokens
+	cost += r.billedCost
+	r.billedTokens, r.billedCost = 0, 0
+	r.clearPendingLocked()
+	return tokens, cost
+}
+
+func claimExternalTerminal(
+	rec *trackedRequest,
+	workerGrace time.Duration,
+	resolveLocked func() (int, int64, bool),
+) (tokens int, cost int64, won bool) {
+	for {
+		if rec.state.Load() != reqStateAdmitted {
+			return 0, 0, false
+		}
+		lc := rec.lifecycle.Load()
+		ignoreDeferred := false
+		if workerGrace > 0 {
+			ignoreDeferred = lc.WaitWorkerExitAndGrace(rec.done, workerGrace)
+		}
+		lc.WaitAccountingPublish()
+
+		rec.billedMu.Lock()
+		if rec.state.Load() != reqStateAdmitted {
+			rec.billedMu.Unlock()
+			return 0, 0, false
+		}
+		busy := lc.RunIfIdle(workerGrace, ignoreDeferred, func() {
+			won = rec.state.CompareAndSwap(reqStateAdmitted, reqStateEnded)
+		})
+		if busy {
+			rec.billedMu.Unlock()
+			continue
+		}
+		if !won {
+			rec.billedMu.Unlock()
+			return 0, 0, false
+		}
+		tokens, cost = rec.drainTerminalTotalsLocked(resolveLocked)
+		rec.billedMu.Unlock()
+		rec.attemptActive.Store(false)
+		lc.RunCleanups()
+		return tokens, cost, true
+	}
+}
+
+func claimDirectTerminal(rec *trackedRequest, resolveLocked func() (int, int64, bool)) (tokens int, cost int64, won bool) {
+	rec.billedMu.Lock()
 	if !rec.state.CompareAndSwap(reqStateAdmitted, reqStateEnded) {
+		rec.billedMu.Unlock()
+		return 0, 0, false
+	}
+	tokens, cost = rec.drainTerminalTotalsLocked(resolveLocked)
+	rec.billedMu.Unlock()
+	rec.attemptActive.Store(false)
+	return tokens, cost, true
+}
+
+func (p *Plugin) settleTerminal(
+	ctx context.Context,
+	rec *trackedRequest,
+	isExternalBackstop bool,
+	workerGrace time.Duration,
+	afterUnlock func(),
+	resolveLocked func() (tokens int, cost int64, allowReportedFallback bool),
+) bool {
+	var tokens int
+	var cost int64
+	var won bool
+	if isExternalBackstop {
+		tokens, cost, won = claimExternalTerminal(rec, workerGrace, resolveLocked)
+	} else {
+		tokens, cost, won = claimDirectTerminal(rec, resolveLocked)
+	}
+	if afterUnlock != nil {
+		afterUnlock()
+	}
+	if !won {
 		return false
 	}
+	p.finishSettledRecord(ctx, rec, tokens, cost)
+	return true
+}
+
+func (p *Plugin) finishSettledRecord(ctx context.Context, rec *trackedRequest, tokens int, cost int64) {
 	rec.abandon.Stop()
 	var cancel context.CancelFunc
 	p.openMu.Lock()
-	if rec.streamDone == nil {
+	if rec.done == nil {
 		delete(p.open, rec)
 	}
 	if p.refresher != nil && rec.needsRenew {
@@ -1369,22 +1737,226 @@ func (p *Plugin) finishActual(ctx context.Context, rec *trackedRequest, tokens i
 		cancel()
 	}
 	p.inFlightNow.Add(-1)
-	billedTokens, billedCost := rec.takeBilled()
-	tokens += billedTokens
-	cost += billedCost
 	alerts, charged := p.store.Finish(ctx, rec.tenant, rec.requestID, rec.scopes, tokens, cost, rec.held)
 	if !charged {
 		cost = 0
 	}
 	p.settled(ctx, cost, alerts)
-	if rec.streamDone != nil {
+	if rec.done != nil {
 		// EndRequests can take its snapshot while the store is reconciling.
 		p.openMu.Lock()
 		delete(p.open, rec)
-		close(rec.streamDone)
+		close(rec.done)
 		p.openMu.Unlock()
 	}
-	return true
+}
+
+func (p *Plugin) lifecycleBackstop(rec *trackedRequest) settle.Backstop {
+	return settle.Backstop{
+		OnStreamChunk: func(ctx *schemas.BifrostContext, attemptSeq, chunkSeq uint64, resp *schemas.BifrostResponse) {
+			p.observeSkippedStreamChunk(ctx, rec, attemptSeq, chunkSeq, resp)
+		},
+		OnStreamHandoff: func(*schemas.BifrostContext) {
+			if rec.sawOutputBeforeHandoff.Load() {
+				rec.committed.Store(true)
+			}
+			rec.billedMu.Lock()
+			hasPending := rec.pendingErrAttemptSeq != 0 || rec.pendingRespAttemptSeq != 0
+			rec.billedMu.Unlock()
+			if !hasPending {
+				rec.attemptActive.Store(false)
+			}
+		},
+		OnDeferStreamStartupError: func(_ *schemas.BifrostContext, attemptSeq uint64, snap settle.AccountingSnapshot) {
+			p.observeSkippedDeferred(rec, attemptSeq, snap, false)
+		},
+		OnDeferStreamStartupSuccess: func(_ *schemas.BifrostContext, attemptSeq uint64, snap settle.AccountingSnapshot) {
+			p.observeSkippedDeferred(rec, attemptSeq, snap, true)
+		},
+		OnFlushPendingAsIntermediate: func(_ *schemas.BifrostContext, prevAttemptSeq uint64, sameAttemptRetry bool, _ settle.RetryRoute) {
+			p.onFlushPendingAsIntermediate(rec, prevAttemptSeq, sameAttemptRetry)
+		},
+		OnIntermediateFailure: func(_ *schemas.BifrostContext, attemptSeq uint64, snap settle.AccountingSnapshot) {
+			p.observeSkippedIntermediateFailure(rec, attemptSeq, snap)
+		},
+		OnTerminal: func(ctx *schemas.BifrostContext, attemptSeq uint64, snap settle.AccountingSnapshot) {
+			p.onTerminalBackstop(ctx, rec, attemptSeq, snap)
+		},
+	}
+}
+
+func (p *Plugin) observeSkippedStreamChunk(ctx *schemas.BifrostContext, rec *trackedRequest, attemptSeq, chunkSeq uint64, resp *schemas.BifrostResponse) {
+	if resp == nil {
+		return
+	}
+	rec.billedMu.Lock()
+	if attemptSeq != rec.chunkAttemptSeq {
+		rec.chunkAttemptSeq = attemptSeq
+		rec.chunkSeq = 0
+	}
+	if rec.chunkSeq >= chunkSeq {
+		rec.billedMu.Unlock()
+		return
+	}
+	rec.chunkSeq = chunkSeq
+	rec.billedMu.Unlock()
+
+	pendingTTFT := settle.StreamFirstTokenPending(ctx)
+	if settle.HasOutput(resp) {
+		rec.reported.Observe(ctx, resp, rec.budgeted)
+		if pendingTTFT {
+			rec.sawOutputBeforeHandoff.Store(true)
+		} else {
+			rec.committed.Store(true)
+		}
+	}
+	if !pendingTTFT {
+		rec.attemptActive.Store(false)
+	}
+}
+
+func (p *Plugin) observeSkippedDeferred(rec *trackedRequest, attemptSeq uint64, snap settle.AccountingSnapshot, isResp bool) {
+	if attemptSeq == 0 || rec.observedAttemptSeq.Load() == attemptSeq {
+		return
+	}
+	cost := int64(0)
+	if rec.budgeted && snap.CostComputed {
+		cost = snap.CostMicroUSD
+	}
+	rec.billedMu.Lock()
+	if rec.state.Load() == reqStateAdmitted && rec.foldedAttemptSeq != attemptSeq {
+		if isResp {
+			rec.pendingRespAttemptSeq = attemptSeq
+			rec.pendingRespTokens = snap.TotalTokens
+			rec.pendingRespCost = cost
+		} else {
+			rec.pendingErrAttemptSeq = attemptSeq
+			rec.pendingErrTokens = snap.TotalTokens
+			rec.pendingErrCost = cost
+		}
+	}
+	rec.billedMu.Unlock()
+	rec.observedAttemptSeq.Store(attemptSeq)
+}
+
+func (p *Plugin) onFlushPendingAsIntermediate(rec *trackedRequest, prevAttemptSeq uint64, sameAttemptRetry bool) {
+	rec.billedMu.Lock()
+	defer rec.billedMu.Unlock()
+	if rec.state.Load() != reqStateAdmitted {
+		return
+	}
+	flushed := false
+	if rec.pendingRespAttemptSeq != 0 {
+		rec.billedTokens += rec.pendingRespTokens
+		rec.billedCost += rec.pendingRespCost
+		rec.foldedAttemptSeq = rec.pendingRespAttemptSeq
+		flushed = true
+	} else if rec.pendingErrAttemptSeq != 0 {
+		rec.billedTokens += rec.pendingErrTokens
+		rec.billedCost += rec.pendingErrCost
+		rec.foldedAttemptSeq = rec.pendingErrAttemptSeq
+		flushed = true
+	}
+	if flushed {
+		rec.clearPendingLocked()
+		rec.resetAttemptOutputLocked()
+		return
+	}
+	if sameAttemptRetry && prevAttemptSeq != 0 && rec.foldedAttemptSeq != prevAttemptSeq {
+		rec.resetAttemptOutputLocked()
+	}
+}
+
+func (p *Plugin) observeSkippedIntermediateFailure(rec *trackedRequest, attemptSeq uint64, snap settle.AccountingSnapshot) {
+	rec.billedMu.Lock()
+	if rec.state.Load() != reqStateAdmitted || (attemptSeq != 0 && rec.foldedAttemptSeq == attemptSeq) {
+		rec.billedMu.Unlock()
+		return
+	}
+	if attemptSeq != 0 && (rec.pendingRespAttemptSeq == attemptSeq || rec.pendingErrAttemptSeq == attemptSeq) {
+		if rec.pendingRespAttemptSeq == attemptSeq {
+			rec.billedTokens += rec.pendingRespTokens
+			rec.billedCost += rec.pendingRespCost
+		} else {
+			rec.billedTokens += rec.pendingErrTokens
+			rec.billedCost += rec.pendingErrCost
+		}
+		rec.clearPendingLocked()
+		rec.foldedAttemptSeq = attemptSeq
+		rec.resetAttemptOutputLocked()
+		rec.billedMu.Unlock()
+		return
+	}
+	if attemptSeq == 0 || rec.observedAttemptSeq.Load() == attemptSeq {
+		rec.billedMu.Unlock()
+		return
+	}
+	cost := int64(0)
+	if rec.budgeted && snap.CostComputed {
+		cost = snap.CostMicroUSD
+	}
+	rec.billedTokens += snap.TotalTokens
+	rec.billedCost += cost
+	rec.foldedAttemptSeq = attemptSeq
+	if snap.CostComputed || snap.TotalTokens > 0 || snap.HasBilledUsage() {
+		rec.resetAttemptOutputLocked()
+	}
+	rec.billedMu.Unlock()
+	rec.observedAttemptSeq.Store(attemptSeq)
+}
+
+func (p *Plugin) onTerminalBackstop(ctx *schemas.BifrostContext, rec *trackedRequest, attemptSeq uint64, snap settle.AccountingSnapshot) {
+	p.settleTerminal(ctx, rec, false, 0, nil, func() (int, int64, bool) {
+		return resolveOnTerminalBackstopLocked(rec, attemptSeq, snap)
+	})
+}
+
+func resolveOnTerminalBackstopLocked(rec *trackedRequest, attemptSeq uint64, snap settle.AccountingSnapshot) (int, int64, bool) {
+	if rec.pendingRespAttemptSeq != 0 && rec.pendingRespAttemptSeq == attemptSeq {
+		return rec.pendingRespTokens, rec.pendingRespCost, false
+	}
+	if rec.pendingErrAttemptSeq != 0 && rec.pendingErrAttemptSeq == attemptSeq && snap.Resp == nil {
+		return rec.pendingErrTokens, rec.pendingErrCost, false
+	}
+	rec.foldOlderPendingLocked(attemptSeq)
+	if rec.foldedAttemptSeq != 0 && rec.foldedAttemptSeq == attemptSeq && snap.Err != nil {
+		return 0, 0, !snap.HasBilledUsage()
+	}
+	snap = adoptLatestCapturedIfEmpty(rec, attemptSeq, snap)
+	var cost int64
+	if rec.budgeted && snap.CostComputed {
+		cost = snap.CostMicroUSD
+	}
+	return snap.TotalTokens, cost, snap.Resp == nil && !snap.HasBilledUsage()
+}
+
+func (r *trackedRequest) foldOlderPendingLocked(attemptSeq uint64) {
+	switch {
+	case r.pendingRespAttemptSeq != 0 && r.pendingRespAttemptSeq != attemptSeq:
+		r.billedTokens += r.pendingRespTokens
+		r.billedCost += r.pendingRespCost
+		r.clearPendingLocked()
+		r.resetAttemptOutputLocked()
+	case r.pendingErrAttemptSeq != 0 && r.pendingErrAttemptSeq != attemptSeq:
+		r.billedTokens += r.pendingErrTokens
+		r.billedCost += r.pendingErrCost
+		r.clearPendingLocked()
+		r.resetAttemptOutputLocked()
+	}
+}
+
+func adoptLatestCapturedIfEmpty(rec *trackedRequest, attemptSeq uint64, snap settle.AccountingSnapshot) settle.AccountingSnapshot {
+	if snap.Resp != nil || snap.Err != nil || snap.CostComputed {
+		return snap
+	}
+	lc := rec.lifecycle.Load()
+	if lc == nil {
+		return snap
+	}
+	if captured := lc.LatestCapturedAccounting(); captured != nil && captured.AttemptSeq == attemptSeq && captured.Snap.HasBilledUsage() && rec.foldedAttemptSeq != attemptSeq {
+		return captured.Snap
+	}
+	return snap
 }
 
 // settled counts the cost a store recorded against every budget and raises
@@ -1543,11 +2115,16 @@ func (p *Plugin) getOrCreateRecord(ctx *schemas.BifrostContext) *trackedRequest 
 }
 
 // turnRecord returns the request's record, or a fresh one for an MCP agent
-// continuation after the previous turn ended. transport stays the first
-// turn's record, which the transport hooks hold.
+// continuation or a sequential request on a reused Go context after the
+// previous turn/request ended. transport stays the first turn's record, which
+// the transport hooks hold.
 func (p *Plugin) turnRecord(ctx *schemas.BifrostContext, rt schemas.RequestType) *trackedRequest {
 	ended := p.getOrCreateRecord(ctx)
-	if ended.state.Load() != reqStateEnded || !settle.AgentTurn(ctx, rt) {
+	if ended.state.Load() != reqStateEnded {
+		return ended
+	}
+	lc := settle.LifecycleFromContext(ctx)
+	if !settle.AgentTurn(ctx, rt) && (lc == nil || ended.lifecycle.Load() == lc) {
 		return ended
 	}
 	first := ended.transport
@@ -1654,83 +2231,6 @@ func isMeteredRequestType(rt schemas.RequestType) bool {
 	default:
 		return false
 	}
-}
-
-func totalTokens(resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) int {
-	if bifrostErr != nil {
-		return llmTokens(bifrostErr.ExtraFields.BilledUsage)
-	}
-	if resp == nil {
-		return 0
-	}
-	if n, ok := mediaTokens(resp); ok {
-		return n
-	}
-	return llmTokens(settle.LLMUsage(resp))
-}
-
-// mediaTokens counts the responses BifrostResponse.NormalizedUsage misses or
-// counts differently: stream variants, video, a passthrough's image usage, and
-// transcription and image usage that reports only a total.
-func mediaTokens(resp *schemas.BifrostResponse) (int, bool) {
-	switch {
-	case resp.PassthroughResponse != nil && resp.PassthroughResponse.PassthroughUsage != nil:
-		u := resp.PassthroughResponse.PassthroughUsage
-		return llmTokens(u.LLMUsage) + imageTokens(u.ImageUsage), true
-	case resp.SpeechStreamResponse != nil:
-		return speechTokens(resp.SpeechStreamResponse.Usage), true
-	case resp.TranscriptionResponse != nil:
-		return transcriptionTokens(resp.TranscriptionResponse.Usage), true
-	case resp.TranscriptionStreamResponse != nil:
-		return transcriptionTokens(resp.TranscriptionStreamResponse.Usage), true
-	case resp.ImageGenerationResponse != nil:
-		return imageTokens(resp.ImageGenerationResponse.Usage), true
-	case resp.ImageGenerationStreamResponse != nil:
-		return imageTokens(resp.ImageGenerationStreamResponse.Usage), true
-	case resp.VideoGenerationResponse != nil && resp.VideoGenerationResponse.Usage != nil:
-		return max(resp.VideoGenerationResponse.Usage.OutputTokens, 0), true
-	}
-	return 0, false
-}
-
-func llmTokens(u *schemas.BifrostLLMUsage) int {
-	if u == nil {
-		return 0
-	}
-	return max(u.PromptTokens, 0) + max(u.CompletionTokens, 0)
-}
-
-func speechTokens(u *schemas.SpeechUsage) int {
-	if u == nil {
-		return 0
-	}
-	return max(u.InputTokens, 0) + max(u.OutputTokens, 0)
-}
-
-func transcriptionTokens(u *schemas.TranscriptionUsage) int {
-	if u == nil {
-		return 0
-	}
-	n := 0
-	for _, v := range []*int{u.InputTokens, u.OutputTokens} {
-		if v != nil {
-			n += max(*v, 0)
-		}
-	}
-	if n == 0 && u.TotalTokens != nil {
-		n = max(*u.TotalTokens, 0)
-	}
-	return n
-}
-
-func imageTokens(u *schemas.ImageUsage) int {
-	if u == nil {
-		return 0
-	}
-	if n := max(u.InputTokens, 0) + max(u.OutputTokens, 0); n > 0 {
-		return n
-	}
-	return max(u.TotalTokens, 0)
 }
 
 func estimateInputTokens(req *schemas.BifrostRequest) int {

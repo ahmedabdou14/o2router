@@ -19,6 +19,8 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
+
+	"github.com/ahmedabdou14/o2router/internal/settle"
 )
 
 // OutputMode selects what happens to sensitive data the model wrote itself.
@@ -248,6 +250,11 @@ func (p *Plugin) openOutput(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 	return nil
 }
 
+// OutputEnforces reports whether output PII enforcement (redact or block) is active.
+func (p *Plugin) OutputEnforces() bool {
+	return p != nil && p.output != nil && p.output.enforces()
+}
+
 // guardOutput inspects one response or stream chunk, restores the caller's
 // placeholders and attests the result. Bifrost turns a panic in PostLLMHook into
 // a pass-through of the untouched response, so the recovery here is what keeps
@@ -265,6 +272,7 @@ func (p *Plugin) guardOutput(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 			out, outErr = p.outputFailure(ctx, a, resp, bifrostErr, errOutputPanic)
 		}
 	}()
+	settle.ObservePrePII(ctx, resp, bifrostErr)
 	if resp == nil {
 		return nil, p.guardError(ctx, a, holder, bifrostErr)
 	}

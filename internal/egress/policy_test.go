@@ -360,3 +360,68 @@ func TestCheckTenantCIDRs(t *testing.T) {
 		}
 	}
 }
+
+func TestRequirePrivatePolicy(t *testing.T) {
+	t.Parallel()
+
+	p, err := NewPolicy(Options{
+		RequirePrivate: true,
+		AllowCIDRs:     []string{"8.8.8.8/32", "169.254.169.254/32"},
+		DenyCIDRs:      []string{"10.99.0.0/16"},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicy: %v", err)
+	}
+	for _, tc := range []struct {
+		ip string
+		ok bool
+	}{
+		{"10.0.0.1", true},
+		{"172.16.5.4", true},
+		{"192.168.1.10", true},
+		{"fd12:3456:789a::1", true},
+		{"10.99.1.1", false},
+		{"127.0.0.1", false},
+		{"::1", false},
+		{"8.8.8.8", false},
+		{"1.1.1.1", false},
+		{"100.64.0.1", false},
+		{"169.254.169.254", false},
+		{"fe80::1", false},
+		{"fd00:ec2::254", false},
+		{"fd00:ec2::23", false},
+		{"fd20:ce::254", false},
+		{"100.100.100.200", false},
+		{"168.63.129.16", false},
+		{"224.0.0.1", false},
+		{"0.0.0.0", false},
+		{"2002:0a00:0001::1", false},
+	} {
+		got := p.CheckAddr(netip.MustParseAddr(tc.ip))
+		if (got == nil) != tc.ok {
+			t.Errorf("RequirePrivate CheckAddr(%s) = %v, want ok=%v", tc.ip, got, tc.ok)
+		}
+	}
+
+	pLoop, err := NewPolicy(Options{RequirePrivate: true, AllowLoopback: true})
+	if err != nil {
+		t.Fatalf("NewPolicy(loopback): %v", err)
+	}
+	for _, ip := range []string{"127.0.0.1", "::1", "10.0.0.2"} {
+		if err := pLoop.CheckAddr(netip.MustParseAddr(ip)); err != nil {
+			t.Errorf("RequirePrivate+AllowLoopback CheckAddr(%s) = %v, want nil", ip, err)
+		}
+	}
+	for _, ip := range []string{"8.8.8.8", "fd00:ec2::254", "169.254.169.254"} {
+		if err := pLoop.CheckAddr(netip.MustParseAddr(ip)); !errors.Is(err, ErrBlocked) {
+			t.Errorf("RequirePrivate+AllowLoopback CheckAddr(%s) = %v, want ErrBlocked", ip, err)
+		}
+	}
+
+	if _, err := NewClient(Options{RequirePrivate: true, ProxyURL: "http://10.0.0.5:8080"}); err == nil {
+		t.Fatal("RequirePrivate with ProxyURL must fail")
+	}
+	if _, err := NewClient(Options{RequirePrivate: true, MaxRedirects: 1}); err == nil {
+		t.Fatal("RequirePrivate with MaxRedirects must fail")
+	}
+}

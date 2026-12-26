@@ -1,0 +1,646 @@
+package websearch
+
+import (
+	"encoding/json"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+
+	"github.com/maximhq/bifrost/core/schemas"
+)
+
+const (
+	genAIPassthroughSuspendedKey = schemas.BifrostContextKey("bifrost-genai-passthrough-suspended")
+	injectedToolsSnapshotKeyName = "injected-tools-passthrough-snapshot"
+	anthropicSafeWebSearchType   = "web_search_20250305"
+	extraParamWebSearchOptions   = "web_search_options"
+	extraParamSearchParameters   = "search_parameters"
+)
+
+// cloneBifrostRequest performs a copy-on-write deep clone of req and its
+// mutable sub-request fields so fallbacks and continuations never see mutations.
+func cloneBifrostRequest(req *schemas.BifrostRequest) *schemas.BifrostRequest {
+	if req == nil {
+		return nil
+	}
+	cp := *req
+	switch {
+	case req.ChatRequest != nil:
+		cp.ChatRequest = cloneChatRequest(req.ChatRequest)
+	case req.ResponsesRequest != nil:
+		cp.ResponsesRequest = cloneResponsesRequest(req.ResponsesRequest)
+	case req.TextCompletionRequest != nil:
+		tc := *req.TextCompletionRequest
+		if tc.Params != nil {
+			p := *tc.Params
+			p.ExtraParams = maps.Clone(p.ExtraParams)
+			tc.Params = &p
+		}
+		cp.TextCompletionRequest = &tc
+	case req.CompactionRequest != nil:
+		cr := *req.CompactionRequest
+		cr.ExtraParams = maps.Clone(cr.ExtraParams)
+		if len(cr.Input) > 0 {
+			cr.Input = cloneResponsesMessages(cr.Input)
+		}
+		cp.CompactionRequest = &cr
+	}
+	return &cp
+}
+
+func cloneChatRequest(cr *schemas.BifrostChatRequest) *schemas.BifrostChatRequest {
+	cp := *cr
+	if len(cr.Input) > 0 {
+		cp.Input = slices.Clone(cr.Input)
+	}
+	if cr.Params != nil {
+		cp.Params = cloneChatParams(cr.Params)
+	}
+	return &cp
+}
+
+func cloneChatParams(src *schemas.ChatParameters) *schemas.ChatParameters {
+	p := *src
+	if len(src.Tools) > 0 {
+		p.Tools = make([]schemas.ChatTool, len(src.Tools))
+		for i := range src.Tools {
+			p.Tools[i] = schemas.DeepCopyChatTool(src.Tools[i])
+		}
+	}
+	if src.WebSearchOptions != nil {
+		p.WebSearchOptions = cloneChatWebSearchOptions(src.WebSearchOptions)
+	}
+	if src.ToolChoice != nil {
+		p.ToolChoice = cloneChatToolChoice(src.ToolChoice)
+	}
+	if src.ExtraParams != nil {
+		p.ExtraParams = maps.Clone(src.ExtraParams)
+	}
+	return &p
+}
+
+func cloneChatWebSearchOptions(src *schemas.ChatWebSearchOptions) *schemas.ChatWebSearchOptions {
+	ws := *src
+	if ws.Filters != nil {
+		f := *ws.Filters
+		f.AllowedDomains = slices.Clone(f.AllowedDomains)
+		f.BlockedDomains = slices.Clone(f.BlockedDomains)
+		ws.Filters = &f
+	}
+	return &ws
+}
+
+func cloneChatToolChoice(tc *schemas.ChatToolChoice) *schemas.ChatToolChoice {
+	cp := *tc
+	if tc.ChatToolChoiceStr != nil {
+		cp.ChatToolChoiceStr = new(*tc.ChatToolChoiceStr)
+	}
+	if tc.ChatToolChoiceStruct != nil {
+		s := *tc.ChatToolChoiceStruct
+		if s.Function != nil {
+			fn := *s.Function
+			s.Function = &fn
+		}
+		if s.Custom != nil {
+			cu := *s.Custom
+			s.Custom = &cu
+		}
+		if s.AllowedTools != nil {
+			at := *s.AllowedTools
+			at.Tools = slices.Clone(at.Tools)
+			s.AllowedTools = &at
+		}
+		cp.ChatToolChoiceStruct = &s
+	}
+	return &cp
+}
+
+func cloneResponsesRequest(rr *schemas.BifrostResponsesRequest) *schemas.BifrostResponsesRequest {
+	cp := *rr
+	if len(rr.Input) > 0 {
+		cp.Input = cloneResponsesMessages(rr.Input)
+	}
+	if rr.Params != nil {
+		p := *rr.Params
+		if len(rr.Params.Tools) > 0 {
+			p.Tools = cloneResponsesTools(rr.Params.Tools)
+		}
+		if rr.Params.ToolChoice != nil {
+			p.ToolChoice = cloneResponsesToolChoice(rr.Params.ToolChoice)
+		}
+		if rr.Params.ExtraParams != nil {
+			p.ExtraParams = maps.Clone(rr.Params.ExtraParams)
+		}
+		cp.Params = &p
+	}
+	return &cp
+}
+
+func cloneResponsesMessages(in []schemas.ResponsesMessage) []schemas.ResponsesMessage {
+	out := make([]schemas.ResponsesMessage, len(in))
+	for i := range in {
+		out[i] = schemas.DeepCopyResponsesMessage(in[i])
+	}
+	return out
+}
+
+func cloneResponsesTools(in []schemas.ResponsesTool) []schemas.ResponsesTool {
+	out := make([]schemas.ResponsesTool, len(in))
+	for i := range in {
+		out[i] = cloneOneResponsesTool(in[i])
+	}
+	return out
+}
+
+func cloneOneResponsesTool(t schemas.ResponsesTool) schemas.ResponsesTool {
+	cp := t
+	if t.Name != nil {
+		cp.Name = new(*t.Name)
+	}
+	if t.ResponsesToolWebSearch != nil {
+		ws := *t.ResponsesToolWebSearch
+		ws.MaxUses = cloneIntPtr(ws.MaxUses)
+		if ws.Version != nil {
+			ws.Version = new(*ws.Version)
+		}
+		if ws.Filters != nil {
+			f := *ws.Filters
+			f.AllowedDomains = slices.Clone(f.AllowedDomains)
+			f.BlockedDomains = slices.Clone(f.BlockedDomains)
+			ws.Filters = &f
+		}
+		cp.ResponsesToolWebSearch = &ws
+	}
+	if t.ResponsesToolNamespace != nil {
+		ns := *t.ResponsesToolNamespace
+		if len(ns.Tools) > 0 {
+			ns.Tools = cloneResponsesTools(ns.Tools)
+		}
+		cp.ResponsesToolNamespace = &ns
+	}
+	return cp
+}
+
+func cloneResponsesToolChoice(tc *schemas.ResponsesToolChoice) *schemas.ResponsesToolChoice {
+	cp := *tc
+	if tc.ResponsesToolChoiceStr != nil {
+		cp.ResponsesToolChoiceStr = new(*tc.ResponsesToolChoiceStr)
+	}
+	if tc.ResponsesToolChoiceStruct != nil {
+		s := *tc.ResponsesToolChoiceStruct
+		if s.Mode != nil {
+			s.Mode = new(*s.Mode)
+		}
+		if s.Name != nil {
+			s.Name = new(*s.Name)
+		}
+		if s.ServerLabel != nil {
+			s.ServerLabel = new(*s.ServerLabel)
+		}
+		if len(s.Tools) > 0 {
+			s.Tools = slices.Clone(s.Tools)
+		}
+		cp.ResponsesToolChoiceStruct = &s
+	}
+	return &cp
+}
+
+func clearRawPassthrough(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, clearSnapshot bool) {
+	if req != nil {
+		req.SetRawRequestBody(nil)
+	}
+	if ctx == nil {
+		return
+	}
+	ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, false)
+	ctx.ClearValue(schemas.BifrostContextKeyRawRequestBodyTextRewriter)
+	ctx.SetValue(schemas.BifrostContextKeySendBackRawResponse, false)
+	ctx.SetValue(schemas.BifrostContextKeyPassthroughOverridesPresent, false)
+	ctx.ClearValue(genAIPassthroughSuspendedKey)
+	if !clearSnapshot {
+		return
+	}
+	root := ctx.Root()
+	for k := range root.GetUserValues() {
+		if fmt.Sprint(k) == injectedToolsSnapshotKeyName {
+			root.ClearValue(k)
+		}
+	}
+}
+
+func stripSearchSurfaces(req *schemas.BifrostRequest, baseProvider schemas.ModelProvider, dropNova2History, stripChoice bool) {
+	if req == nil {
+		return
+	}
+	_, model, _ := req.GetRequestFields()
+	if cleanModel, stripped := stripColonOnlineToken(model); stripped {
+		req.SetModel(cleanModel)
+	}
+	switch {
+	case req.ChatRequest != nil:
+		stripChatSearch(req.ChatRequest, baseProvider, stripChoice)
+	case req.ResponsesRequest != nil:
+		stripResponsesSearch(req.ResponsesRequest, dropNova2History, stripChoice)
+	}
+}
+
+func stripChatSearch(cr *schemas.BifrostChatRequest, baseProvider schemas.ModelProvider, stripChoice bool) {
+	if cr.Params == nil {
+		if isPerplexityProvider(baseProvider) {
+			cr.Params = &schemas.ChatParameters{ExtraParams: map[string]any{"disable_search": true}}
+		}
+		return
+	}
+	cr.Params.WebSearchOptions = nil
+	deleteSearchExtraParams(cr.Params.ExtraParams)
+	if len(cr.Params.Tools) > 0 {
+		kept := cr.Params.Tools[:0]
+		for i := range cr.Params.Tools {
+			typ := strings.ToLower(strings.TrimSpace(string(cr.Params.Tools[i].Type)))
+			if isWebSearchToolType(typ) {
+				continue
+			}
+			kept = append(kept, cr.Params.Tools[i])
+		}
+		cr.Params.Tools = kept
+	}
+	if isPerplexityProvider(baseProvider) {
+		if cr.Params.ExtraParams == nil {
+			cr.Params.ExtraParams = map[string]any{}
+		}
+		cr.Params.ExtraParams["disable_search"] = true
+	}
+	if stripChoice && cr.Params.ToolChoice != nil {
+		stripChatToolChoice(cr.Params.ToolChoice)
+	}
+}
+
+func stripChatToolChoice(tc *schemas.ChatToolChoice) {
+	if tc.ChatToolChoiceStruct == nil {
+		return
+	}
+	s := tc.ChatToolChoiceStruct
+	if isWebSearchToolType(strings.ToLower(string(s.Type))) {
+		tc.ChatToolChoiceStruct = nil
+		tc.ChatToolChoiceStr = new("auto")
+		return
+	}
+	if s.Type == schemas.ChatToolChoiceTypeAllowedTools && s.AllowedTools != nil {
+		kept := s.AllowedTools.Tools[:0]
+		for _, entry := range s.AllowedTools.Tools {
+			if isWebSearchToolType(strings.ToLower(entry.Type)) {
+				continue
+			}
+			kept = append(kept, entry)
+		}
+		s.AllowedTools.Tools = kept
+	}
+}
+
+func stripResponsesSearch(rr *schemas.BifrostResponsesRequest, dropNova2History, stripChoice bool) {
+	if rr.Params != nil {
+		deleteSearchExtraParams(rr.Params.ExtraParams)
+		if len(rr.Params.Tools) > 0 {
+			rr.Params.Tools = filterResponsesSearchTools(rr.Params.Tools)
+		}
+		if stripChoice && rr.Params.ToolChoice != nil {
+			stripResponsesToolChoice(rr.Params.ToolChoice)
+		}
+	}
+	if dropNova2History && len(rr.Input) > 0 {
+		kept := rr.Input[:0]
+		for i := range rr.Input {
+			if rr.Input[i].Type != nil && *rr.Input[i].Type == schemas.ResponsesMessageTypeWebSearchCall {
+				continue
+			}
+			kept = append(kept, rr.Input[i])
+		}
+		rr.Input = kept
+	}
+}
+
+func filterResponsesSearchTools(tools []schemas.ResponsesTool) []schemas.ResponsesTool {
+	kept := make([]schemas.ResponsesTool, 0, len(tools))
+	for i := range tools {
+		t := tools[i]
+		typ := strings.ToLower(strings.TrimSpace(string(t.Type)))
+		if isWebSearchToolType(typ) {
+			continue
+		}
+		if t.Type == schemas.ResponsesToolTypeNamespace {
+			if t.Name != nil && strings.EqualFold(strings.TrimSpace(*t.Name), "web") {
+				continue
+			}
+			if t.ResponsesToolNamespace != nil {
+				t.Tools = filterResponsesSearchTools(t.Tools)
+			}
+		}
+		kept = append(kept, t)
+	}
+	return kept
+}
+
+func stripResponsesToolChoice(tc *schemas.ResponsesToolChoice) {
+	if tc.ResponsesToolChoiceStruct == nil {
+		return
+	}
+	s := tc.ResponsesToolChoiceStruct
+	if s.Type == schemas.ResponsesToolChoiceTypeWebSearchPreview || isWebSearchToolType(strings.ToLower(string(s.Type))) {
+		tc.ResponsesToolChoiceStruct = nil
+		tc.ResponsesToolChoiceStr = new("auto")
+		return
+	}
+	if s.Type == schemas.ResponsesToolChoiceTypeAllowedTools {
+		kept := s.Tools[:0]
+		for _, d := range s.Tools {
+			if isWebSearchToolType(strings.ToLower(d.Type)) {
+				continue
+			}
+			kept = append(kept, d)
+		}
+		s.Tools = kept
+	}
+}
+
+func remapSearchToolChoice(req *schemas.BifrostRequest, hasClientWebSearchFunc bool) {
+	if req == nil {
+		return
+	}
+	if req.ChatRequest != nil && req.ChatRequest.Params != nil && req.ChatRequest.Params.ToolChoice != nil {
+		remapChatToolChoice(req.ChatRequest.Params.ToolChoice, hasClientWebSearchFunc)
+	}
+	if req.ResponsesRequest != nil && req.ResponsesRequest.Params != nil && req.ResponsesRequest.Params.ToolChoice != nil {
+		remapResponsesToolChoice(req.ResponsesRequest.Params.ToolChoice, hasClientWebSearchFunc)
+	}
+}
+
+func remapChatToolChoice(tc *schemas.ChatToolChoice, hasClientWebSearchFunc bool) {
+	if tc.ChatToolChoiceStruct == nil {
+		return
+	}
+	s := tc.ChatToolChoiceStruct
+	switch {
+	case isWebSearchToolType(strings.ToLower(string(s.Type))):
+		s.Type = schemas.ChatToolChoiceTypeFunction
+		s.Function = &schemas.ChatToolChoiceFunction{Name: CanonicalToolName}
+	case s.Type == schemas.ChatToolChoiceTypeFunction && !hasClientWebSearchFunc &&
+		s.Function != nil && s.Function.Name == clientWebSearchName:
+		s.Function.Name = CanonicalToolName
+	case s.Type == schemas.ChatToolChoiceTypeAllowedTools && s.AllowedTools != nil:
+		for i := range s.AllowedTools.Tools {
+			e := &s.AllowedTools.Tools[i]
+			if isWebSearchToolType(strings.ToLower(e.Type)) ||
+				(!hasClientWebSearchFunc && e.Type == toolTypeFunction && e.Function.Name == clientWebSearchName) {
+				e.Type = toolTypeFunction
+				e.Function.Name = CanonicalToolName
+			}
+		}
+	}
+}
+
+func remapResponsesToolChoice(tc *schemas.ResponsesToolChoice, hasClientWebSearchFunc bool) {
+	if tc.ResponsesToolChoiceStruct == nil {
+		return
+	}
+	s := tc.ResponsesToolChoiceStruct
+	switch {
+	case s.Type == schemas.ResponsesToolChoiceTypeWebSearchPreview || isWebSearchToolType(strings.ToLower(string(s.Type))):
+		s.Type = schemas.ResponsesToolChoiceTypeFunction
+		s.Name = new(CanonicalToolName)
+	case s.Type == schemas.ResponsesToolChoiceTypeFunction && !hasClientWebSearchFunc &&
+		s.Name != nil && *s.Name == clientWebSearchName:
+		s.Name = new(CanonicalToolName)
+	case s.Type == schemas.ResponsesToolChoiceTypeAllowedTools:
+		for i := range s.Tools {
+			d := &s.Tools[i]
+			if isWebSearchToolType(strings.ToLower(d.Type)) ||
+				(!hasClientWebSearchFunc && strings.EqualFold(d.Type, toolTypeFunction) && d.Name != nil && *d.Name == clientWebSearchName) {
+				d.Type = toolTypeFunction
+				d.Name = new(CanonicalToolName)
+			}
+		}
+	}
+}
+
+// applyNativeFilters injects explicit domain filters, clamps explicit max_uses,
+// and pins Anthropic web_search_20250305 unless allow_code_execution_search is true.
+// It returns denyAll=true if intersecting client and policy allowed_domains yields empty.
+func applyNativeFilters(req *schemas.BifrostRequest, baseProvider schemas.ModelProvider, eff EffectivePolicy) (modified, denyAll bool) {
+	if req == nil {
+		return false, false
+	}
+	switch {
+	case req.ChatRequest != nil && req.ChatRequest.Params != nil:
+		return applyChatNativeFilters(req.ChatRequest.Params, baseProvider, eff)
+	case req.ResponsesRequest != nil && req.ResponsesRequest.Params != nil:
+		return applyResponsesNativeFilters(req.ResponsesRequest.Params, baseProvider, eff)
+	default:
+		return false, false
+	}
+}
+
+func applyChatNativeFilters(params *schemas.ChatParameters, baseProvider schemas.ModelProvider, eff EffectivePolicy) (bool, bool) {
+	extraModified, extraMalformed := consumeChatExtraWebSearchOptions(params)
+	if extraMalformed {
+		return false, true
+	}
+	modified, empty := applyChatWebSearchOptionFilters(params.WebSearchOptions, eff)
+	if empty {
+		return false, true
+	}
+	modified = modified || extraModified
+	for i := range params.Tools {
+		t := &params.Tools[i]
+		if !isWebSearchToolType(strings.ToLower(strings.TrimSpace(string(t.Type)))) {
+			continue
+		}
+		m, empty := applyChatSearchToolFilters(t, baseProvider, eff)
+		if empty {
+			return false, true
+		}
+		if m {
+			modified = true
+		}
+	}
+	return modified, false
+}
+
+func applyChatWebSearchOptionFilters(ws *schemas.ChatWebSearchOptions, eff EffectivePolicy) (bool, bool) {
+	if ws == nil || (len(eff.AllowedDomains) == 0 && len(eff.BlockedDomains) == 0) {
+		return false, false
+	}
+	if ws.Filters == nil {
+		ws.Filters = &schemas.ChatWebSearchOptionsFilters{}
+	}
+	modified := false
+	if len(eff.AllowedDomains) > 0 {
+		var empty bool
+		ws.Filters.AllowedDomains, empty = intersectDomainLists(
+			normalizeDomainList(ws.Filters.AllowedDomains), false, eff.AllowedDomains,
+		)
+		if empty {
+			return false, true
+		}
+		modified = true
+	}
+	if len(eff.BlockedDomains) > 0 {
+		ws.Filters.BlockedDomains = unionDomainLists(ws.Filters.BlockedDomains, eff.BlockedDomains)
+		modified = true
+	}
+	return modified, false
+}
+
+func applyChatSearchToolFilters(t *schemas.ChatTool, baseProvider schemas.ModelProvider, eff EffectivePolicy) (bool, bool) {
+	modified := false
+	if baseProvider == schemas.Anthropic && !eff.AllowCodeExecSearch && string(t.Type) != anthropicSafeWebSearchType {
+		t.Type = schemas.ChatToolType(anthropicSafeWebSearchType)
+		modified = true
+	}
+	if len(eff.AllowedDomains) > 0 {
+		var empty bool
+		t.AllowedDomains, empty = intersectDomainLists(normalizeDomainList(t.AllowedDomains), false, eff.AllowedDomains)
+		if empty {
+			return false, true
+		}
+		modified = true
+	}
+	if len(eff.BlockedDomains) > 0 {
+		t.BlockedDomains = unionDomainLists(t.BlockedDomains, eff.BlockedDomains)
+		modified = true
+	}
+	if eff.ExplicitMaxUses != nil {
+		clamped := minIntPtr(t.MaxUses, eff.ExplicitMaxUses)
+		if t.MaxUses == nil || *t.MaxUses != *clamped {
+			t.MaxUses = clamped
+			modified = true
+		}
+	}
+	if modified {
+		t.InvalidateSerialized()
+	}
+	return modified, false
+}
+
+func applyResponsesNativeFilters(params *schemas.ResponsesParameters, baseProvider schemas.ModelProvider, eff EffectivePolicy) (bool, bool) {
+	modified := false
+	for i := range params.Tools {
+		m, empty := applyOneResponsesToolFilters(&params.Tools[i], baseProvider, eff)
+		if empty {
+			return false, true
+		}
+		if m {
+			modified = true
+		}
+	}
+	return modified, false
+}
+
+func applyOneResponsesToolFilters(t *schemas.ResponsesTool, baseProvider schemas.ModelProvider, eff EffectivePolicy) (bool, bool) {
+	if t.Type == schemas.ResponsesToolTypeNamespace && t.ResponsesToolNamespace != nil {
+		return applyNamespaceToolFilters(t.Tools, baseProvider, eff)
+	}
+	if t.Type != schemas.ResponsesToolTypeWebSearch && t.Type != schemas.ResponsesToolTypeWebSearchPreview {
+		return false, false
+	}
+	if t.ResponsesToolWebSearch == nil {
+		t.ResponsesToolWebSearch = &schemas.ResponsesToolWebSearch{}
+	}
+	return applyResponsesWebSearchFilters(t.ResponsesToolWebSearch, baseProvider, eff)
+}
+
+func applyNamespaceToolFilters(tools []schemas.ResponsesTool, baseProvider schemas.ModelProvider, eff EffectivePolicy) (bool, bool) {
+	modified := false
+	for i := range tools {
+		m, empty := applyOneResponsesToolFilters(&tools[i], baseProvider, eff)
+		if empty {
+			return false, true
+		}
+		if m {
+			modified = true
+		}
+	}
+	return modified, false
+}
+
+func applyResponsesWebSearchFilters(ws *schemas.ResponsesToolWebSearch, baseProvider schemas.ModelProvider, eff EffectivePolicy) (bool, bool) {
+	modified := false
+	if baseProvider == schemas.Anthropic && !eff.AllowCodeExecSearch {
+		if ws.Version == nil || *ws.Version != anthropicSafeWebSearchType {
+			ws.Version = new(anthropicSafeWebSearchType)
+			modified = true
+		}
+	}
+	fm, empty := applyResponsesDomainFilters(ws, eff)
+	if empty {
+		return false, true
+	}
+	modified = modified || fm
+	if eff.ExplicitMaxUses != nil {
+		clamped := minIntPtr(ws.MaxUses, eff.ExplicitMaxUses)
+		if ws.MaxUses == nil || *ws.MaxUses != *clamped {
+			ws.MaxUses = clamped
+			modified = true
+		}
+	}
+	return modified, false
+}
+
+func applyResponsesDomainFilters(ws *schemas.ResponsesToolWebSearch, eff EffectivePolicy) (bool, bool) {
+	if len(eff.AllowedDomains) == 0 && len(eff.BlockedDomains) == 0 {
+		return false, false
+	}
+	if ws.Filters == nil {
+		ws.Filters = &schemas.ResponsesToolWebSearchFilters{}
+	}
+	modified := false
+	if len(eff.AllowedDomains) > 0 {
+		var empty bool
+		ws.Filters.AllowedDomains, empty = intersectDomainLists(
+			normalizeDomainList(ws.Filters.AllowedDomains), false, eff.AllowedDomains,
+		)
+		if empty {
+			return false, true
+		}
+		modified = true
+	}
+	if len(eff.BlockedDomains) > 0 {
+		ws.Filters.BlockedDomains = unionDomainLists(ws.Filters.BlockedDomains, eff.BlockedDomains)
+		modified = true
+	}
+	return modified, false
+}
+
+func deleteSearchExtraParams(extra map[string]any) {
+	for k := range extra {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk == extraParamWebSearchOptions || lk == extraParamSearchParameters {
+			delete(extra, k)
+		}
+	}
+}
+
+func consumeChatExtraWebSearchOptions(params *schemas.ChatParameters) (modified, malformed bool) {
+	if params == nil || len(params.ExtraParams) == 0 {
+		return false, false
+	}
+	for k, val := range params.ExtraParams {
+		if strings.ToLower(strings.TrimSpace(k)) != extraParamWebSearchOptions {
+			continue
+		}
+		if params.WebSearchOptions == nil && val != nil {
+			raw, err := json.Marshal(val)
+			if err != nil {
+				return false, true
+			}
+			var ws schemas.ChatWebSearchOptions
+			if err := json.Unmarshal(raw, &ws); err != nil {
+				return false, true
+			}
+			params.WebSearchOptions = &ws
+		}
+		delete(params.ExtraParams, k)
+		modified = true
+	}
+	return modified, false
+}

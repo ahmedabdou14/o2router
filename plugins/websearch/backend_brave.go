@@ -1,0 +1,116 @@
+package websearch
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"maps"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+)
+
+const defaultBraveURL = "https://api.search.brave.com/res/v1/web/search"
+
+type braveBackend struct {
+	name    string
+	baseURL string
+	apiKey  string
+	headers map[string]string
+	client  *http.Client
+}
+
+func newBraveBackend(name string, pc ProviderConfig, client *http.Client) (Backend, error) {
+	if strings.TrimSpace(pc.APIKey) == "" {
+		return nil, errors.New("brave requires api_key")
+	}
+	base := strings.TrimSpace(pc.URL)
+	if base == "" {
+		base = defaultBraveURL
+	}
+	return &braveBackend{
+		name:    name,
+		baseURL: base,
+		apiKey:  pc.APIKey,
+		headers: maps.Clone(pc.Headers),
+		client:  client,
+	}, nil
+}
+
+func (b *braveBackend) Name() string { return b.name }
+
+func (b *braveBackend) Search(ctx context.Context, req SearchRequest) (SearchResponse, error) {
+	u, err := url.Parse(b.baseURL)
+	if err != nil {
+		return SearchResponse{}, err
+	}
+	q := u.Query()
+	q.Set("q", req.Query)
+	if req.MaxResults > 0 {
+		q.Set("count", strconv.Itoa(min(req.MaxResults, hardMaxResults)))
+	}
+	if req.Country != "" {
+		q.Set("country", strings.ToUpper(req.Country))
+	}
+	if fresh := braveFreshness(req.TimeRange); fresh != "" {
+		q.Set("freshness", fresh)
+	}
+	u.RawQuery = q.Encode()
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return SearchResponse{}, err
+	}
+	httpReq.Header.Set("Accept", "application/json")
+	httpReq.Header.Set("X-Subscription-Token", b.apiKey)
+	applyExtraHeaders(httpReq, b.headers)
+
+	body, err := doSearchHTTP(ctx, b.client, httpReq)
+	if err != nil {
+		return SearchResponse{}, err
+	}
+	var decoded struct {
+		Web struct {
+			Results []struct {
+				Title       string `json:"title"`
+				URL         string `json:"url"`
+				Description string `json:"description"`
+				PageAge     string `json:"page_age"`
+				Age         string `json:"age"`
+			} `json:"results"`
+		} `json:"web"`
+	}
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		return SearchResponse{}, err
+	}
+	out := make([]SearchResult, 0, len(decoded.Web.Results))
+	for _, r := range decoded.Web.Results {
+		pub := r.PageAge
+		if pub == "" {
+			pub = r.Age
+		}
+		out = append(out, SearchResult{
+			Title:         r.Title,
+			URL:           r.URL,
+			Snippet:       r.Description,
+			PublishedDate: pub,
+		})
+	}
+	return SearchResponse{Provider: b.name, Results: out}, nil
+}
+
+func braveFreshness(tr string) string {
+	switch strings.ToLower(strings.TrimSpace(tr)) {
+	case "day":
+		return "pd"
+	case "week":
+		return "pw"
+	case "month":
+		return "pm"
+	case "year":
+		return "py"
+	default:
+		return ""
+	}
+}

@@ -13,6 +13,10 @@ import (
 //   - Timeout bounds a whole request.
 //   - AllowPrivate permits loopback and private addresses, but not link-local or
 //     metadata addresses.
+//   - RequirePrivate restricts dials strictly to RFC 1918 IPv4 and RFC 4193 ULA
+//     (plus loopback when AllowLoopback is true), refusing public, CGNAT,
+//     link-local, metadata, and proxy destinations.
+//   - AllowLoopback permits 127.0.0.0/8 and ::1.
 //   - AllowedHosts, when set, is the only list of hosts a client may call. An
 //     entry is a host name or "*.example.com".
 //   - AllowCIDRs permits addresses that are otherwise refused, and DenyCIDRs

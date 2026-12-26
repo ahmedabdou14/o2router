@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
@@ -345,6 +346,10 @@ func (s *clusterSync) applyPlugin(ctx context.Context, ev cluster.Event) error {
 		return err
 	}
 	if rec != nil && rec.Enabled {
+		if s.webSearch != nil && isUnsafeSemanticCachePlacement(rec.Name, rec.Placement, rec.Order) {
+			s.log.Error("o2router: cluster: refused unsafe semantic_cache placement while websearch is active", "plugin", rec.Name)
+			return nil
+		}
 		return s.srv.ReloadPlugin(ctx, rec.Name, rec.Path, rec.Config, rec.Placement, rec.Order)
 	}
 	if !s.srv.Config.IsPluginLoaded(ev.TargetID) {
@@ -406,7 +411,38 @@ var mcpReconnectEvents = map[string]bool{
 	"mcp_client.oauth_completed": true,
 }
 
+func mcpIdentityIsReserved(id, name string) bool {
+	return id == mcp.BifrostMCPClientKey || name == mcp.BifrostMCPClientKey
+}
+
+func (s *clusterSync) isReservedWebSearchMCPClient(ctx context.Context, id string) bool {
+	if s == nil || s.webSearch == nil || id == "" {
+		return false
+	}
+	if id == mcp.BifrostMCPClientKey {
+		return true
+	}
+	if s.srv == nil || s.srv.Config == nil {
+		return false
+	}
+	if live := s.srv.Config.LiveStore; live != nil {
+		if rec, ok := live.Collections.MCPClients.Get(id); ok && mcpIdentityIsReserved(rec.Config.ID, rec.Config.Name) {
+			return true
+		}
+	}
+	if store := s.srv.Config.ConfigStore; store != nil {
+		if row, err := store.GetMCPClientByID(ctx, id); err == nil && row != nil && mcpIdentityIsReserved(row.ClientID, row.Name) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *clusterSync) applyMCPClient(ctx context.Context, ev cluster.Event) error {
+	if s.isReservedWebSearchMCPClient(ctx, ev.TargetID) {
+		s.log.Error("o2router: cluster: skipped reserved internal MCP client event while websearch is active", "client_id", ev.TargetID)
+		return nil
+	}
 	grants := s.grantingKeys(ctx, ev.TargetID)
 	err := s.syncMCPClient(ctx, ev.TargetID, deleted(ev), mcpReconnectEvents[ev.Type])
 	// A re-registration that replaced the OAuth client invalidated the shared
@@ -459,6 +495,10 @@ func (s *clusterSync) grantingKeys(ctx context.Context, clientID string) []strin
 // syncMCPClient adds, updates, reconnects or removes one MCP client so it
 // matches its row.
 func (s *clusterSync) syncMCPClient(ctx context.Context, id string, remove, reconnect bool) error {
+	if s.isReservedWebSearchMCPClient(ctx, id) {
+		s.log.Error("o2router: cluster: skipped reserved internal MCP client sync while websearch is active", "client_id", id)
+		return nil
+	}
 	live := s.srv.Config.LiveStore.Collections.MCPClients
 	before, held := live.Get(id)
 	stored := false

@@ -28,9 +28,11 @@ func (p *Plugin) PreMCPHook(ctx *schemas.BifrostContext, req *schemas.BifrostMCP
 		rec.callSiteID = parent.callSiteID
 	}
 	rec.id = id
+	root := ctx.Root()
+	rec.root = root
+	rec.done = make(chan struct{})
 	rec.state.Store(stateWaiting)
 	ctx.SetValue(toolRecordKey{}, rec)
-	root := ctx.Root()
 	p.open.add(rec, root)
 	rec.abandon.Watch(root, func() { p.abandon(root, rec) })
 	return req, nil, nil
@@ -38,20 +40,17 @@ func (p *Plugin) PreMCPHook(ctx *schemas.BifrostContext, req *schemas.BifrostMCP
 
 func (p *Plugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schemas.BifrostMCPResponse, err *schemas.BifrostError) (*schemas.BifrostMCPResponse, *schemas.BifrostError, error) {
 	rec, ok := ctx.Value(toolRecordKey{}).(*usageRecord)
-	if !ok {
+	if !ok || rec == nil {
 		return resp, err, nil
 	}
-	if _, won := rec.transitionToEnded(); won {
-		defer p.release(rec)
-		outcome := OutcomeSuccess
-		switch {
-		case ctx.Err() != nil:
-			outcome = OutcomeCancelled
-		case err != nil || toolFailed(resp):
-			outcome = OutcomeFailed
-		}
-		p.emit(p.buildEvent(ctx, rec, outcome, nil))
+	outcome := OutcomeSuccess
+	switch {
+	case ctx.Err() != nil:
+		outcome = OutcomeCancelled
+	case err != nil || toolFailed(resp):
+		outcome = OutcomeFailed
 	}
+	p.claimMCPTerminal(ctx, rec, outcome)
 	return resp, err, nil
 }
 
