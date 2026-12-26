@@ -55,6 +55,9 @@ func (b *tavilyBackend) Search(ctx context.Context, req SearchRequest) (SearchRe
 	if req.TimeRange != "" {
 		payload["time_range"] = req.TimeRange
 	}
+	if country := tavilyCountryName(req.Country); country != "" {
+		payload["country"] = country
+	}
 	headers := maps.Clone(b.headers)
 	if headers == nil {
 		headers = map[string]string{}
@@ -90,4 +93,67 @@ func (b *tavilyBackend) Search(ctx context.Context, req SearchRequest) (SearchRe
 		})
 	}
 	return SearchResponse{Provider: b.name, Results: out}, nil
+}
+
+var tavilyCountryByISO2 = map[string]string{
+	"AE": "united arab emirates",
+	"AR": "argentina",
+	"AT": "austria",
+	"AU": "australia",
+	"BE": "belgium",
+	"BG": "bulgaria",
+	"BR": "brazil",
+	"CA": "canada",
+	"CH": "switzerland",
+	"CL": "chile",
+	"CN": "china",
+	"CO": "colombia",
+	"CZ": "czech republic",
+	"DE": "germany",
+	"DK": "denmark",
+	"EG": "egypt",
+	"ES": "spain",
+	"FI": "finland",
+	"FR": "france",
+	"GB": "united kingdom",
+	"GR": "greece",
+	"HK": "hong kong",
+	"HR": "croatia",
+	"HU": "hungary",
+	"ID": "indonesia",
+	"IE": "ireland",
+	"IL": "israel",
+	"IN": "india",
+	"IT": "italy",
+	"JP": "japan",
+	"KE": "kenya",
+	"KR": "south korea",
+	"MA": "morocco",
+	"MX": "mexico",
+	"MY": "malaysia",
+	"NG": "nigeria",
+	"NL": "netherlands",
+	"NO": "norway",
+	"NZ": "new zealand",
+	"PH": "philippines",
+	"PK": "pakistan",
+	"PL": "poland",
+	"PT": "portugal",
+	"RO": "romania",
+	"SA": "saudi arabia",
+	"SE": "sweden",
+	"SG": "singapore",
+	"SK": "slovakia",
+	"TH": "thailand",
+	"TR": "turkey",
+	"TW": "taiwan",
+	"UA": "ukraine",
+	"UK": "united kingdom",
+	"US": "united states",
+	"VN": "vietnam",
+	"ZA": "south africa",
+}
+
+func tavilyCountryName(iso2 string) string {
+	return tavilyCountryByISO2[strings.ToUpper(strings.TrimSpace(iso2))]
 }

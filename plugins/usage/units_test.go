@@ -11,6 +11,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/ahmedabdou14/o2router/internal/usagemeta"
+	"github.com/ahmedabdou14/o2router/internal/websearchctx"
 	"github.com/ahmedabdou14/o2router/plugins/usage"
 )
 
@@ -80,6 +81,115 @@ func TestCloudEventLabelMaskAlsoMasksSubject(t *testing.T) {
 			t.Fatalf("mask %v: %+v", fields, got)
 		}
 	}
+}
+
+func TestWebSearchCallMetering(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name         string
+		rt           schemas.RequestType
+		gatewayCalls int
+		resp         *schemas.BifrostResponse
+		want         int
+	}{
+		{
+			name: "native_chat_tool_usage",
+			rt:   schemas.ChatCompletionRequest,
+			resp: &schemas.BifrostResponse{
+				ChatResponse: &schemas.BifrostChatResponse{
+					Usage: &schemas.BifrostLLMUsage{
+						PromptTokens:     10,
+						CompletionTokens: 5,
+						ToolUsage:        &schemas.ToolUsage{WebSearch: &schemas.WebSearchToolUsage{NumRequests: 2}},
+					},
+				},
+			},
+			want: 2,
+		},
+		{
+			name: "native_responses_mirrored_tool_usage",
+			rt:   schemas.ResponsesRequest,
+			resp: &schemas.BifrostResponse{
+				ResponsesResponse: &schemas.BifrostResponsesResponse{
+					ToolUsage: &schemas.ToolUsage{WebSearch: &schemas.WebSearchToolUsage{NumRequests: 3}},
+					Usage: &schemas.ResponsesResponseUsage{
+						InputTokens:  12,
+						OutputTokens: 8,
+						ToolUsage:    &schemas.ToolUsage{WebSearch: &schemas.WebSearchToolUsage{NumRequests: 3}},
+					},
+				},
+			},
+			want: 3,
+		},
+		{
+			name: "native_xai_server_side_tool_details",
+			rt:   schemas.ResponsesRequest,
+			resp: &schemas.BifrostResponse{
+				ResponsesResponse: &schemas.BifrostResponsesResponse{
+					Usage: &schemas.ResponsesResponseUsage{
+						InputTokens:  15,
+						OutputTokens: 9,
+						ServerSideToolUsageDetails: &schemas.ResponsesServerSideToolUsageDetails{
+							WebSearchCalls: 4,
+						},
+					},
+				},
+			},
+			want: 4,
+		},
+		{
+			name:         "gateway_tracker_counts_without_mutating_provider_usage",
+			rt:           schemas.ChatCompletionRequest,
+			gatewayCalls: 2,
+			resp: &schemas.BifrostResponse{
+				ChatResponse: &schemas.BifrostChatResponse{
+					Usage: &schemas.BifrostLLMUsage{PromptTokens: 20, CompletionTokens: 10},
+				},
+			},
+			want: 2,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			p, sink := newCapturePlugin(t)
+			ctx := requestCtx(t.Context())
+			if tt.gatewayCalls > 0 {
+				tr := websearchctx.ResetTracker(ctx)
+				for range tt.gatewayCalls {
+					tr.MarkExecuted()
+				}
+			}
+			_, _, _ = p.PreLLMHook(ctx, &schemas.BifrostRequest{RequestType: tt.rt})
+			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+			_, _, _ = p.PostLLMHook(ctx, tt.resp, nil)
+			ev := onlyEvent(t, p, sink)
+			data := usage.NewCloudEvent(ev).Data
+			if ev.WebSearchCalls != tt.want || data.WebSearchCalls != tt.want {
+				t.Fatalf("WebSearchCalls: ev=%d ce=%d, want %d", ev.WebSearchCalls, data.WebSearchCalls, tt.want)
+			}
+		})
+	}
+
+	t.Run("mcp_tool_event_does_not_inherit_gateway_search_count", func(t *testing.T) {
+		t.Parallel()
+		p, sink := newCapturePlugin(t)
+		ctx := requestCtx(t.Context())
+		tr := websearchctx.ResetTracker(ctx)
+		tr.MarkExecuted()
+		req := &schemas.BifrostMCPRequest{
+			RequestType: schemas.MCPRequestTypeExecuteTool,
+			ChatAssistantMessageToolCall: &schemas.ChatAssistantMessageToolCall{
+				Function: schemas.ChatAssistantMessageToolCallFunction{Name: new("bifrostInternal-o2_web_search")},
+			},
+		}
+		_, _, _ = p.PreMCPHook(ctx, req)
+		_, _, _ = p.PostMCPHook(ctx, &schemas.BifrostMCPResponse{ChatMessage: &schemas.ChatMessage{}}, nil)
+		ev := onlyEvent(t, p, sink)
+		if ev.WebSearchCalls != 0 {
+			t.Fatalf("mcp_tool_call event inherited WebSearchCalls=%d, want 0", ev.WebSearchCalls)
+		}
+	})
 }
 
 func TestEmptyCloudEventMaskSurvivesConfigRoundTrip(t *testing.T) {

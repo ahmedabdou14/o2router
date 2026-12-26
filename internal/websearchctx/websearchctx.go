@@ -61,23 +61,35 @@ type (
 	trackerKey          struct{}
 )
 
-// ExecutionTracker records whether a gateway-managed web search executed during
-// the current request attempt. One fresh pointer is installed per request in
-// PreRequestHook so child contexts inherit the shared atomic flag.
+// ExecutionTracker records whether and how many times a gateway-managed web
+// search executed during the current request attempt. One fresh pointer is
+// installed per request in PreRequestHook so child contexts inherit the shared
+// atomic counters.
 type ExecutionTracker struct {
 	executed atomic.Bool
+	count    atomic.Int32
 }
 
-// MarkExecuted marks that at least one gateway web search ran on this tracker.
+// MarkExecuted marks that a gateway web search ran on this tracker and
+// increments the attempt's search call count.
 func (t *ExecutionTracker) MarkExecuted() {
 	if t != nil {
 		t.executed.Store(true)
+		t.count.Add(1)
 	}
 }
 
 // Executed reports whether MarkExecuted has been called on this tracker.
 func (t *ExecutionTracker) Executed() bool {
 	return t != nil && t.executed.Load()
+}
+
+// Count returns how many gateway web search calls ran on this tracker.
+func (t *ExecutionTracker) Count() int {
+	if t == nil {
+		return 0
+	}
+	return int(t.count.Load())
 }
 
 // ResetTracker installs a fresh ExecutionTracker on ctx and returns it.
@@ -101,6 +113,11 @@ func Tracker(ctx context.Context) *ExecutionTracker {
 // Executed reports whether ctx has an ExecutionTracker that executed a gateway search.
 func Executed(ctx context.Context) bool {
 	return Tracker(ctx).Executed()
+}
+
+// Count returns how many gateway web search calls ran on ctx's ExecutionTracker.
+func Count(ctx context.Context) int {
+	return Tracker(ctx).Count()
 }
 
 // SetJWTSensitivity records a verified JWT sensitivity tier on ctx.

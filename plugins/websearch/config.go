@@ -240,7 +240,7 @@ func validateExtraTools(tools []ToolConfig, knownProviders map[string]bool) ([]S
 	specs := make([]SyntheticToolSpec, 0, 1+len(tools))
 	specs = append(specs, SyntheticToolSpec{
 		Name:        CanonicalToolName,
-		Description: "Search the public or configured internal web for current information and return structured results.",
+		Description: "Search the public or configured internal web for current information and return structured results. Cite factual claims inline using markdown links with the exact returned URLs (for example [Title](https://example.com)). Never invent URLs.",
 		IsCanonical: true,
 	})
 	for i, tc := range tools {

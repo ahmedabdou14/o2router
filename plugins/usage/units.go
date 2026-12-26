@@ -70,13 +70,58 @@ func (e *Event) recordResponseUnits(r *schemas.BifrostResponse, failure *schemas
 		u := r.ImageGenerationStreamResponse.Usage
 		e.InputTokens, e.OutputTokens = max(u.InputTokens, 0), max(u.OutputTokens, 0)
 	}
+	if n := responseNativeWebSearchCalls(r); n > 0 {
+		e.WebSearchCalls += n
+	}
 	if e.Outcome == OutcomeUnknown && e.hasResponseUnits() {
 		e.Outcome = OutcomeSuccess
 	}
 }
 
 func (e *Event) hasResponseUnits() bool {
-	return e.ImageCount > 0 || e.AudioSeconds > 0 || e.Characters > 0 || e.HasTokens()
+	return e.ImageCount > 0 || e.AudioSeconds > 0 || e.Characters > 0 || e.WebSearchCalls > 0 || e.HasTokens()
+}
+
+func responseNativeWebSearchCalls(r *schemas.BifrostResponse) int {
+	if r == nil {
+		return 0
+	}
+	switch {
+	case r.ChatResponse != nil:
+		return llmUsageWebSearchCalls(r.ChatResponse.Usage)
+	case r.ResponsesResponse != nil:
+		return responsesWebSearchCalls(r.ResponsesResponse)
+	case r.ResponsesStreamResponse != nil:
+		return responsesWebSearchCalls(r.ResponsesStreamResponse.Response)
+	default:
+		return 0
+	}
+}
+
+func llmUsageWebSearchCalls(u *schemas.BifrostLLMUsage) int {
+	if u == nil || u.ToolUsage == nil || u.ToolUsage.WebSearch == nil {
+		return 0
+	}
+	return max(u.ToolUsage.WebSearch.NumRequests, 0)
+}
+
+func responsesWebSearchCalls(rr *schemas.BifrostResponsesResponse) int {
+	if rr == nil {
+		return 0
+	}
+	n := 0
+	if rr.ToolUsage != nil && rr.ToolUsage.WebSearch != nil {
+		n = max(n, rr.ToolUsage.WebSearch.NumRequests)
+	}
+	if rr.Usage != nil {
+		if rr.Usage.ToolUsage != nil && rr.Usage.ToolUsage.WebSearch != nil {
+			n = max(n, rr.Usage.ToolUsage.WebSearch.NumRequests)
+		}
+		if rr.Usage.ServerSideToolUsageDetails != nil {
+			n = max(n, rr.Usage.ServerSideToolUsageDetails.WebSearchCalls)
+		}
+	}
+	return n
 }
 
 func (e *Event) speechUnits(u *schemas.SpeechUsage) {

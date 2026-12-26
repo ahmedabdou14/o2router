@@ -371,7 +371,7 @@ func (p *Plugin) releaseAdded(ctx *schemas.BifrostContext, holder *maskingHolder
 		replaceBody(resp, refusal)
 		return
 	}
-	if len(clean) == 0 {
+	if clean.empty() {
 		return
 	}
 	v, err := decodeOutput(resp.Body)

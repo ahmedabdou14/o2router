@@ -23,25 +23,26 @@ func TestTrackerLifecycle(t *testing.T) {
 	t.Parallel()
 
 	ctx := newMapCtx()
-	if Executed(ctx) {
-		t.Fatal("fresh ctx must not report executed")
+	if Executed(ctx) || Count(ctx) != 0 {
+		t.Fatalf("fresh ctx must not report executed or nonzero count (got %d)", Count(ctx))
 	}
 
 	first := ResetTracker(ctx)
-	if Executed(ctx) {
-		t.Fatal("reset tracker must start false")
+	if Executed(ctx) || Count(ctx) != 0 {
+		t.Fatalf("reset tracker must start false and 0 (got %d)", Count(ctx))
 	}
 	first.MarkExecuted()
-	if !Executed(ctx) {
-		t.Fatal("marked tracker must report executed")
+	first.MarkExecuted()
+	if !Executed(ctx) || Count(ctx) != 2 {
+		t.Fatalf("marked tracker must report executed and count=2 (got %v, %d)", Executed(ctx), Count(ctx))
 	}
 
 	second := ResetTracker(ctx)
-	if Executed(ctx) {
-		t.Fatal("new tracker must isolate reused context")
+	if Executed(ctx) || Count(ctx) != 0 {
+		t.Fatalf("new tracker must isolate reused context (got %v, %d)", Executed(ctx), Count(ctx))
 	}
-	if !first.Executed() || second.Executed() {
-		t.Fatal("trackers must remain independent")
+	if !first.Executed() || first.Count() != 2 || second.Executed() || second.Count() != 0 {
+		t.Fatalf("trackers must remain independent: first=(%v,%d) second=(%v,%d)", first.Executed(), first.Count(), second.Executed(), second.Count())
 	}
 }
 

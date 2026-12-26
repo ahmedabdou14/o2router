@@ -9,9 +9,23 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/ahmedabdou14/o2router/plugin"
+)
+
+const (
+	defaultCooldown429   = 5 * time.Second
+	maxCooldownDuration  = 60 * time.Second
+	maxSiteFilterDomains = 5
+
+	timeRangeDay   = "day"
+	timeRangeWeek  = "week"
+	timeRangeMonth = "month"
+	timeRangeYear  = "year"
 )
 
 // ErrFallback marks a backend error as eligible for failover to the next backend
@@ -19,6 +33,137 @@ import (
 // 429, and 5xx responses with ErrFallback; other 4xx errors and context.Canceled
 // stop failover.
 var ErrFallback = errors.New("websearch: fallback")
+
+type retryAfterError struct {
+	status     int
+	retryAfter time.Duration
+}
+
+func (e *retryAfterError) Error() string {
+	if e.retryAfter > 0 {
+		return fmt.Sprintf("search backend HTTP %d (retry after %s): %v", e.status, e.retryAfter, ErrFallback)
+	}
+	return fmt.Sprintf("search backend HTTP %d: %v", e.status, ErrFallback)
+}
+
+func (e *retryAfterError) Unwrap() error { return ErrFallback }
+
+type backendCooldowns struct {
+	mu    sync.Mutex
+	until map[string]time.Time
+	now   func() time.Time
+}
+
+func newBackendCooldowns(now func() time.Time) *backendCooldowns {
+	if now == nil {
+		now = time.Now
+	}
+	return &backendCooldowns{
+		until: map[string]time.Time{},
+		now:   now,
+	}
+}
+
+func (c *backendCooldowns) record(name string, dur time.Duration) {
+	if c == nil || name == "" || dur <= 0 {
+		return
+	}
+	if dur > maxCooldownDuration {
+		dur = maxCooldownDuration
+	}
+	deadline := c.now().Add(dur)
+	c.mu.Lock()
+	if existing, ok := c.until[name]; !ok || deadline.After(existing) {
+		c.until[name] = deadline
+	}
+	c.mu.Unlock()
+}
+
+func (c *backendCooldowns) clear(name string) {
+	if c == nil || name == "" {
+		return
+	}
+	c.mu.Lock()
+	delete(c.until, name)
+	c.mu.Unlock()
+}
+
+// orderEligible skips cooled backends while at least one healthy backend remains
+// in the chain; if every backend is cooled down, it preserves the original order.
+func (c *backendCooldowns) orderEligible(backends []registeredBackend) []registeredBackend {
+	if c == nil || len(backends) <= 1 {
+		return backends
+	}
+	now := c.now()
+	c.mu.Lock()
+	ready := make([]registeredBackend, 0, len(backends))
+	for _, b := range backends {
+		if deadline, ok := c.until[b.name]; ok {
+			if now.Before(deadline) {
+				continue
+			}
+			delete(c.until, b.name)
+		}
+		ready = append(ready, b)
+	}
+	c.mu.Unlock()
+	if len(ready) == 0 {
+		return backends
+	}
+	return ready
+}
+
+func parseRetryAfter(header string, status int, now time.Time) time.Duration {
+	if raw := strings.TrimSpace(header); raw != "" {
+		if secs, err := strconv.Atoi(raw); err == nil {
+			if secs <= 0 {
+				return 0
+			}
+			return min(time.Duration(secs)*time.Second, maxCooldownDuration)
+		}
+		if ts, err := http.ParseTime(raw); err == nil {
+			return clampRetryAfterDuration(ts.Sub(now))
+		}
+	}
+	if status == http.StatusTooManyRequests {
+		return defaultCooldown429
+	}
+	return 0
+}
+
+func clampRetryAfterDuration(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	return min(d, maxCooldownDuration)
+}
+
+func appendSiteFilterQuery(query string, allowed []string) string {
+	if len(allowed) == 0 || len(allowed) > maxSiteFilterDomains {
+		return query
+	}
+	if strings.Contains(strings.ToLower(query), "site:") {
+		return query
+	}
+	parts := make([]string, 0, len(allowed))
+	for _, raw := range allowed {
+		d := strings.TrimSpace(strings.ToLower(raw))
+		d = strings.TrimPrefix(d, "*.")
+		d = strings.TrimPrefix(d, ".")
+		if d == "" || strings.ContainsAny(d, " \t\r\n/\\") {
+			continue
+		}
+		parts = append(parts, "site:"+d)
+	}
+	switch len(parts) {
+	case 0:
+		return query
+	case 1:
+		return query + " " + parts[0]
+	default:
+		return query + " (" + strings.Join(parts, " OR ") + ")"
+	}
+}
 
 // SearchRequest describes one gateway-managed web search invocation.
 type SearchRequest struct {
@@ -104,7 +249,8 @@ type registeredBackend struct {
 }
 
 type chainBackend struct {
-	backends []registeredBackend
+	backends  []registeredBackend
+	cooldowns *backendCooldowns
 }
 
 func (c *chainBackend) Name() string {
@@ -115,17 +261,28 @@ func (c *chainBackend) Name() string {
 }
 
 func (c *chainBackend) Search(ctx context.Context, req SearchRequest) (SearchResponse, error) {
+	candidates := c.backends
+	if c.cooldowns != nil {
+		candidates = c.cooldowns.orderEligible(c.backends)
+	}
 	var lastErr error
-	for _, entry := range c.backends {
+	for _, entry := range candidates {
 		if err := ctx.Err(); err != nil {
 			return SearchResponse{}, err
 		}
 		resp, err := entry.backend.Search(ctx, req)
 		if err == nil {
+			if c.cooldowns != nil {
+				c.cooldowns.clear(entry.name)
+			}
 			if resp.Provider == "" {
 				resp.Provider = entry.name
 			}
 			return resp, nil
+		}
+		var ra *retryAfterError
+		if c.cooldowns != nil && errors.As(err, &ra) && ra.retryAfter > 0 {
+			c.cooldowns.record(entry.name, ra.retryAfter)
 		}
 		lastErr = err
 		if !errors.Is(err, ErrFallback) || errors.Is(err, context.Canceled) {
@@ -250,6 +407,9 @@ func doSearchHTTP(ctx context.Context, client *http.Client, req *http.Request) (
 	}
 
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError {
+		if retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), resp.StatusCode, time.Now()); retryAfter > 0 {
+			return nil, &retryAfterError{status: resp.StatusCode, retryAfter: retryAfter}
+		}
 		return nil, fmt.Errorf("search backend HTTP %d: %w", resp.StatusCode, ErrFallback)
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {

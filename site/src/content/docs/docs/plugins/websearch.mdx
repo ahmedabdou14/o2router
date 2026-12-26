@@ -31,11 +31,25 @@ Set `llm_provider_modes` to override the global mode per LLM provider, and use `
 - **Sensitivity ceilings**: configure `sensitivity_levels`, `default_sensitivity`, and `max_sensitivity` to block search on confidential or restricted requests. Verified JWT sensitivity claims take precedence over caller headers.
 - **PII protection**: `plugins.websearch` runs at `PreBuiltin` order `-190`, after `plugins.pii` (`-200`), so masked input tokens reach search backends instead of raw PII.
 
-## Backends and Go SDK
+## Citations, sources, and client options
 
-Built-in backend types are `searxng`, `brave`, `tavily`, `exa`, `custom` (HTTPS JSON with dot-path result extraction), and `sdk`.
+When O2 Router executes a search through a gateway-managed backend, it preserves caller search constraints (`allowed_domains`, `blocked_domains`, `max_uses`, `search_context_size`, `user_location.approximate.country`, `time_range_filter`, Perplexity `search_recency_filter`/`search_domain_filter`, and `openrouter:web_search`). Caller domain lists are intersected with policy allowlists and unioned with policy blocklists; `max_uses` is clamped to the policy ceiling.
+
+Gateway search responses include grounded `url_citation` annotations with UTF-8 byte offsets (`start_index`, `end_index`) matching only URLs returned by the sanitized search catalog:
+
+- **Chat Completions** (`/v1/chat/completions`): attaches `url_citation` annotations on `choices[].message.annotations` (unary) and on the finishing `choices[].delta.annotations` chunk (streaming).
+- **Responses** (`/v1/responses`): prepends `web_search_call` items and attaches `url_citation` annotations to `output_text` blocks. Pass `include: ["web_search_call.action.sources"]` to include the full list of fetched URLs on `web_search_call.action.sources`.
+- **Anthropic and Gemini wires** (`/anthropic/v1/messages`, Gemini `generateContent`): populates `web_search_call` sources and cited text spans so Bifrost translates them into Anthropic `server_tool_use` / `web_search_tool_result` / `citations` blocks and Gemini `groundingMetadata`.
+
+When provider-native search runs under domain rules, O2 Router also strips disallowed URLs from returned citations and search sources. When `plugins.pii` runs alongside web search, `encrypted_index` fields are preserved and `url_citation` byte offsets are remapped across both output redaction and input restoration.
+
+## Backends, failover, and metering
+
+Built-in backend types are `searxng`, `brave`, `tavily`, `exa`, `custom` (HTTPS JSON with dot-path result extraction), and `sdk`. HTTP `429` and `503` responses with `Retry-After` headers place the rate-limited backend on a temporary per-backend cooldown (capped at 60 seconds, defaulting to 5 seconds on `429`) so subsequent calls fail over immediately to healthy backends in the chain.
 
 Go embedders can register custom search backends or wrap built-in chains using `o2router.WithFactory(websearch.Factory(...))` with `websearch.WithBackend`, `websearch.WrapBackend`, and `websearch.WrapChain`. Return an error wrapped with `websearch.ErrFallback` to continue to the next backend in the chain.
+
+When `plugins.usage` is enabled, settled usage events and CloudEvents payloads record both gateway-managed and provider-native search calls in `web_search_calls`.
 
 ## Check the result
 

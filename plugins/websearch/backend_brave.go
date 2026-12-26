@@ -46,7 +46,7 @@ func (b *braveBackend) Search(ctx context.Context, req SearchRequest) (SearchRes
 		return SearchResponse{}, err
 	}
 	q := u.Query()
-	q.Set("q", req.Query)
+	q.Set("q", appendSiteFilterQuery(req.Query, req.AllowedDomains))
 	if req.MaxResults > 0 {
 		q.Set("count", strconv.Itoa(min(req.MaxResults, hardMaxResults)))
 	}
@@ -102,13 +102,13 @@ func (b *braveBackend) Search(ctx context.Context, req SearchRequest) (SearchRes
 
 func braveFreshness(tr string) string {
 	switch strings.ToLower(strings.TrimSpace(tr)) {
-	case "day":
+	case timeRangeDay:
 		return "pd"
-	case "week":
+	case timeRangeWeek:
 		return "pw"
-	case "month":
+	case timeRangeMonth:
 		return "pm"
-	case "year":
+	case timeRangeYear:
 		return "py"
 	default:
 		return ""

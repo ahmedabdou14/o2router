@@ -76,7 +76,7 @@ func (p *Plugin) PreMCPHook(
 		tracker.MarkExecuted()
 	}
 
-	searchReq, parseErr := p.parseSearchToolArgs(req, eff, toolSpec)
+	searchReq, parseErr := p.parseSearchToolArgs(req, decision, eff, toolSpec)
 	if parseErr != nil {
 		p.recordBackendCall(modelTool, "", "invalid_args")
 		return req, buildMCPToolResult(req, rawTool, parseErr.Error(), true), nil
@@ -93,7 +93,7 @@ func (p *Plugin) PreMCPHook(
 		return req, buildMCPToolResult(req, rawTool, msg, true), nil
 	}
 
-	return req, p.executeBoundedSearch(ctx, req, rawTool, modelTool, eff, searchReq, backends), nil
+	return req, p.executeBoundedSearch(ctx, req, decision, rawTool, modelTool, eff, searchReq, backends), nil
 }
 
 // PostMCPHook passes MCP responses through unchanged.
@@ -196,6 +196,9 @@ func (p *Plugin) consumeSearchBudget(
 	if spec.MaxUses != nil && *spec.MaxUses < budget {
 		budget = *spec.MaxUses
 	}
+	if decision != nil && decision.clientOpts.maxUses != nil && *decision.clientOpts.maxUses < budget {
+		budget = *decision.clientOpts.maxUses
+	}
 	if budget <= 0 {
 		return false
 	}
@@ -207,6 +210,7 @@ func (p *Plugin) consumeSearchBudget(
 
 func (p *Plugin) parseSearchToolArgs(
 	req *schemas.BifrostMCPRequest,
+	decision *attemptDecision,
 	eff EffectivePolicy,
 	spec SyntheticToolSpec,
 ) (SearchRequest, error) {
@@ -218,7 +222,11 @@ func (p *Plugin) parseSearchToolArgs(
 	if query == "" {
 		return SearchRequest{}, errors.New("search query is required")
 	}
-	maxRes := p.cfg.MaxResults
+	var clientOpts clientSearchOptions
+	if decision != nil {
+		clientOpts = decision.clientOpts
+	}
+	maxRes := contextSizeMaxResults(clientOpts.contextSize, p.cfg.MaxResults)
 	if args.MaxResults > 0 && args.MaxResults < maxRes {
 		maxRes = args.MaxResults
 	}
@@ -230,14 +238,22 @@ func (p *Plugin) parseSearchToolArgs(
 			return SearchRequest{}, errors.New("requested domains are disallowed by policy")
 		}
 	}
+	country := strings.TrimSpace(args.Country)
+	if country == "" {
+		country = clientOpts.country
+	}
+	timeRange := normalizeTimeRange(args.TimeRange)
+	if timeRange == "" {
+		timeRange = clientOpts.timeRange
+	}
 	_ = spec
 	return SearchRequest{
 		Query:          query,
 		MaxResults:     maxRes,
 		AllowedDomains: allowed,
 		BlockedDomains: slices.Clone(eff.BlockedDomains),
-		Country:        strings.TrimSpace(args.Country),
-		TimeRange:      normalizeTimeRange(args.TimeRange),
+		Country:        country,
+		TimeRange:      timeRange,
 	}, nil
 }
 
@@ -246,6 +262,12 @@ func decodeToolArgs(raw any) (searchToolArgs, error) {
 	switch v := raw.(type) {
 	case nil:
 		return args, nil
+	case *string:
+		if v == nil || strings.TrimSpace(*v) == "" {
+			return args, nil
+		}
+		err := json.Unmarshal([]byte(*v), &args)
+		return args, err
 	case string:
 		if strings.TrimSpace(v) == "" {
 			return args, nil
@@ -270,7 +292,7 @@ func decodeToolArgs(raw any) (searchToolArgs, error) {
 
 func normalizeTimeRange(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "day", "week", "month", "year":
+	case timeRangeDay, timeRangeWeek, timeRangeMonth, timeRangeYear:
 		return strings.ToLower(strings.TrimSpace(raw))
 	default:
 		return ""
@@ -293,6 +315,7 @@ func (p *Plugin) resolveToolChain(decision *attemptDecision, eff EffectivePolicy
 func (p *Plugin) executeBoundedSearch(
 	ctx *schemas.BifrostContext,
 	req *schemas.BifrostMCPRequest,
+	decision *attemptDecision,
 	rawTool, modelTool string,
 	eff EffectivePolicy,
 	searchReq SearchRequest,
@@ -309,7 +332,7 @@ func (p *Plugin) executeBoundedSearch(
 		return buildMCPToolResult(req, rawTool, cancelledErrorText(callCtx.Err()), true)
 	}
 
-	chain := applyMiddlewares(&chainBackend{backends: backends}, p.chainMWs)
+	chain := applyMiddlewares(&chainBackend{backends: backends, cooldowns: p.cooldowns}, p.chainMWs)
 	ch := make(chan backendCallResult, 1)
 	go func() {
 		defer func() {
@@ -327,7 +350,7 @@ func (p *Plugin) executeBoundedSearch(
 
 	select {
 	case res := <-ch:
-		return p.finishSearchResult(ctx, req, rawTool, modelTool, eff, searchReq, res, time.Since(start))
+		return p.finishSearchResult(ctx, req, decision, rawTool, modelTool, eff, searchReq, res, time.Since(start))
 	case <-callCtx.Done():
 		p.abandonedCount.Add(1)
 		if p.metrics.backendAbandonedTotal != nil {
@@ -345,12 +368,17 @@ func (p *Plugin) executeBoundedSearch(
 func (p *Plugin) finishSearchResult(
 	ctx *schemas.BifrostContext,
 	req *schemas.BifrostMCPRequest,
+	decision *attemptDecision,
 	rawTool, modelTool string,
 	eff EffectivePolicy,
 	searchReq SearchRequest,
 	res backendCallResult,
 	latency time.Duration,
 ) *schemas.MCPPluginShortCircuit {
+	callID := ""
+	if ptr := extractToolCallID(req); ptr != nil {
+		callID = *ptr
+	}
 	if res.err != nil {
 		status := "error"
 		msg := "web search backend error"
@@ -361,12 +389,13 @@ func (p *Plugin) finishSearchResult(
 			status = "cancelled"
 			msg = "search cancelled"
 		}
+		decision.recordSearchCall(callID, searchReq.Query, "failed", nil)
 		p.recordBackendCall(modelTool, res.resp.Provider, status)
 		p.logSearchAudit("gateway", res.resp.Provider, modelTool, 0, status, latency)
 		return buildMCPToolResult(req, rawTool, msg, true)
 	}
 
-	encoded, count := sanitizeResults(
+	encoded, kept := sanitizeResultsDetailed(
 		res.resp,
 		searchReq.AllowedDomains,
 		eff.AllowedDomainsDenyAll,
@@ -374,11 +403,12 @@ func (p *Plugin) finishSearchResult(
 		searchReq.MaxResults,
 		p.cfg.MaxOutputBytes,
 	)
+	decision.recordSearchCall(callID, searchReq.Query, "completed", kept)
 	if state, _ := ctx.Value(requestStateKey{}).(*requestState); state != nil {
 		state.setOutcome("gateway", res.resp.Provider, modelTool)
 	}
 	p.recordBackendCall(modelTool, res.resp.Provider, "ok")
-	p.logSearchAudit("gateway", res.resp.Provider, modelTool, count, "ok", latency)
+	p.logSearchAudit("gateway", res.resp.Provider, modelTool, len(kept), "ok", latency)
 	return buildMCPToolResult(req, rawTool, encoded, false)
 }
 

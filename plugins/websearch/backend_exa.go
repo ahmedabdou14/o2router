@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/http"
 	"strings"
+	"time"
 )
 
 const defaultExaURL = "https://api.exa.ai/search"
@@ -17,6 +18,7 @@ type exaBackend struct {
 	apiKey  string
 	headers map[string]string
 	client  *http.Client
+	now     func() time.Time
 }
 
 func newExaBackend(name string, pc ProviderConfig, client *http.Client) (Backend, error) {
@@ -33,6 +35,7 @@ func newExaBackend(name string, pc ProviderConfig, client *http.Client) (Backend
 		apiKey:  pc.APIKey,
 		headers: maps.Clone(pc.Headers),
 		client:  client,
+		now:     time.Now,
 	}, nil
 }
 
@@ -53,6 +56,15 @@ func (b *exaBackend) Search(ctx context.Context, req SearchRequest) (SearchRespo
 	}
 	if len(req.BlockedDomains) > 0 {
 		payload["excludeDomains"] = req.BlockedDomains
+	}
+	if req.TimeRange != "" {
+		nowFn := b.now
+		if nowFn == nil {
+			nowFn = time.Now
+		}
+		if start := exaStartPublishedDate(req.TimeRange, nowFn()); start != "" {
+			payload["startPublishedDate"] = start
+		}
 	}
 
 	headers := maps.Clone(b.headers)
@@ -95,4 +107,20 @@ func (b *exaBackend) Search(ctx context.Context, req SearchRequest) (SearchRespo
 		})
 	}
 	return SearchResponse{Provider: b.name, Results: out}, nil
+}
+
+func exaStartPublishedDate(timeRange string, now time.Time) string {
+	utc := now.UTC()
+	switch strings.ToLower(strings.TrimSpace(timeRange)) {
+	case timeRangeDay:
+		return utc.AddDate(0, 0, -1).Format(time.RFC3339)
+	case timeRangeWeek:
+		return utc.AddDate(0, 0, -7).Format(time.RFC3339)
+	case timeRangeMonth:
+		return utc.AddDate(0, -1, 0).Format(time.RFC3339)
+	case timeRangeYear:
+		return utc.AddDate(-1, 0, 0).Format(time.RFC3339)
+	default:
+		return ""
+	}
 }

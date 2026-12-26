@@ -540,7 +540,7 @@ func applyOneResponsesToolFilters(t *schemas.ResponsesTool, baseProvider schemas
 	if t.Type == schemas.ResponsesToolTypeNamespace && t.ResponsesToolNamespace != nil {
 		return applyNamespaceToolFilters(t.Tools, baseProvider, eff)
 	}
-	if t.Type != schemas.ResponsesToolTypeWebSearch && t.Type != schemas.ResponsesToolTypeWebSearchPreview {
+	if t.Type != schemas.ResponsesToolTypeWebSearch {
 		return false, false
 	}
 	if t.ResponsesToolWebSearch == nil {

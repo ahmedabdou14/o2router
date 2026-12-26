@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/tidwall/gjson"
@@ -122,6 +123,21 @@ func (b *customBackend) buildMethodRequest(ctx context.Context, u *url.URL, req 
 	}
 	q := u.Query()
 	q.Set(b.queryParam, req.Query)
+	if req.MaxResults > 0 {
+		q.Set("max_results", strconv.Itoa(min(req.MaxResults, hardMaxResults)))
+	}
+	if req.TimeRange != "" {
+		q.Set("time_range", req.TimeRange)
+	}
+	if req.Country != "" {
+		q.Set("country", req.Country)
+	}
+	if len(req.AllowedDomains) > 0 {
+		q.Set("allowed_domains", strings.Join(req.AllowedDomains, ","))
+	}
+	if len(req.BlockedDomains) > 0 {
+		q.Set("blocked_domains", strings.Join(req.BlockedDomains, ","))
+	}
 	u.RawQuery = q.Encode()
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
@@ -145,6 +161,9 @@ func (b *customBackend) buildPostPayload(req SearchRequest) map[string]any {
 	}
 	if req.TimeRange != "" {
 		payload["time_range"] = req.TimeRange
+	}
+	if req.Country != "" {
+		payload["country"] = req.Country
 	}
 	return payload
 }

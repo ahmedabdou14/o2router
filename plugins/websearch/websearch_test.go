@@ -652,7 +652,7 @@ func TestConsumeDiscoveryWindowAndMCPGuards(t *testing.T) {
 	// Bounded execution abandons a hung backend promptly and increments abandoned counter.
 	rawTool := websearchctx.ReservedMCPClientKey + "-" + CanonicalToolName
 	eff := p.currentPolicy().Evaluate(nil, "openai")
-	hungSC := p.executeBoundedSearch(ctx, mcpReq, rawTool, CanonicalToolName, eff, SearchRequest{Query: "q", MaxResults: 3}, []registeredBackend{p.backends["hang"]})
+	hungSC := p.executeBoundedSearch(ctx, mcpReq, nil, rawTool, CanonicalToolName, eff, SearchRequest{Query: "q", MaxResults: 3}, []registeredBackend{p.backends["hang"]})
 	if hungSC == nil || hungSC.Response == nil || hungSC.Response.ChatMessage == nil ||
 		!strings.Contains(*hungSC.Response.ChatMessage.Content.ContentStr, "timed out") {
 		t.Fatalf("expected bounded timeout error result, got %+v", hungSC)
@@ -662,7 +662,7 @@ func TestConsumeDiscoveryWindowAndMCPGuards(t *testing.T) {
 	}
 
 	// Panicking backend is recovered cleanly into a sanitized tool error result.
-	panicSC := p.executeBoundedSearch(ctx, mcpReq, rawTool, CanonicalToolName, eff, SearchRequest{Query: "q", MaxResults: 3}, []registeredBackend{p.backends["panic"]})
+	panicSC := p.executeBoundedSearch(ctx, mcpReq, nil, rawTool, CanonicalToolName, eff, SearchRequest{Query: "q", MaxResults: 3}, []registeredBackend{p.backends["panic"]})
 	if panicSC == nil || panicSC.Response == nil || panicSC.Response.ChatMessage == nil ||
 		panicSC.Response.ChatMessage.ChatToolMessage == nil || !*panicSC.Response.ChatMessage.IsError {
 		t.Fatalf("expected panic to be converted into IsError tool result, got %+v", panicSC)

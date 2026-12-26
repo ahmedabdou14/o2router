@@ -115,6 +115,19 @@ func (m *mapping) restorers() (plain, inJSON *strings.Replacer) {
 	return strings.NewReplacer(pairs...), strings.NewReplacer(escaped...)
 }
 
+func (m *mapping) restoreMap(inJSON bool) map[string]string {
+	out := make(map[string]string, len(m.order))
+	for _, v := range m.order {
+		p := m.placeholders[v]
+		if inJSON {
+			out[p] = jsonEscape(v.text)
+		} else {
+			out[p] = v.text
+		}
+	}
+	return out
+}
+
 func jsonEscape(s string) string {
 	out, _ := encodeJSON(s)
 	return out[1 : len(out)-1]

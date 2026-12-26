@@ -566,7 +566,7 @@ func isAllowedRawToolType(typ string) bool {
 }
 
 func isWebSearchToolType(typ string) bool {
-	return typ == clientWebSearchName || strings.HasPrefix(typ, "web_search_")
+	return typ == clientWebSearchName || typ == "openrouter:web_search" || strings.HasPrefix(typ, "web_search_")
 }
 
 func isWebFetchToolType(typ string) bool {

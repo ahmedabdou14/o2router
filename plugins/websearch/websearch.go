@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -31,10 +32,18 @@ type Bridge = websearchbridge.Bridge
 type (
 	requestStateKey    struct{}
 	attemptDecisionKey struct{}
+	nativeFilterKey    struct{}
 )
+
+type nativeDomainFilter struct {
+	allowedDomains []string
+	allowedDenyAll bool
+	blockedDomains []string
+}
 
 type requestState struct {
 	edge      websearchctx.EdgeInput
+	wire      wireProtocol
 	usesCount atomic.Int32
 
 	mu       sync.Mutex
@@ -76,16 +85,140 @@ type attemptDecision struct {
 	authorizedTools map[string]SyntheticToolSpec
 	authorizedNames []string
 	pinnedPolicy    EffectivePolicy
+	clientOpts      clientSearchOptions
 	targetProvider  string
 	jwtSensitivity  string
 	edgeInput       websearchctx.EdgeInput
 	overrideChain   []string
 	fallbackUses    atomic.Int32
 
-	mu               sync.Mutex
-	epochSeen        bool
-	lastRetryCount   int
-	remainingLookups int
+	mu                   sync.Mutex
+	epochSeen            bool
+	lastRetryCount       int
+	remainingLookups     int
+	searchCalls          []executedSearchCall
+	resultCatalog        map[string]SearchResult
+	streamText           map[int]*strings.Builder
+	streamTextCapped     map[int]bool
+	emittedStreamChoices map[int]bool
+}
+
+func (d *attemptDecision) recordSearchCall(callID, query, status string, results []SearchResult) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.searchCalls = append(d.searchCalls, executedSearchCall{
+		callID:  callID,
+		query:   query,
+		status:  status,
+		results: slices.Clone(results),
+	})
+	if len(results) == 0 {
+		return
+	}
+	if d.resultCatalog == nil {
+		d.resultCatalog = make(map[string]SearchResult, len(results)*2)
+	}
+	for _, r := range results {
+		if r.URL == "" {
+			continue
+		}
+		if _, exists := d.resultCatalog[r.URL]; !exists {
+			d.resultCatalog[r.URL] = r
+		}
+		if canon := canonicalCitationURL(r.URL); canon != "" {
+			if _, exists := d.resultCatalog[canon]; !exists {
+				d.resultCatalog[canon] = r
+			}
+		}
+	}
+}
+
+func (d *attemptDecision) snapshotSearchExecution() ([]executedSearchCall, map[string]SearchResult) {
+	if d == nil {
+		return nil, nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.searchCalls) == 0 {
+		return nil, nil
+	}
+	calls := make([]executedSearchCall, len(d.searchCalls))
+	for i, c := range d.searchCalls {
+		c.results = slices.Clone(c.results)
+		calls[i] = c
+	}
+	var catalog map[string]SearchResult
+	if len(d.resultCatalog) > 0 {
+		catalog = make(map[string]SearchResult, len(d.resultCatalog))
+		maps.Copy(catalog, d.resultCatalog)
+	}
+	return calls, catalog
+}
+
+func (d *attemptDecision) appendStreamText(choiceIdx int, delta string) {
+	if d == nil || delta == "" {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.streamTextCapped[choiceIdx] {
+		return
+	}
+	if d.streamText == nil {
+		d.streamText = map[int]*strings.Builder{}
+	}
+	b := d.streamText[choiceIdx]
+	if b == nil {
+		b = &strings.Builder{}
+		d.streamText[choiceIdx] = b
+	}
+	rem := maxStreamCitationBytes - b.Len()
+	if rem <= 0 {
+		if d.streamTextCapped == nil {
+			d.streamTextCapped = map[int]bool{}
+		}
+		d.streamTextCapped[choiceIdx] = true
+		return
+	}
+	if len(delta) > rem {
+		delta = truncateUTF8(delta, rem)
+		if d.streamTextCapped == nil {
+			d.streamTextCapped = map[int]bool{}
+		}
+		d.streamTextCapped[choiceIdx] = true
+	}
+	_, _ = b.WriteString(delta)
+}
+
+func (d *attemptDecision) streamTextFor(choiceIdx int) string {
+	if d == nil {
+		return ""
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if b := d.streamText[choiceIdx]; b != nil {
+		return b.String()
+	}
+	return ""
+}
+
+func (d *attemptDecision) markStreamChoiceEmitted(choiceIdx int) bool {
+	if d == nil {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.emittedStreamChoices[choiceIdx] {
+		return false
+	}
+	if d.emittedStreamChoices == nil {
+		d.emittedStreamChoices = map[int]bool{}
+	}
+	d.emittedStreamChoices[choiceIdx] = true
+	return true
 }
 
 func (d *attemptDecision) deactivate() {
@@ -165,6 +298,7 @@ type Plugin struct {
 	initialPolicy  *CompiledPolicy
 	knownProviders map[string]bool
 	backends       map[string]registeredBackend
+	cooldowns      *backendCooldowns
 	chainMWs       []Middleware
 	toolSpecs      []SyntheticToolSpec
 	extraToolSpecs []SyntheticToolSpec
@@ -257,6 +391,7 @@ func New(cfg Config, deps plugin.Deps, opts ...Option) (*Plugin, error) {
 		initialPolicy:  compiled,
 		knownProviders: knownProviders,
 		backends:       backends,
+		cooldowns:      newBackendCooldowns(nil),
 		chainMWs:       slices.Clone(fopts.chainMWs),
 		toolSpecs:      toolSpecs,
 		extraToolSpecs: toolSpecs[1:],
@@ -357,7 +492,7 @@ func buildSyntheticChatTool(spec SyntheticToolSpec) schemas.ChatTool {
 		schemas.KV("time_range", map[string]any{
 			jsonFieldType:        jsonTypeString,
 			jsonFieldDescription: "Optional recency filter.",
-			"enum":               []string{"day", "week", "month", "year"},
+			"enum":               []string{timeRangeDay, timeRangeWeek, timeRangeMonth, timeRangeYear},
 		}),
 		schemas.KV("country", map[string]any{
 			jsonFieldType:        jsonTypeString,
@@ -563,13 +698,20 @@ func (p *Plugin) HTTPTransportPreAuthHook(_ *schemas.BifrostContext, _ *schemas.
 }
 
 // HTTPTransportPreHook allocates one shared parent-context requestState for HTTP requests.
-func (p *Plugin) HTTPTransportPreHook(ctx *schemas.BifrostContext, _ *schemas.HTTPRequest) (*schemas.HTTPResponse, error) {
+func (p *Plugin) HTTPTransportPreHook(ctx *schemas.BifrostContext, req *schemas.HTTPRequest) (*schemas.HTTPResponse, error) {
 	if ctx == nil {
 		return nil, nil
 	}
+	var wire wireProtocol
+	if req != nil {
+		wire = detectWireProtocol(req.Path)
+	}
 	// Bifrost hides pooled fasthttp.RequestCtx values behind BifrostContext.Value during
 	// transport hooks; read through GetParentCtxWithUserValues just like gateway/policy_pin.go.
-	state := &requestState{edge: websearchctx.EdgeInputFrom(ctx.Root().GetParentCtxWithUserValues())}
+	state := &requestState{
+		edge: websearchctx.EdgeInputFrom(ctx.Root().GetParentCtxWithUserValues()),
+		wire: wire,
+	}
 	ctx.SetValue(requestStateKey{}, state)
 	return nil, nil
 }
@@ -617,6 +759,7 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, _ *schemas.BifrostR
 		return nil
 	}
 	deactivateDecision(ctx)
+	ctx.ClearValue(nativeFilterKey{})
 	clearSelectedPromptKeys(ctx)
 	p.restoreCacheIsolation(ctx)
 	websearchctx.ResetTracker(ctx)
@@ -693,11 +836,13 @@ func (p *Plugin) prepareAttemptState(ctx *schemas.BifrostContext) {
 		websearchctx.ResetTracker(ctx)
 	}
 	deactivateDecision(ctx)
+	ctx.ClearValue(nativeFilterKey{})
 	clearSelectedPromptKeys(ctx)
 	p.restoreCacheIsolation(ctx)
 	if lc := settle.LifecycleFromContext(ctx); lc != nil {
 		lc.RegisterCleanup(func() {
 			deactivateDecision(ctx)
+			ctx.ClearValue(nativeFilterKey{})
 			p.restoreCacheIsolation(ctx)
 		})
 	}
@@ -1113,7 +1258,15 @@ func (p *Plugin) activateGatewayTools(
 	}
 
 	cloned := cloneBifrostRequest(req)
+	wire := wireProtocolFromContext(ctx)
+	clientOpts := extractClientSearchOptions(cloned, wire)
 	if useGateway {
+		var denyAll bool
+		eff, denyAll = mergeClientFiltersIntoPolicy(eff, clientOpts)
+		if denyAll {
+			return req, p.denyShortCircuit(http.StatusForbidden, "policy_websearch_denied",
+				"Intersecting request allowed_domains with policy allowed_domains produced an empty set."), nil
+		}
 		stripSearchSurfaces(cloned, baseProvider, rep.hasNova2History, false)
 		remapSearchToolChoice(cloned, rep.hasClientWebSearchFunc)
 	} else if useNative {
@@ -1121,11 +1274,13 @@ func (p *Plugin) activateGatewayTools(
 			return req, p.denyShortCircuit(http.StatusForbidden, "policy_websearch_denied",
 				"Intersecting request allowed_domains with policy allowed_domains produced an empty set."), nil
 		}
+		mergedEff, _ := mergeClientFiltersIntoPolicy(eff, clientOpts)
+		setNativeDomainFilter(ctx, mergedEff)
 	}
 	clearRawPassthrough(ctx, cloned, true)
 	p.stampCacheIsolation(ctx)
 
-	decision := p.newAttemptDecision(ctx, string(baseProvider), eff, edge, jwtSens, overrideChain, authSpecs)
+	decision := p.newAttemptDecision(ctx, string(baseProvider), eff, clientOpts, edge, jwtSens, overrideChain, authSpecs)
 	ctx.SetValue(attemptDecisionKey{}, decision)
 
 	modeLabel := "gateway"
@@ -1175,6 +1330,7 @@ func (p *Plugin) newAttemptDecision(
 	ctx *schemas.BifrostContext,
 	targetProvider string,
 	eff EffectivePolicy,
+	clientOpts clientSearchOptions,
 	edge websearchctx.EdgeInput,
 	jwtSens string,
 	overrideChain []string,
@@ -1198,6 +1354,7 @@ func (p *Plugin) newAttemptDecision(
 		authorizedTools:   authMap,
 		authorizedNames:   authNames,
 		pinnedPolicy:      eff,
+		clientOpts:        clientOpts,
 		targetProvider:    targetProvider,
 		jwtSensitivity:    jwtSens,
 		edgeInput:         edge,
@@ -1207,6 +1364,35 @@ func (p *Plugin) newAttemptDecision(
 	return d
 }
 
+func wireProtocolFromContext(ctx *schemas.BifrostContext) wireProtocol {
+	if ctx == nil {
+		return wireOpenAI
+	}
+	if state, _ := ctx.Value(requestStateKey{}).(*requestState); state != nil {
+		return state.wire
+	}
+	return wireOpenAI
+}
+
+func setNativeDomainFilter(ctx *schemas.BifrostContext, eff EffectivePolicy) {
+	if ctx == nil || (!eff.AllowedDomainsDenyAll && len(eff.AllowedDomains) == 0 && len(eff.BlockedDomains) == 0) {
+		return
+	}
+	ctx.SetValue(nativeFilterKey{}, &nativeDomainFilter{
+		allowedDomains: slices.Clone(eff.AllowedDomains),
+		allowedDenyAll: eff.AllowedDomainsDenyAll,
+		blockedDomains: slices.Clone(eff.BlockedDomains),
+	})
+}
+
+func nativeDomainFilterFromContext(ctx *schemas.BifrostContext) *nativeDomainFilter {
+	if ctx == nil {
+		return nil
+	}
+	nf, _ := ctx.Value(nativeFilterKey{}).(*nativeDomainFilter)
+	return nf
+}
+
 func (p *Plugin) activatePureNative(
 	ctx *schemas.BifrostContext,
 	req *schemas.BifrostRequest,
@@ -1214,11 +1400,14 @@ func (p *Plugin) activatePureNative(
 	eff EffectivePolicy,
 ) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
 	cloned := cloneBifrostRequest(req)
+	clientOpts := extractClientSearchOptions(cloned, wireProtocolFromContext(ctx))
 	modified, denyAll := applyNativeFilters(cloned, baseProvider, eff)
 	if denyAll {
 		return req, p.denyShortCircuit(http.StatusForbidden, "policy_websearch_denied",
 			"Intersecting request allowed_domains with policy allowed_domains produced an empty set."), nil
 	}
+	mergedEff, _ := mergeClientFiltersIntoPolicy(eff, clientOpts)
+	setNativeDomainFilter(ctx, mergedEff)
 	out := req
 	if modified || eff.IsRestrictive() {
 		out = cloned
@@ -1229,8 +1418,10 @@ func (p *Plugin) activatePureNative(
 	return out, nil, nil
 }
 
-// PostLLMHook observes pre-PII accounting, updates commit/deferral state, cleans
-// up decision and cache isolation on terminal completion, and prevents post-search fallback.
+// PostLLMHook observes pre-PII accounting, synthesizes grounded gateway URL
+// citations / web_search_call items, filters disallowed native citation domains,
+// cleans up decision and cache isolation on terminal completion, and prevents
+// post-search fallback.
 func (p *Plugin) PostLLMHook(
 	ctx *schemas.BifrostContext,
 	resp *schemas.BifrostResponse,
@@ -1240,7 +1431,14 @@ func (p *Plugin) PostLLMHook(
 
 	lc := settle.LifecycleFromContext(ctx)
 	d := decisionFromContext(ctx)
-	if lc != nil && lc.IsStream() && bifrostErr == nil && !bifrost.IsFinalChunk(ctx) {
+	isStream := lc != nil && lc.IsStream()
+	isFinal := bifrost.IsFinalChunk(ctx)
+
+	if bifrostErr == nil && resp != nil {
+		resp = applyPostResponseCitations(ctx, resp, d, isStream, isFinal)
+	}
+
+	if isStream && bifrostErr == nil && !isFinal {
 		if d != nil && settle.HasOutput(resp) {
 			d.committed.Store(true)
 		}
@@ -1249,10 +1447,32 @@ func (p *Plugin) PostLLMHook(
 
 	committed := (lc != nil && lc.IsStreamCommitted()) || (d != nil && d.committed.Load())
 	if !shouldDeferAttemptCleanup(ctx, committed, resp, bifrostErr) {
-		deactivateDecision(ctx)
-		p.restoreCacheIsolation(ctx)
+		p.cleanupAttemptContext(ctx)
 	}
 	return resp, blockPostSearchFallback(ctx, bifrostErr), nil
+}
+
+func applyPostResponseCitations(
+	ctx *schemas.BifrostContext,
+	resp *schemas.BifrostResponse,
+	d *attemptDecision,
+	isStream, isFinal bool,
+) *schemas.BifrostResponse {
+	if d != nil {
+		resp = applyGatewayCitations(resp, d, isStream, isFinal)
+	}
+	if nf := nativeDomainFilterFromContext(ctx); nf != nil {
+		resp = filterNativeResponseCitations(resp, nf.allowedDomains, nf.allowedDenyAll, nf.blockedDomains)
+	}
+	return resp
+}
+
+func (p *Plugin) cleanupAttemptContext(ctx *schemas.BifrostContext) {
+	deactivateDecision(ctx)
+	if ctx != nil {
+		ctx.ClearValue(nativeFilterKey{})
+	}
+	p.restoreCacheIsolation(ctx)
 }
 
 func shouldDeferAttemptCleanup(

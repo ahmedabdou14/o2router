@@ -35,6 +35,7 @@ import (
 	"github.com/ahmedabdou14/o2router/internal/identity"
 	"github.com/ahmedabdou14/o2router/internal/settle"
 	"github.com/ahmedabdou14/o2router/internal/usagemeta"
+	"github.com/ahmedabdou14/o2router/internal/websearchctx"
 	"github.com/ahmedabdou14/o2router/plugin"
 	"github.com/ahmedabdou14/o2router/plugins/usage/queue"
 )
@@ -2336,6 +2337,7 @@ func (p *Plugin) buildEventWithRoute(ctx *schemas.BifrostContext, rec *usageReco
 		ev.SessionID, ev.Tags = labels.Session, labels.Tags
 		if rec.tool == "" {
 			ev.PIIEntities, _ = ctx.Value(usagemeta.MaskCountKey{}).(int)
+			ev.WebSearchCalls = websearchctx.Count(ctx)
 		}
 	}
 	return ev

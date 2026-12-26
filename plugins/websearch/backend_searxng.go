@@ -44,7 +44,7 @@ func (b *searxngBackend) Search(ctx context.Context, req SearchRequest) (SearchR
 		return SearchResponse{}, err
 	}
 	q := u.Query()
-	q.Set("q", req.Query)
+	q.Set("q", appendSiteFilterQuery(req.Query, req.AllowedDomains))
 	q.Set("format", "json")
 	if req.TimeRange != "" {
 		q.Set("time_range", req.TimeRange)
