@@ -15,7 +15,7 @@ require (
 	github.com/hstern/go-token-exchange v0.1.1
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/mark3labs/mcp-go v1.5.0
-	github.com/mattn/go-sqlite3 v1.14.53
+	github.com/mattn/go-sqlite3 v1.14.55
 	github.com/maximhq/bifrost/core v1.20.1-0.20261211132143-0908e823d40e
 	github.com/maximhq/bifrost/framework v1.17.1-0.20261211132143-0908e823d40e
 	github.com/maximhq/bifrost/plugins/governance v1.12.8-0.20261211132143-0908e823d40e
