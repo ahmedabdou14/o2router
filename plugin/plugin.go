@@ -1,7 +1,7 @@
 // Package plugin is the contract between O2 Router and its compiled-in Bifrost
 // plugins: the Factory that wires a plugin from its o2router.yaml section, the
-// runtime Deps it receives, the optional Drainer shutdown hook, and strict
-// config decoding helpers. It never depends on Bifrost transports or
+// runtime Deps it receives, the optional Drainer and PolicyCompiler hooks, and
+// strict config decoding helpers. It never depends on Bifrost transports or
 // framework, so a plugin built against it stays a plain schemas.BasePlugin.
 package plugin
 
@@ -15,7 +15,6 @@ import (
 	"go.opentelemetry.io/otel/metric"
 
 	"github.com/ahmedabdou14/o2router/internal/cfgutil"
-	"github.com/ahmedabdou14/o2router/internal/egress"
 )
 
 // Deps provides shared runtime dependencies to a plugin Factory.
@@ -23,9 +22,9 @@ type Deps struct {
 	Logger *slog.Logger
 	Meter  metric.Meter
 	Status *StatusRegistry
-	// Egress is the process outbound HTTP policy. Plugins build per-caller
-	// clients from it. The zero value dials directly and ignores ambient proxies.
-	Egress egress.Options
+	// Egress is the process outbound HTTP policy. Build clients from it with
+	// NewHTTPClient.
+	Egress EgressOptions
 }
 
 // Factory registers a compiled-in Bifrost plugin that can be enabled via its

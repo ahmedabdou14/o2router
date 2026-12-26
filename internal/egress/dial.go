@@ -35,7 +35,7 @@ func (p *Policy) Resolve(ctx context.Context, host string) ([]netip.Addr, error)
 		return nil, err
 	}
 	if len(ips) == 0 {
-		return nil, fmt.Errorf("%w: no addresses", ErrBlocked)
+		return nil, fmt.Errorf("%w: no addresses", ErrLookupFailed)
 	}
 	out := make([]netip.Addr, 0, len(ips))
 	for _, ip := range ips {
@@ -102,7 +102,7 @@ func (p *Policy) lookup(ctx context.Context, host string) ([]netip.Addr, error) 
 	defer cancel()
 	ips, err := p.resolver.LookupNetIP(ctx, "ip", host)
 	if err != nil {
-		return nil, fmt.Errorf("%w: dns lookup failed", ErrBlocked)
+		return nil, ErrLookupFailed
 	}
 	return ips, nil
 }

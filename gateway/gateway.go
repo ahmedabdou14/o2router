@@ -56,24 +56,25 @@ type pluginEntry struct {
 }
 
 type options struct {
-	useSetupEnv  bool
-	host         string
-	port         int
-	appDir       string
-	logLevel     string
-	drainTimeout time.Duration
-	logger       *slog.Logger
-	meter        metric.Meter
-	status       *plugin.StatusRegistry
-	edgeCfg      *edge.Config
-	adminCfg     *AdminAPIConfig
-	clusterCfg   cluster.Config
-	clusterBus   cluster.EventBus
-	egressOpts   egress.Options
-	auditSinks   []AuditSink
-	plugins      []pluginEntry
-	routes       []publicRoute
-	policy       *policySource
+	useSetupEnv      bool
+	host             string
+	port             int
+	appDir           string
+	logLevel         string
+	drainTimeout     time.Duration
+	logger           *slog.Logger
+	meter            metric.Meter
+	status           *plugin.StatusRegistry
+	edgeCfg          *edge.Config
+	adminCfg         *AdminAPIConfig
+	clusterCfg       cluster.Config
+	clusterBus       cluster.EventBus
+	egressOpts       egress.Options
+	providerRelayCfg *ProviderRelayConfig
+	auditSinks       []AuditSink
+	plugins          []pluginEntry
+	routes           []publicRoute
+	policy           *policySource
 }
 
 // Option configures a Gateway constructed by New.
@@ -151,9 +152,11 @@ func WithClusterBus(bus cluster.EventBus) Option {
 	return func(o *options) { o.clusterBus = bus }
 }
 
-// WithEgress supplies the resolved outbound CA roots and proxy policy used by
-// gateway-owned HTTP clients such as admin_api.audit.webhook_url.
-func WithEgress(eg egress.Options) Option {
+// WithEgress sets the outbound HTTP policy for gateway-owned clients, such as
+// the audit webhook, and for plugin.Deps.Egress. It replaces the egress section
+// and TLS_CA_FILE. To extend them, start from LoadFileConfig. mcpguard keeps its
+// own address and host lists.
+func WithEgress(eg plugin.EgressOptions) Option {
 	return func(o *options) { o.egressOpts = eg }
 }
 
@@ -184,14 +187,15 @@ func WithPlugin(p schemas.BasePlugin, placement schemas.PluginPlacement, order i
 
 // Gateway owns one unforked BifrostHTTPServer plus attached middleware and plugins.
 type Gateway struct {
-	opts     options
-	srv      *bifrostserver.BifrostHTTPServer
-	log      *slog.Logger
-	status   *plugin.StatusRegistry
-	admin    *adminBind
-	audit    *auditLog
-	drainers []plugin.Drainer
-	policy   *policyReload
+	opts          options
+	srv           *bifrostserver.BifrostHTTPServer
+	log           *slog.Logger
+	status        *plugin.StatusRegistry
+	admin         *adminBind
+	audit         *auditLog
+	drainers      []plugin.Drainer
+	policy        *policyReload
+	providerRelay *providerRelayRuntime
 
 	clusterCfg cluster.Config
 	bus        cluster.EventBus
@@ -255,7 +259,10 @@ func (o *options) initDependencies() error {
 }
 
 func newGateway(o options) (*Gateway, error) {
-	names := make(map[string]bool, len(o.plugins))
+	names := make(map[string]bool, len(o.plugins)+1)
+	if o.policy != nil {
+		names[policyPin{}.GetName()] = true
+	}
 	for _, entry := range o.plugins {
 		name := entry.plugin.GetName()
 		if names[name] {
@@ -269,11 +276,17 @@ func newGateway(o options) (*Gateway, error) {
 	if err := validateCluster(o.clusterCfg, o.clusterBus); err != nil {
 		return nil, err
 	}
+	if err := validateProviderRelay(o.providerRelayCfg, o.egressOpts); err != nil {
+		return nil, err
+	}
 	policy, err := newPolicyReload(o.policy, o.plugins)
 	if err != nil {
 		return nil, err
 	}
 	o.policy = nil
+	if policy != nil {
+		o.plugins = slices.Concat([]pluginEntry{policyPin{&policy.active}.entry()}, o.plugins)
+	}
 	admin, err := newAdminBind(o.adminCfg, o.host, o.port, o.logger)
 	if err != nil {
 		return nil, err
@@ -351,12 +364,22 @@ func (g *Gateway) bootstrap(ctx context.Context) error {
 		bifrostserver.SetLogger(sharedBifrostLogger)
 		handlers.SetLogger(sharedBifrostLogger)
 	})
-	err := g.bootstrapServer(ctx)
+	preRegistered, clearMCPHook := g.installPreBootstrapMCPPlugins()
+	err := g.bootstrapWithRelay(ctx)
+	clearMCPHook()
 	// Drain under the bootstrap lock even on error; see ADR-0001.
 	startupChanges := lib.DrainStartupAuditChanges()
 	bootstrapGlobalMu.Unlock()
+	g.markPreRegisteredOwned(preRegistered)
 	if err != nil {
 		return fmt.Errorf("o2router: bootstrap bifrost: %w", err)
+	}
+	if g.providerRelay != nil {
+		if err := g.providerRelay.verifyConfiguredTargets(g.srv.Config.LiveStore, g.srv.Config.GlobalProxyConfig()); err != nil {
+			return err
+		}
+		g.providerRelay.attachRemovals(g.srv.Config.LiveStore)
+		g.status.Register("provider_relay", func() any { return g.providerRelay.relay.Status() })
 	}
 	if g.srv.BasePath != "" {
 		return errBasePath
@@ -366,7 +389,7 @@ func (g *Gateway) bootstrap(ctx context.Context) error {
 	}
 	g.audit.recordStartup(ctx, startupChanges)
 
-	if err := g.registerPlugins(); err != nil {
+	if err := g.registerPlugins(preRegistered); err != nil {
 		return err
 	}
 
@@ -386,15 +409,82 @@ func (g *Gateway) bootstrap(ctx context.Context) error {
 	return nil
 }
 
-// Keep compiled-in plugins out of PluginConfigs so Bifrost never opens them as .so files.
-func (g *Gateway) registerPlugins() error {
-	for i, entry := range g.opts.plugins {
-		if g.srv.Config.IsPluginLoaded(entry.plugin.GetName()) {
-			return fmt.Errorf("o2router: duplicate plugin %q already loaded by Bifrost", entry.plugin.GetName())
+// installPreBootstrapMCPPlugins pre-registers compiled-in MCPConnectionPlugin
+// instances on Bifrost's Config via RegisterLiveStoreLoadHook before
+// LoadPlugins, bifrost.Init, and DialBootMCPClients run, so every boot-time MCP
+// client (http, sse, stdio, openapi) is governed from its very first dial.
+// Plugins are kept out of PluginConfigs so loadCustomPlugins never touches them.
+func (g *Gateway) installPreBootstrapMCPPlugins() (map[string]bool, func()) {
+	var mcpEntries []pluginEntry
+	for _, entry := range g.opts.plugins {
+		if _, ok := entry.plugin.(schemas.MCPConnectionPlugin); ok {
+			mcpEntries = append(mcpEntries, entry)
 		}
-		placement, order := entry.placement, entry.order
-		if err := g.srv.SyncLoadedPlugin(g.srv.PluginInitContext(), entry.plugin.GetName(), entry.plugin, &placement, &order); err != nil {
-			return fmt.Errorf("o2router: register plugin %q: %w", entry.plugin.GetName(), err)
+	}
+	if len(mcpEntries) == 0 {
+		return nil, func() {}
+	}
+	preRegistered := make(map[string]bool, len(mcpEntries))
+	lib.RegisterLiveStoreLoadHook(func(_ context.Context, cfg *lib.Config) error {
+		for _, entry := range mcpEntries {
+			name := entry.plugin.GetName()
+			if cfg.IsPluginLoaded(name) ||
+				lib.IsBuiltinPlugin(name) ||
+				lib.IsFixedBuiltinPlugin(name) ||
+				slices.ContainsFunc(cfg.PluginConfigs, func(pc *schemas.PluginConfig) bool {
+					return pc != nil && pc.Name == name && pc.Enabled && pc.Path != nil && strings.TrimSpace(*pc.Path) != ""
+				}) {
+				return fmt.Errorf("o2router: duplicate plugin %q already loaded by Bifrost", name)
+			}
+			placement, order := entry.placement, entry.order
+			if err := cfg.ReloadPlugin(entry.plugin); err != nil {
+				return fmt.Errorf("o2router: register plugin %q: %w", name, err)
+			}
+			cfg.SetPluginOrderInfo(name, &placement, &order)
+			cfg.UpdatePluginOverallStatus(name, name, schemas.PluginStatusActive,
+				[]string{fmt.Sprintf("plugin %s loaded", name)}, bifrostserver.InferPluginTypes(entry.plugin))
+			preRegistered[name] = true
+		}
+		return nil
+	})
+	return preRegistered, func() { lib.RegisterLiveStoreLoadHook(nil) }
+}
+
+func (g *Gateway) markPreRegisteredOwned(preRegistered map[string]bool) {
+	if g.srv.Client == nil || len(preRegistered) == 0 {
+		return
+	}
+	for i, entry := range g.opts.plugins {
+		if !preRegistered[entry.plugin.GetName()] {
+			continue
+		}
+		if loaded, err := g.srv.Config.FindPluginByName(entry.plugin.GetName()); err == nil && loaded == entry.plugin {
+			g.opts.plugins[i].coreOwned = true
+		}
+	}
+}
+
+// Keep compiled-in plugins out of PluginConfigs so Bifrost never opens them as .so files.
+func (g *Gateway) registerPlugins(preRegistered map[string]bool) error {
+	for i, entry := range g.opts.plugins {
+		name := entry.plugin.GetName()
+		if preRegistered[name] {
+			loaded, err := g.srv.Config.FindPluginByName(name)
+			if err != nil || loaded != entry.plugin {
+				return fmt.Errorf("o2router: duplicate plugin %q already loaded by Bifrost", name)
+			}
+			// Restore active status in case a stale path-less or disabled
+			// PluginConfigs row caused loadCustomPlugins to overwrite it.
+			g.srv.Config.UpdatePluginOverallStatus(name, name, schemas.PluginStatusActive,
+				[]string{fmt.Sprintf("plugin %s loaded", name)}, bifrostserver.InferPluginTypes(entry.plugin))
+		} else {
+			if g.srv.Config.IsPluginLoaded(name) {
+				return fmt.Errorf("o2router: duplicate plugin %q already loaded by Bifrost", name)
+			}
+			placement, order := entry.placement, entry.order
+			if err := g.srv.SyncLoadedPlugin(g.srv.PluginInitContext(), name, entry.plugin, &placement, &order); err != nil {
+				return fmt.Errorf("o2router: register plugin %q: %w", name, err)
+			}
 		}
 		// Client.Shutdown calls Cleanup on both of these plugin lists.
 		_, llm := entry.plugin.(schemas.LLMPlugin)
@@ -407,7 +497,28 @@ func (g *Gateway) registerPlugins() error {
 			p.SetClusterPublish(g.sync.publishEvent)
 		}
 	}
+	if g.providerRelay != nil {
+		placement, order := schemas.PluginPlacementPostBuiltin, providerRelayOrder
+		if err := g.srv.SyncLoadedPlugin(g.srv.PluginInitContext(), g.providerRelay.plugin.GetName(), g.providerRelay.plugin, &placement, &order); err != nil {
+			return fmt.Errorf("o2router: register plugin %q: %w", g.providerRelay.plugin.GetName(), err)
+		}
+	}
 	return nil
+}
+
+func (g *Gateway) hasPlugin(name string) bool {
+	return slices.ContainsFunc(g.opts.plugins, func(entry pluginEntry) bool {
+		return entry.plugin.GetName() == name
+	})
+}
+
+func (g *Gateway) jwtauthRequiresMTLS() bool {
+	entry, ok := g.status.Snapshot()["jwtauth"].(map[string]any)
+	if !ok {
+		return false
+	}
+	required, _ := entry["mtls_binding_required"].(bool)
+	return required
 }
 
 func buildAuditLog(admin *adminBind, custom []AuditSink, eg egress.Options, log *slog.Logger, meter metric.Meter) (*auditLog, error) {
@@ -555,6 +666,11 @@ func (g *Gateway) cleanup(bifrostStopped bool) error {
 			errs = append(errs, fmt.Errorf("cleanup %s: %w", p.GetName(), err))
 		}
 	}
+	if g.providerRelay != nil {
+		if err := g.providerRelay.close(); err != nil {
+			errs = append(errs, fmt.Errorf("close provider relay: %w", err))
+		}
+	}
 	if g.audit != nil {
 		if err := g.audit.close(); err != nil {
 			errs = append(errs, fmt.Errorf("close audit sinks: %w", err))
@@ -606,7 +722,10 @@ func (g *Gateway) installHandlers() error {
 	if err := g.registerPublicRoutes(); err != nil {
 		return err
 	}
-	bifrost := g.withUsageLabels(g.srv.Server.Handler)
+	if err := g.wrapProviderRelayAdminRoutes(); err != nil {
+		return err
+	}
+	bifrost := withRelayHeaderStrip(g.withUsageLabels(g.srv.Server.Handler))
 	routes := g.srv.Router.List()
 
 	publicCfg := edge.Config{Mode: edge.ModePassthrough}
@@ -618,6 +737,13 @@ func (g *Gateway) installHandlers() error {
 	var adminCfg edge.Config
 	if g.admin != nil && g.admin.cfg.Edge != nil {
 		adminCfg = *g.admin.cfg.Edge
+	}
+	if g.hasPlugin("o2router.jwtauth") {
+		publicCfg.EmitClientCertHeader = true
+		adminCfg.EmitClientCertHeader = true
+		if g.jwtauthRequiresMTLS() && !publicCfg.ClientCert.Enabled {
+			g.log.Warn("o2router: jwtauth requires mTLS binding but edge.client_cert.enabled is false; bearer tokens will fail mTLS binding")
+		}
 	}
 
 	pub, err := edge.NewForSurface(

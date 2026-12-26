@@ -23,8 +23,9 @@ import (
 )
 
 type (
-	Gateway = gateway.Gateway
-	Option  = gateway.Option
+	Gateway       = gateway.Gateway
+	Option        = gateway.Option
+	EgressOptions = plugin.EgressOptions
 )
 
 // New reads the process environment and optional o2router.yaml, then applies opts.
@@ -37,6 +38,10 @@ func New(ctx context.Context, opts ...Option) (*Gateway, error) {
 func WithPlugin(p schemas.BasePlugin, placement schemas.PluginPlacement, order int) Option {
 	return gateway.WithPlugin(p, placement, order)
 }
+
+// WithEgress sets the outbound HTTP policy for the gateway and its plugins. It
+// replaces the egress section of o2router.yaml and TLS_CA_FILE.
+func WithEgress(eg EgressOptions) Option { return gateway.WithEgress(eg) }
 
 // WithRoute adds a literal public route. The listener allowlist still applies.
 func WithRoute(method, path string, handler fasthttp.RequestHandler) Option {

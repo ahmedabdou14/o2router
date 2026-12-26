@@ -27,6 +27,23 @@ edge:
 
 O2 Router ignores forwarding headers from other peers when `trusted_proxies` is set. Add `allowed_cidrs` if you also want to restrict the resolved caller address. For browser clients, set `restrict_cors: true` and list the allowed origins under `allowed_origins`; CORS is not an authentication rule.
 
+## Forward client certificates for mTLS JWTs
+
+To verify RFC 8705 sender-constrained JWTs (`cnf["x5t#S256"]`) in [`plugins.jwtauth`](/docs/plugins/jwtauth/), enable `edge.client_cert`. The standalone `cmd/o2router` binary serves plain HTTP, so terminate mTLS at a trusted reverse proxy and forward the verified client certificate or thumbprint in a header:
+
+```yaml
+edge:
+  trusted_proxies: [192.0.2.10/32]
+  trusted_proxy_hops: 1
+  client_cert:
+    enabled: true
+    header: X-Forwarded-Client-Cert
+    header_format: xfcc # thumbprint, pem, or xfcc
+    header_hops: 1      # optional XFCC hop count from the right (defaults to trusted_proxy_hops)
+```
+
+`edge` only trusts `client_cert.header` when the connecting TCP peer matches `trusted_proxies`, always strips the header before forwarding, and never falls back to the proxy's own TLS certificate. Go SDK embedders that serve `Gateway.Handler()` directly over a TLS listener with `ClientAuth: tls.VerifyClientCertIfGiven` or `tls.RequireAndVerifyClientCert` can omit `header` and `trusted_proxies` to read the peer leaf certificate from the TLS connection directly (set `require_verified_chain: true` to require CA-verified chains instead of self-signed certificates).
+
 ## Apply the settings
 
 In Helm, the `edge` block belongs under `gateway.o2routerYaml`. Use `gateway.ingress` to publish the public Service and terminate inbound TLS through your ingress controller. The standalone listener address is a [process setting](/docs/settings/process-and-egress/#choose-a-listen-address-and-config-files).

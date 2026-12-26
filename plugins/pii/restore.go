@@ -69,7 +69,7 @@ func (m *Masking) canReuseChatStream(r *schemas.BifrostChatResponse, final bool)
 
 func unchangedChatStreamChoice(c *schemas.BifrostResponseChoice) bool {
 	s := c.ChatStreamResponseChoice
-	if c.FinishReason != nil || c.TextCompletionResponseChoice != nil || c.ChatNonStreamResponseChoice != nil ||
+	if finished(c) || c.TextCompletionResponseChoice != nil || c.ChatNonStreamResponseChoice != nil ||
 		s == nil || s.Delta == nil || s.Delta.ReasoningDetails != nil || s.Delta.ToolCalls != nil {
 		return false
 	}
@@ -125,6 +125,12 @@ func (m *Masking) flush(key carryKey, inJSON bool) string {
 	return m.plain.Replace(text)
 }
 
+// finished reports whether c ends its answer. Some providers send an empty finish
+// reason with every delta, and Bifrost reads that as none.
+func finished(c *schemas.BifrostResponseChoice) bool {
+	return c.FinishReason != nil && *c.FinishReason != ""
+}
+
 func (m *Masking) choices(choices []schemas.BifrostResponseChoice, final bool) []schemas.BifrostResponseChoice {
 	out := append([]schemas.BifrostResponseChoice(nil), choices...)
 	for i := range out {
@@ -133,7 +139,7 @@ func (m *Masking) choices(choices []schemas.BifrostResponseChoice, final bool) [
 		if t := c.TextCompletionResponseChoice; t != nil {
 			restored := *t
 			restored.Text = m.delta(carryKey{field: key + "text"}, t.Text, false)
-			if final || c.FinishReason != nil {
+			if final || finished(c) {
 				restored.Text = appendHeld(restored.Text, m.flush(carryKey{field: key + "text"}, false))
 			}
 			c.TextCompletionResponseChoice = &restored
@@ -145,7 +151,7 @@ func (m *Masking) choices(choices []schemas.BifrostResponseChoice, final bool) [
 		}
 		if s := c.ChatStreamResponseChoice; s != nil && s.Delta != nil {
 			restored := *s
-			restored.Delta = m.chatDelta(key, s.Delta, final || c.FinishReason != nil)
+			restored.Delta = m.chatDelta(key, s.Delta, final || finished(c))
 			c.ChatStreamResponseChoice = &restored
 		}
 	}
@@ -210,7 +216,7 @@ type chatTextField struct {
 
 func chatTextFields(d *schemas.ChatStreamResponseChoiceDelta) [3]chatTextField {
 	return [3]chatTextField{
-		{name: "content", text: &d.Content},
+		{name: fieldContent, text: &d.Content},
 		{name: "refusal", text: &d.Refusal},
 		{name: "reasoning", text: &d.Reasoning},
 	}
@@ -291,7 +297,16 @@ func (r chatReasoningIdentity) matches(d *schemas.ChatReasoningDetails) bool {
 		(r.id == nil || d.ID == nil || *r.id == *d.ID)
 }
 
+// opaque reports whether d only holds ciphertext, which can share its index with a
+// text entry that goes on after it.
+func opaque(d *schemas.ChatReasoningDetails) bool {
+	return d.Type == schemas.BifrostReasoningDetailsTypeEncrypted && d.Text == nil && d.Summary == nil
+}
+
 func (m *Masking) restoreChatReasoning(key chatReasoningKey, d *schemas.ChatReasoningDetails) {
+	if opaque(d) {
+		return
+	}
 	text, summary := key.fields()
 	identity := m.chatReasoning[key]
 	if !identity.matches(d) {
@@ -304,7 +319,7 @@ func (m *Masking) restoreChatReasoning(key chatReasoningKey, d *schemas.ChatReas
 	if m.chatReasoning == nil {
 		m.chatReasoning = make(map[chatReasoningKey]chatReasoningIdentity)
 	}
-	identity.signed = identity.signed || d.Signature != nil
+	identity.signed = identity.signed || signed(*d)
 	if d.Type != "" {
 		identity.kind = d.Type
 	}
@@ -316,7 +331,9 @@ func (m *Masking) restoreChatReasoning(key chatReasoningKey, d *schemas.ChatReas
 
 func (m *Masking) flushChatReasoning(choice string, d *schemas.ChatStreamResponseChoiceDelta) {
 	for i, detail := range slices.Backward(d.ReasoningDetails) {
-		m.flushReasoningDetail(chatReasoningKey{choice: choice, index: detail.Index}, &d.ReasoningDetails[i])
+		if !opaque(&detail) {
+			m.flushReasoningDetail(chatReasoningKey{choice: choice, index: detail.Index}, &d.ReasoningDetails[i])
+		}
 	}
 	start := len(d.ReasoningDetails)
 	for key, identity := range m.chatReasoning {
@@ -414,34 +431,48 @@ func (m *Masking) block(b schemas.ResponsesMessageContentBlock) schemas.Response
 func (m *Masking) responsesEvent(e *schemas.BifrostResponsesStreamResponse) *schemas.BifrostResponsesStreamResponse {
 	out := *e
 	key := carryKey{field: responsesKey(e)}
+	if restores, inJSON := m.restoresDelta(e); restores {
+		if text := deltaText(&out); text != nil {
+			*text = m.delta(key, *text, inJSON)
+		}
+		return &out
+	}
+	textReplacer := m.plain
+	if m.jsonAnswer && e.Type == schemas.ResponsesStreamResponseTypeOutputTextDone {
+		textReplacer = m.inJSON
+	}
+	out.Text, out.Refusal, out.Input = restoredWith(e.Text, textReplacer), m.restored(e.Refusal), m.restored(e.Input)
+	if e.Arguments != nil {
+		out.Arguments = new(m.inJSON.Replace(*e.Arguments))
+	}
+	if e.Part != nil {
+		out.Part = new(m.block(*e.Part))
+	}
+	if e.Item != nil {
+		out.Item = new(m.responsesItem(*e.Item))
+	}
+	if e.Response != nil {
+		out.Response = m.responsesResponse(e.Response)
+	}
+	m.finishResponsesDone(key, &out)
+	return &out
+}
+
+// restoresDelta reports whether e is a delta whose placeholders are restored, and
+// whether its text is JSON.
+func (m *Masking) restoresDelta(e *schemas.BifrostResponsesStreamResponse) (restores, inJSON bool) {
 	switch e.Type {
-	case schemas.ResponsesStreamResponseTypeOutputTextDelta, schemas.ResponsesStreamResponseTypeRefusalDelta,
+	case schemas.ResponsesStreamResponseTypeOutputTextDelta:
+		return true, m.jsonAnswer
+	case schemas.ResponsesStreamResponseTypeRefusalDelta,
 		schemas.ResponsesStreamResponseTypeReasoningTextDelta, schemas.ResponsesStreamResponseTypeReasoningSummaryTextDelta,
 		schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta:
-		out.Delta = m.delta(key, e.Delta, m.jsonAnswer && e.Type == schemas.ResponsesStreamResponseTypeOutputTextDelta)
+		return true, false
 	case schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta:
-		out.Delta = m.delta(key, e.Delta, true)
+		return true, true
 	default:
-		textReplacer := m.plain
-		if m.jsonAnswer && e.Type == schemas.ResponsesStreamResponseTypeOutputTextDone {
-			textReplacer = m.inJSON
-		}
-		out.Text, out.Refusal, out.Input = restoredWith(e.Text, textReplacer), m.restored(e.Refusal), m.restored(e.Input)
-		if e.Arguments != nil {
-			out.Arguments = new(m.inJSON.Replace(*e.Arguments))
-		}
-		if e.Part != nil {
-			out.Part = new(m.block(*e.Part))
-		}
-		if e.Item != nil {
-			out.Item = new(m.responsesItem(*e.Item))
-		}
-		if e.Response != nil {
-			out.Response = m.responsesResponse(e.Response)
-		}
-		m.finishResponsesDone(key, &out)
+		return false, false
 	}
-	return &out
 }
 
 func (m *Masking) finishResponsesDone(key carryKey, out *schemas.BifrostResponsesStreamResponse) {
@@ -483,7 +514,7 @@ func responsesKey(e *schemas.BifrostResponsesStreamResponse) string {
 	if e.ItemID != nil {
 		b.WriteString(*e.ItemID)
 	}
-	for _, i := range []*int{e.OutputIndex, e.ContentIndex, e.SummaryIndex} {
+	for _, i := range []*int{e.OutputIndex, e.ContentIndex, e.SummaryIndex, e.CommandIndex} {
 		b.WriteByte('.')
 		if i != nil {
 			b.WriteString(strconv.Itoa(*i))

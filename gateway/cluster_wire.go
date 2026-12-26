@@ -137,7 +137,7 @@ func (g *Gateway) registerClusterStatus(in cluster.ReadinessInput, report cluste
 		}
 		live := in
 		if m, ok := status.Value("limits").(map[string]any); ok {
-			live.LimitsDegraded, _ = m["valkey_degraded"].(bool)
+			live.LimitsDegraded = limitsDegraded(m)
 		}
 		if s, ok := bus.(interface{ Stats() cluster.Stats }); ok {
 			st := s.Stats()
@@ -180,6 +180,14 @@ func configEncryptionKey(dir string) string {
 	return f.EncryptionKey.GetValue()
 }
 
+func limitsDegraded(m map[string]any) bool {
+	if v, _ := m["valkey_degraded"].(bool); v {
+		return true
+	}
+	v, _ := m["postgres_degraded"].(bool)
+	return v
+}
+
 // readinessInput reads store kinds from Bifrost's booted config and plugin
 // backends from their secret-free status.
 func readinessInput(c *lib.Config, modules map[string]any) cluster.ReadinessInput {
@@ -196,7 +204,7 @@ func readinessInput(c *lib.Config, modules map[string]any) cluster.ReadinessInpu
 	if m, ok := modules["limits"].(map[string]any); ok {
 		in.LimitsBackend, _ = m["backend"].(string)
 		in.LimitsBudgets, _ = m["budgets_configured"].(bool)
-		in.LimitsDegraded, _ = m["valkey_degraded"].(bool)
+		in.LimitsDegraded = limitsDegraded(m)
 	}
 	if m, ok := modules["apikeys"].(map[string]any); ok {
 		in.APIKeysBackend, _ = m["backend"].(string)
@@ -289,7 +297,7 @@ func singleNodeGovernanceGuard(next fasthttp.RequestHandler) fasthttp.RequestHan
 		switch singleNodeVerdict(ctx) {
 		case fasthttp.StatusConflict:
 			writeJSONError(ctx, fasthttp.StatusConflict, "single_node_feature_blocked",
-				"Bifrost native budgets and rate limits use per-node memory and are blocked in cluster mode. Use plugins/limits with Valkey, or set cluster.block_single_node_governance: false to override.")
+				"Bifrost native budgets and rate limits use per-node memory and are blocked in cluster mode. Use plugins/limits with Valkey or Postgres, or set cluster.block_single_node_governance: false to override.")
 		case fasthttp.StatusUnsupportedMediaType:
 			writeJSONError(ctx, fasthttp.StatusUnsupportedMediaType, "unsupported_content_encoding",
 				"Compressed request bodies are not accepted on guarded governance endpoints while cluster single-node governance blocking is active.")

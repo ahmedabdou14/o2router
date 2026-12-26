@@ -5,7 +5,7 @@ Date: 2026-11-25
 
 ## Context
 
-One root `Dockerfile` built the gateway and the dashboard together from floating base image tags, and CI ran `go test`, `golangci-lint` and `node ui/build.mjs` on the runner host. Local checks, `task act` and GitHub Actions could disagree, and nothing bounded the BuildKit cache. Legacy issues carried here: per-target cache scopes (#241), one place per base image pin (#243), a cache GC bound (#299) and a base image evaluation (#387).
+One root `Dockerfile` built the gateway and the dashboard together from floating base image tags, and CI ran `go test`, `golangci-lint` and `node ui/build.mjs` on the runner host. Local checks, `task act` and GitHub Actions could disagree, and nothing bounded the BuildKit cache. This ADR records the decisions on per-target cache scopes, single-source base image pins, cache GC bounds, and base image selection.
 
 ## Decision
 
@@ -25,7 +25,7 @@ _Superseded by [ADR-0017](0017-literal-image-pins-and-security-checks.md): Depen
 - Each base image is a `variable` in `docker-bake.hcl`, pinned by tag and `@sha256:` digest. Bake passes them as build args. The Dockerfiles repeat them as `ARG` defaults only so that plain `docker build` and Compose keep working.
 - The `pins` target fails when a Dockerfile default differs from its bake variable, or when the Dockerfiles disagree on the pinned `# syntax=` frontend. Dependabot watches the Dockerfiles but cannot read the bake file, so a Dependabot bump fails `pins` until the same digest is copied into `docker-bake.hcl`.
 
-### Base image choice (#387)
+### Base image choice
 
 | Option | Gateway (cgo SQLite) | Dashboard (pure Go) | Healthcheck | Verdict |
 |---|---|---|---|---|
@@ -38,7 +38,7 @@ Alpine keeps a shell for operators and a working `HEALTHCHECK` today, at a few m
 
 A built-in probe (`inland -healthcheck`, `inland-ui -healthcheck`) would let both images drop the shell. `cmd/inland` parses Bifrost's own flag set, so the flag has to be handled before Bifrost sees the arguments. It is worth doing when an image moves to distroless; until then `wget` costs nothing extra because busybox is already in the image.
 
-### Cache and CI (#241, #299)
+### Cache and CI
 
 - CI runs the `check` group's subgroups on separate runners to bound cold-build resource use. The delivery job also builds `images`; `ci-success` requires the matrix to pass. Outside act it adds [.github/bake-gha-cache.hcl](../../.github/bake-gha-cache.hcl), which gives each target its own GitHub Actions cache scope (`mode=max`, `ignore-error=true`). `buildkit-cache-dance` carries the Go build cache mounts between runs, keyed by subgroup and `go.sum`. Under act (`ACT` set) both caches are skipped, because act has no cache service for BuildKit.
 - GitHub evicts the Actions cache by least recent use at the repository limit, and runners are discarded after each job, so CI needs no further bound.

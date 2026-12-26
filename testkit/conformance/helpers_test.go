@@ -123,13 +123,15 @@ type stackConfig struct {
 	scrubCfg   scrub.Config
 	routingCfg routing.Config
 	piiCfg     pii.Config
-	limitsCfg  limits.Config
-	limitsOpts []limits.Option
-	usageCfg   usage.Config
-	extraSinks []usage.NamedSink
-	logger     *slog.Logger
-	extraOpts  []gateway.Option
-	configure  func(*testkit.Harness)
+	// piiAnalyzer replaces the backend piiCfg names.
+	piiAnalyzer pii.Analyzer
+	limitsCfg   limits.Config
+	limitsOpts  []limits.Option
+	usageCfg    usage.Config
+	extraSinks  []usage.NamedSink
+	logger      *slog.Logger
+	extraOpts   []gateway.Option
+	configure   func(*testkit.Harness)
 }
 
 type stackHarness struct {
@@ -183,7 +185,11 @@ func startFullStack(t *testing.T, upstream http.Handler, cfg stackConfig) *stack
 	if piiCfg.Backend == "" {
 		piiCfg.Backend = "regex"
 	}
-	piiPlugin, err := pii.New(piiCfg, nil, log)
+	newPII := func() (*pii.Plugin, error) { return pii.New(piiCfg, nil, log) }
+	if cfg.piiAnalyzer != nil {
+		newPII = func() (*pii.Plugin, error) { return pii.NewWithAnalyzer(piiCfg, cfg.piiAnalyzer, log) }
+	}
+	piiPlugin, err := newPII()
 	if err != nil {
 		t.Fatalf("pii.New: %v", err)
 	}
