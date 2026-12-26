@@ -28,7 +28,7 @@ FROM ghcr.io/betterleaks/betterleaks:v2.0.3@sha256:71cbc4c4a4e5778ee99f178c0ddd1
 WORKDIR /repo
 COPY . .
 RUN --network=none sh dev/security/controls.sh betterleaks
-RUN --network=none ["betterleaks", "dir", "--config", ".gitleaks.toml", "--redact", "--no-banner", "--no-color", "."]
+RUN --network=none ["betterleaks", "filesystem", "--config", ".gitleaks.toml", "--redact", "--no-banner", "--no-color", "."]
 
 FROM aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 AS trivy-base
 ENV TRIVY_CACHE_DIR=/trivy \
