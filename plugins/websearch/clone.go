@@ -8,14 +8,19 @@ import (
 	"strings"
 
 	"github.com/maximhq/bifrost/core/schemas"
+
+	"github.com/ahmedabdou14/o2router/internal/websearchctx"
 )
 
 const (
-	genAIPassthroughSuspendedKey = schemas.BifrostContextKey("bifrost-genai-passthrough-suspended")
-	injectedToolsSnapshotKeyName = "injected-tools-passthrough-snapshot"
-	anthropicSafeWebSearchType   = "web_search_20250305"
-	extraParamWebSearchOptions   = "web_search_options"
-	extraParamSearchParameters   = "search_parameters"
+	genAIPassthroughSuspendedKey  = schemas.BifrostContextKey("bifrost-genai-passthrough-suspended")
+	injectedToolsSnapshotKeyName  = "injected-tools-passthrough-snapshot"
+	anthropicSafeWebSearchType    = "web_search_20250305"
+	extraParamWebSearchOptions    = "web_search_options"
+	extraParamSearchParameters    = "search_parameters"
+	extraParamSearchDomainFilter  = "search_domain_filter"
+	extraParamSearchRecencyFilter = "search_recency_filter"
+	extraParamDisableSearch       = "disable_search"
 )
 
 // cloneBifrostRequest performs a copy-on-write deep clone of req and its
@@ -160,10 +165,9 @@ func cloneOneResponsesTool(t schemas.ResponsesTool) schemas.ResponsesTool {
 	}
 	if t.ResponsesToolWebSearch != nil {
 		ws := *t.ResponsesToolWebSearch
-		ws.MaxUses = cloneIntPtr(ws.MaxUses)
-		if ws.Version != nil {
-			ws.Version = new(*ws.Version)
-		}
+		ws.ExternalWebAccess = clonePtr(ws.ExternalWebAccess)
+		ws.MaxUses = clonePtr(ws.MaxUses)
+		ws.Version = clonePtr(ws.Version)
 		if ws.Filters != nil {
 			f := *ws.Filters
 			f.AllowedDomains = slices.Clone(f.AllowedDomains)
@@ -229,48 +233,103 @@ func clearRawPassthrough(ctx *schemas.BifrostContext, req *schemas.BifrostReques
 	}
 }
 
-func stripSearchSurfaces(req *schemas.BifrostRequest, baseProvider schemas.ModelProvider, dropNova2History, stripChoice bool) {
+func ensureRequestExtraParams(req *schemas.BifrostRequest) map[string]any {
+	if req == nil {
+		return nil
+	}
+	switch {
+	case req.ChatRequest != nil:
+		if req.ChatRequest.Params == nil {
+			req.ChatRequest.Params = &schemas.ChatParameters{}
+		}
+		if req.ChatRequest.Params.ExtraParams == nil {
+			req.ChatRequest.Params.ExtraParams = map[string]any{}
+		}
+		return req.ChatRequest.Params.ExtraParams
+	case req.ResponsesRequest != nil:
+		if req.ResponsesRequest.Params == nil {
+			req.ResponsesRequest.Params = &schemas.ResponsesParameters{}
+		}
+		if req.ResponsesRequest.Params.ExtraParams == nil {
+			req.ResponsesRequest.Params.ExtraParams = map[string]any{}
+		}
+		return req.ResponsesRequest.Params.ExtraParams
+	default:
+		return nil
+	}
+}
+
+func setPerplexityExtraParam(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, key string, val any) {
+	extra := ensureRequestExtraParams(req)
+	if extra == nil {
+		return
+	}
+	extra[key] = val
+	if ctx == nil {
+		return
+	}
+	// Bifrost's ToPerplexityChatCompletionRequest deletes disable_search and
+	// search_domain_filter from ExtraParams in place; re-stamp before every retry.
+	if ss, ok := val.([]string); ok {
+		saved := slices.Clone(ss)
+		websearchctx.SetRetryRestore(ctx, func() {
+			extra[key] = slices.Clone(saved)
+		})
+		return
+	}
+	websearchctx.SetRetryRestore(ctx, func() {
+		extra[key] = val
+	})
+}
+
+func stampPerplexityDisableSearch(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, baseProvider schemas.ModelProvider, model string) {
+	if !isPerplexityProvider(baseProvider) || req == nil {
+		return
+	}
+	if req.ResponsesRequest != nil && !isPerplexitySonarModel(model) {
+		return
+	}
+	if extra := ensureRequestExtraParams(req); extra != nil {
+		delete(extra, extraParamSearchDomainFilter)
+	}
+	setPerplexityExtraParam(ctx, req, extraParamDisableSearch, true)
+}
+
+func hasPerplexityDisableSearch(req *schemas.BifrostRequest) bool {
+	extra := requestExtraParams(req)
+	v, ok := extra[extraParamDisableSearch].(bool)
+	return ok && v
+}
+
+func stripSearchSurfaces(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, baseProvider schemas.ModelProvider, model string, dropNova2History, stripChoice bool) {
 	if req == nil {
 		return
 	}
-	_, model, _ := req.GetRequestFields()
-	if cleanModel, stripped := stripColonOnlineToken(model); stripped {
+	_, curModel, _ := req.GetRequestFields()
+	if model == "" {
+		model = curModel
+	}
+	if cleanModel, stripped := stripColonOnlineToken(curModel); stripped {
 		req.SetModel(cleanModel)
 	}
 	switch {
 	case req.ChatRequest != nil:
-		stripChatSearch(req.ChatRequest, baseProvider, stripChoice)
+		stripChatSearch(req.ChatRequest, stripChoice)
 	case req.ResponsesRequest != nil:
 		stripResponsesSearch(req.ResponsesRequest, dropNova2History, stripChoice)
 	}
+	stampPerplexityDisableSearch(ctx, req, baseProvider, model)
 }
 
-func stripChatSearch(cr *schemas.BifrostChatRequest, baseProvider schemas.ModelProvider, stripChoice bool) {
+func stripChatSearch(cr *schemas.BifrostChatRequest, stripChoice bool) {
 	if cr.Params == nil {
-		if isPerplexityProvider(baseProvider) {
-			cr.Params = &schemas.ChatParameters{ExtraParams: map[string]any{"disable_search": true}}
-		}
 		return
 	}
 	cr.Params.WebSearchOptions = nil
 	deleteSearchExtraParams(cr.Params.ExtraParams)
-	if len(cr.Params.Tools) > 0 {
-		kept := cr.Params.Tools[:0]
-		for i := range cr.Params.Tools {
-			typ := strings.ToLower(strings.TrimSpace(string(cr.Params.Tools[i].Type)))
-			if isWebSearchToolType(typ) {
-				continue
-			}
-			kept = append(kept, cr.Params.Tools[i])
-		}
-		cr.Params.Tools = kept
-	}
-	if isPerplexityProvider(baseProvider) {
-		if cr.Params.ExtraParams == nil {
-			cr.Params.ExtraParams = map[string]any{}
-		}
-		cr.Params.ExtraParams["disable_search"] = true
-	}
+	cr.Params.Tools = slices.DeleteFunc(cr.Params.Tools, func(t schemas.ChatTool) bool {
+		return isWebSearchToolType(strings.ToLower(strings.TrimSpace(string(t.Type))))
+	})
 	if stripChoice && cr.Params.ToolChoice != nil {
 		stripChatToolChoice(cr.Params.ToolChoice)
 	}
@@ -287,14 +346,9 @@ func stripChatToolChoice(tc *schemas.ChatToolChoice) {
 		return
 	}
 	if s.Type == schemas.ChatToolChoiceTypeAllowedTools && s.AllowedTools != nil {
-		kept := s.AllowedTools.Tools[:0]
-		for _, entry := range s.AllowedTools.Tools {
-			if isWebSearchToolType(strings.ToLower(entry.Type)) {
-				continue
-			}
-			kept = append(kept, entry)
-		}
-		s.AllowedTools.Tools = kept
+		s.AllowedTools.Tools = slices.DeleteFunc(s.AllowedTools.Tools, func(entry schemas.ChatToolChoiceAllowedToolsTool) bool {
+			return isWebSearchToolType(strings.ToLower(entry.Type))
+		})
 	}
 }
 
@@ -309,14 +363,9 @@ func stripResponsesSearch(rr *schemas.BifrostResponsesRequest, dropNova2History,
 		}
 	}
 	if dropNova2History && len(rr.Input) > 0 {
-		kept := rr.Input[:0]
-		for i := range rr.Input {
-			if rr.Input[i].Type != nil && *rr.Input[i].Type == schemas.ResponsesMessageTypeWebSearchCall {
-				continue
-			}
-			kept = append(kept, rr.Input[i])
-		}
-		rr.Input = kept
+		rr.Input = slices.DeleteFunc(rr.Input, func(m schemas.ResponsesMessage) bool {
+			return m.Type != nil && *m.Type == schemas.ResponsesMessageTypeWebSearchCall
+		})
 	}
 }
 
@@ -352,14 +401,9 @@ func stripResponsesToolChoice(tc *schemas.ResponsesToolChoice) {
 		return
 	}
 	if s.Type == schemas.ResponsesToolChoiceTypeAllowedTools {
-		kept := s.Tools[:0]
-		for _, d := range s.Tools {
-			if isWebSearchToolType(strings.ToLower(d.Type)) {
-				continue
-			}
-			kept = append(kept, d)
-		}
-		s.Tools = kept
+		s.Tools = slices.DeleteFunc(s.Tools, func(d schemas.ResponsesToolChoiceAllowedToolDef) bool {
+			return isWebSearchToolType(strings.ToLower(d.Type))
+		})
 	}
 }
 
@@ -424,20 +468,58 @@ func remapResponsesToolChoice(tc *schemas.ResponsesToolChoice, hasClientWebSearc
 }
 
 // applyNativeFilters injects explicit domain filters, clamps explicit max_uses,
-// and pins Anthropic web_search_20250305 unless allow_code_execution_search is true.
-// It returns denyAll=true if intersecting client and policy allowed_domains yields empty.
-func applyNativeFilters(req *schemas.BifrostRequest, baseProvider schemas.ModelProvider, eff EffectivePolicy) (modified, denyAll bool) {
+// pins Anthropic web_search_20250305 unless allow_code_execution_search is true,
+// and writes Perplexity ExtraParams["search_domain_filter"] with retry restore.
+// It expects eff.AllowedDomains/eff.BlockedDomains to already incorporate any
+// client filters and pruning.
+func applyNativeFilters(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, baseProvider schemas.ModelProvider, model string, eff EffectivePolicy) (modified, denyAll bool) {
 	if req == nil {
 		return false, false
 	}
+	if eff.AllowedDomainsDenyAll {
+		return false, true
+	}
 	switch {
 	case req.ChatRequest != nil && req.ChatRequest.Params != nil:
-		return applyChatNativeFilters(req.ChatRequest.Params, baseProvider, eff)
+		m, empty := applyChatNativeFilters(req.ChatRequest.Params, baseProvider, eff)
+		if empty {
+			return false, true
+		}
+		modified = m
 	case req.ResponsesRequest != nil && req.ResponsesRequest.Params != nil:
-		return applyResponsesNativeFilters(req.ResponsesRequest.Params, baseProvider, eff)
-	default:
-		return false, false
+		m, empty := applyResponsesNativeFilters(req.ResponsesRequest.Params, baseProvider, eff)
+		if empty {
+			return false, true
+		}
+		modified = m
 	}
+	if applyPerplexityDomainFilter(ctx, req, baseProvider, model, eff) {
+		modified = true
+	}
+	return modified, false
+}
+
+func applyPerplexityDomainFilter(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, baseProvider schemas.ModelProvider, model string, eff EffectivePolicy) bool {
+	if !isPerplexityProvider(baseProvider) {
+		return false
+	}
+	if req.ResponsesRequest != nil && !isPerplexitySonarModel(model) {
+		return false
+	}
+	if len(eff.AllowedDomains) == 0 && len(eff.BlockedDomains) == 0 {
+		return false
+	}
+	var entries []string
+	if len(eff.AllowedDomains) > 0 {
+		entries = slices.Clone(eff.AllowedDomains)
+	} else {
+		entries = make([]string, len(eff.BlockedDomains))
+		for i, d := range eff.BlockedDomains {
+			entries[i] = "-" + d
+		}
+	}
+	setPerplexityExtraParam(ctx, req, extraParamSearchDomainFilter, entries)
+	return true
 }
 
 func applyChatNativeFilters(params *schemas.ChatParameters, baseProvider schemas.ModelProvider, eff EffectivePolicy) (bool, bool) {
@@ -614,7 +696,8 @@ func applyResponsesDomainFilters(ws *schemas.ResponsesToolWebSearch, eff Effecti
 func deleteSearchExtraParams(extra map[string]any) {
 	for k := range extra {
 		lk := strings.ToLower(strings.TrimSpace(k))
-		if lk == extraParamWebSearchOptions || lk == extraParamSearchParameters {
+		if lk == extraParamWebSearchOptions || lk == extraParamSearchParameters ||
+			lk == extraParamSearchDomainFilter || lk == extraParamSearchRecencyFilter {
 			delete(extra, k)
 		}
 	}

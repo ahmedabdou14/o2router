@@ -15,6 +15,7 @@ type AccountingSnapshot struct {
 	CostMicroUSD    int64
 	CostComputed    bool
 	TotalTokens     int
+	WebSearchCalls  int
 	HadBilledUsage  bool
 	ErrCancelled    bool
 	ErrFailureClass schemas.FailureClass
@@ -33,6 +34,7 @@ func CaptureAccounting(ctx *schemas.BifrostContext, resp *schemas.BifrostRespons
 
 	snap.CostMicroUSD, snap.CostComputed = calculateCost(ctx, resp, err)
 	snap.TotalTokens = safeTotalTokens(resp, err)
+	snap.WebSearchCalls = safeWebSearchCalls(resp, err)
 
 	if err != nil {
 		snap.HadBilledUsage, snap.ErrCancelled, snap.ErrFailureClass = safeClassifyError(err)
@@ -50,6 +52,16 @@ func safeTotalTokens(resp *schemas.BifrostResponse, err *schemas.BifrostError) (
 		}
 	}()
 	return TotalTokens(resp, err)
+}
+
+func safeWebSearchCalls(resp *schemas.BifrostResponse, err *schemas.BifrostError) (calls int) {
+	defer func() {
+		if r := recover(); r != nil {
+			recordAccountingPanic("WebSearchCalls", r)
+			calls = 0
+		}
+	}()
+	return WebSearchCalls(resp, err)
 }
 
 func safeClassifyError(err *schemas.BifrostError) (hadBilled, cancelled bool, fc schemas.FailureClass) {
@@ -98,13 +110,13 @@ func cloneMinimalError(err *schemas.BifrostError) (out *schemas.BifrostError) {
 		}
 	}()
 	out.IsBifrostError = err.IsBifrostError
-	out.AllowFallbacks = cloneBoolPtr(err.AllowFallbacks)
-	out.StatusCode = cloneIntPtr(err.StatusCode)
-	out.Type = cloneStringPtr(err.Type)
+	out.AllowFallbacks = clonePtr(err.AllowFallbacks)
+	out.StatusCode = clonePtr(err.StatusCode)
+	out.Type = clonePtr(err.Type)
 	if err.Error != nil {
 		out.Error = &schemas.ErrorField{
-			Type: cloneStringPtr(err.Error.Type),
-			Code: cloneStringPtr(err.Error.Code),
+			Type: clonePtr(err.Error.Type),
+			Code: clonePtr(err.Error.Code),
 		}
 	}
 	//nolint:staticcheck // preserve deprecated fallback fields for pricing/routing compatibility
@@ -124,25 +136,25 @@ func CloneAccountingError(err *schemas.BifrostError) *schemas.BifrostError {
 		return nil
 	}
 	out := &schemas.BifrostError{
-		EventID:        cloneStringPtr(err.EventID),
-		Type:           cloneStringPtr(err.Type),
+		EventID:        clonePtr(err.EventID),
+		Type:           clonePtr(err.Type),
 		IsBifrostError: err.IsBifrostError,
-		StatusCode:     cloneIntPtr(err.StatusCode),
-		AllowFallbacks: cloneBoolPtr(err.AllowFallbacks),
+		StatusCode:     clonePtr(err.StatusCode),
+		AllowFallbacks: clonePtr(err.AllowFallbacks),
 	}
 	if err.Error != nil {
 		out.Error = &schemas.ErrorField{
-			Type:    cloneStringPtr(err.Error.Type),
-			Code:    cloneStringPtr(err.Error.Code),
+			Type:    clonePtr(err.Error.Type),
+			Code:    clonePtr(err.Error.Code),
 			Message: err.Error.Message,
 			Error:   err.Error.Error,
-			EventID: cloneStringPtr(err.Error.EventID),
+			EventID: clonePtr(err.Error.EventID),
 		}
 	}
 	if err.StreamControl != nil {
 		out.StreamControl = &schemas.StreamControl{
-			LogError:   cloneBoolPtr(err.StreamControl.LogError),
-			SkipStream: cloneBoolPtr(err.StreamControl.SkipStream),
+			LogError:   clonePtr(err.StreamControl.LogError),
+			SkipStream: clonePtr(err.StreamControl.SkipStream),
 		}
 	}
 	//nolint:staticcheck // preserve deprecated fields for Bifrost pricing/routing fallback
@@ -172,9 +184,9 @@ func cloneCoreLLMResponses(resp, out *schemas.BifrostResponse) {
 	if cr := resp.ChatResponse; cr != nil {
 		out.ChatResponse = &schemas.BifrostChatResponse{
 			Model:        cr.Model,
-			ServiceTier:  cloneServiceTierPtr(cr.ServiceTier),
-			Speed:        cloneStringPtr(cr.Speed),
-			InferenceGeo: cloneStringPtr(cr.InferenceGeo),
+			ServiceTier:  clonePtr(cr.ServiceTier),
+			Speed:        clonePtr(cr.Speed),
+			InferenceGeo: clonePtr(cr.InferenceGeo),
 			Usage:        CloneLLMUsage(cr.Usage),
 			ExtraFields:  cloneResponseExtraFields(cr.ExtraFields),
 		}
@@ -233,8 +245,8 @@ func cloneMediaAndAuxResponses(resp, out *schemas.BifrostResponse) {
 			Model:              ctr.Model,
 			InputTokens:        ctr.InputTokens,
 			InputTokensDetails: cloneResponsesInputTokens(ctr.InputTokensDetails),
-			OutputTokens:       cloneIntPtr(ctr.OutputTokens),
-			TotalTokens:        cloneIntPtr(ctr.TotalTokens),
+			OutputTokens:       clonePtr(ctr.OutputTokens),
+			TotalTokens:        clonePtr(ctr.TotalTokens),
 			ExtraFields:        cloneResponseExtraFields(ctr.ExtraFields),
 		}
 	}
@@ -253,7 +265,7 @@ func cloneMediaAndAuxResponses(resp, out *schemas.BifrostResponse) {
 	}
 	if tr := resp.TranscriptionResponse; tr != nil {
 		out.TranscriptionResponse = &schemas.BifrostTranscriptionResponse{
-			Duration:    cloneFloat64Ptr(tr.Duration),
+			Duration:    clonePtr(tr.Duration),
 			Usage:       cloneTranscriptionUsage(tr.Usage),
 			ExtraFields: cloneResponseExtraFields(tr.ExtraFields),
 		}
@@ -305,7 +317,7 @@ func cloneVisualAndPassthroughResponses(resp, out *schemas.BifrostResponse) {
 		cp := &schemas.BifrostVideoGenerationResponse{
 			Model:       vr.Model,
 			Status:      vr.Status,
-			Seconds:     cloneStringPtr(vr.Seconds),
+			Seconds:     clonePtr(vr.Seconds),
 			Size:        vr.Size,
 			Usage:       cloneVideoUsage(vr.Usage),
 			ExtraFields: cloneResponseExtraFields(vr.ExtraFields),
@@ -343,11 +355,12 @@ func cloneAccountingResponsesResponse(rr *schemas.BifrostResponsesResponse) *sch
 	}
 	return &schemas.BifrostResponsesResponse{
 		Model:        rr.Model,
-		Status:       cloneStringPtr(rr.Status),
-		ServiceTier:  cloneServiceTierPtr(rr.ServiceTier),
-		Speed:        cloneStringPtr(rr.Speed),
-		InferenceGeo: cloneStringPtr(rr.InferenceGeo),
+		Status:       clonePtr(rr.Status),
+		ServiceTier:  clonePtr(rr.ServiceTier),
+		Speed:        clonePtr(rr.Speed),
+		InferenceGeo: clonePtr(rr.InferenceGeo),
 		Usage:        cloneResponsesUsage(rr.Usage),
+		ToolUsage:    rr.ToolUsage.DeepCopy(),
 		ExtraFields:  cloneResponseExtraFields(rr.ExtraFields),
 	}
 }
@@ -358,7 +371,7 @@ func CloneLLMUsage(u *schemas.BifrostLLMUsage) *schemas.BifrostLLMUsage {
 		return nil
 	}
 	cp := u.DeepCopy()
-	cp.AudioSeconds = cloneFloat64Ptr(u.AudioSeconds)
+	cp.AudioSeconds = clonePtr(u.AudioSeconds)
 	if len(u.Iterations) > 0 {
 		cp.Iterations = make([]schemas.ResponsesResponseUsage, len(u.Iterations))
 		for i := range u.Iterations {
@@ -375,29 +388,20 @@ func cloneResponsesUsage(u *schemas.ResponsesResponseUsage) *schemas.ResponsesRe
 		return nil
 	}
 	cp := *u
-	if u.Estimation != nil {
-		e := *u.Estimation
-		cp.Estimation = &e
-	}
-	cp.Type = cloneStringPtr(u.Type)
-	cp.Model = cloneStringPtr(u.Model)
+	cp.Estimation = clonePtr(u.Estimation)
+	cp.Type = clonePtr(u.Type)
+	cp.Model = clonePtr(u.Model)
 	cp.InputTokensDetails = cloneResponsesInputTokens(u.InputTokensDetails)
 	cp.OutputTokensDetails = cloneResponsesOutputTokens(u.OutputTokensDetails)
-	cp.AudioSeconds = cloneFloat64Ptr(u.AudioSeconds)
+	cp.AudioSeconds = clonePtr(u.AudioSeconds)
 	cp.Cost = u.Cost.DeepCopy()
 	cp.ToolUsage = u.ToolUsage.DeepCopy()
 	cp.Avatar = u.Avatar.DeepCopy()
-	cp.NumSourcesUsed = cloneIntPtr(u.NumSourcesUsed)
-	cp.NumServerSideToolsUsed = cloneIntPtr(u.NumServerSideToolsUsed)
-	cp.CostInUsdTicks = cloneInt64Ptr(u.CostInUsdTicks)
-	if u.ServerSideToolUsageDetails != nil {
-		d := *u.ServerSideToolUsageDetails
-		cp.ServerSideToolUsageDetails = &d
-	}
-	if u.ContextDetails != nil {
-		d := *u.ContextDetails
-		cp.ContextDetails = &d
-	}
+	cp.NumSourcesUsed = clonePtr(u.NumSourcesUsed)
+	cp.NumServerSideToolsUsed = clonePtr(u.NumServerSideToolsUsed)
+	cp.CostInUsdTicks = clonePtr(u.CostInUsdTicks)
+	cp.ServerSideToolUsageDetails = clonePtr(u.ServerSideToolUsageDetails)
+	cp.ContextDetails = clonePtr(u.ContextDetails)
 	if len(u.Iterations) > 0 {
 		cp.Iterations = make([]schemas.ResponsesResponseUsage, len(u.Iterations))
 		for i := range u.Iterations {
@@ -414,10 +418,7 @@ func cloneResponsesInputTokens(d *schemas.ResponsesResponseInputTokens) *schemas
 		return nil
 	}
 	cp := *d
-	if d.CachedWriteTokenDetails != nil {
-		cw := *d.CachedWriteTokenDetails
-		cp.CachedWriteTokenDetails = &cw
-	}
+	cp.CachedWriteTokenDetails = clonePtr(d.CachedWriteTokenDetails)
 	return &cp
 }
 
@@ -426,10 +427,10 @@ func cloneResponsesOutputTokens(d *schemas.ResponsesResponseOutputTokens) *schem
 		return nil
 	}
 	cp := *d
-	cp.ImageTokens = cloneIntPtr(d.ImageTokens)
-	cp.CitationTokens = cloneIntPtr(d.CitationTokens)
+	cp.ImageTokens = clonePtr(d.ImageTokens)
+	cp.CitationTokens = clonePtr(d.CitationTokens)
 	//nolint:staticcheck // SA1019: still populated by Bifrost until 3.0.0
-	cp.NumSearchQueries = cloneIntPtr(d.NumSearchQueries)
+	cp.NumSearchQueries = clonePtr(d.NumSearchQueries)
 	return &cp
 }
 
@@ -438,10 +439,7 @@ func cloneSpeechUsage(u *schemas.SpeechUsage) *schemas.SpeechUsage {
 		return nil
 	}
 	cp := *u
-	if u.InputTokenDetails != nil {
-		d := *u.InputTokenDetails
-		cp.InputTokenDetails = &d
-	}
+	cp.InputTokenDetails = clonePtr(u.InputTokenDetails)
 	cp.Cost = u.Cost.DeepCopy()
 	return &cp
 }
@@ -451,14 +449,11 @@ func cloneTranscriptionUsage(u *schemas.TranscriptionUsage) *schemas.Transcripti
 		return nil
 	}
 	cp := *u
-	cp.InputTokens = cloneIntPtr(u.InputTokens)
-	cp.OutputTokens = cloneIntPtr(u.OutputTokens)
-	cp.TotalTokens = cloneIntPtr(u.TotalTokens)
-	cp.Seconds = cloneFloat64Ptr(u.Seconds)
-	if u.InputTokenDetails != nil {
-		d := *u.InputTokenDetails
-		cp.InputTokenDetails = &d
-	}
+	cp.InputTokens = clonePtr(u.InputTokens)
+	cp.OutputTokens = clonePtr(u.OutputTokens)
+	cp.TotalTokens = clonePtr(u.TotalTokens)
+	cp.Seconds = clonePtr(u.Seconds)
+	cp.InputTokenDetails = clonePtr(u.InputTokenDetails)
 	cp.Cost = u.Cost.DeepCopy()
 	return &cp
 }
@@ -490,21 +485,18 @@ func clonePassthroughUsage(u *schemas.BifrostPassthroughUsage) *schemas.BifrostP
 	}
 	cp := &schemas.BifrostPassthroughUsage{
 		LLMUsage:            CloneLLMUsage(u.LLMUsage),
-		ServiceTier:         cloneServiceTierPtr(u.ServiceTier),
-		Speed:               cloneStringPtr(u.Speed),
-		InferenceGeo:        cloneStringPtr(u.InferenceGeo),
+		ServiceTier:         clonePtr(u.ServiceTier),
+		Speed:               clonePtr(u.Speed),
+		InferenceGeo:        clonePtr(u.InferenceGeo),
 		ImageUsage:          u.ImageUsage.DeepCopy(),
 		ImageSize:           u.ImageSize,
 		ImageQuality:        u.ImageQuality,
 		AudioInputChars:     u.AudioInputChars,
-		AudioSeconds:        cloneIntPtr(u.AudioSeconds),
-		VideoSeconds:        cloneIntPtr(u.VideoSeconds),
+		AudioSeconds:        clonePtr(u.AudioSeconds),
+		VideoSeconds:        clonePtr(u.VideoSeconds),
 		ContainerIdentifier: u.ContainerIdentifier,
 		Cost:                u.Cost.DeepCopy(),
-	}
-	if u.AudioTokenDetails != nil {
-		d := *u.AudioTokenDetails
-		cp.AudioTokenDetails = &d
+		AudioTokenDetails:   clonePtr(u.AudioTokenDetails),
 	}
 	if len(u.Iterations) > 0 {
 		cp.Iterations = make([]schemas.ResponsesResponseUsage, len(u.Iterations))
@@ -532,63 +524,17 @@ func cloneRoutingInfo(ri schemas.RoutingInfo) schemas.RoutingInfo {
 	cp := ri
 	if ri.ResolvedKeyAlias != nil {
 		a := *ri.ResolvedKeyAlias
-		a.ModelName = cloneStringPtr(ri.ResolvedKeyAlias.ModelName)
-		if ri.ResolvedKeyAlias.ModelFamily != nil {
-			f := *ri.ResolvedKeyAlias.ModelFamily
-			a.ModelFamily = &f
-		}
+		a.ModelName = clonePtr(ri.ResolvedKeyAlias.ModelName)
+		a.ModelFamily = clonePtr(ri.ResolvedKeyAlias.ModelFamily)
 		cp.ResolvedKeyAlias = &a
 	}
-	if ri.PrimaryProvider != nil {
-		p := *ri.PrimaryProvider
-		cp.PrimaryProvider = &p
-	}
-	cp.PrimaryModel = cloneStringPtr(ri.PrimaryModel)
-	cp.ServerSideFallbackModel = cloneStringPtr(ri.ServerSideFallbackModel)
+	cp.PrimaryProvider = clonePtr(ri.PrimaryProvider)
+	cp.PrimaryModel = clonePtr(ri.PrimaryModel)
+	cp.ServerSideFallbackModel = clonePtr(ri.ServerSideFallbackModel)
 	return cp
 }
 
-func cloneServiceTierPtr(p *schemas.BifrostServiceTier) *schemas.BifrostServiceTier {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
-}
-
-func cloneStringPtr(p *string) *string {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
-}
-
-func cloneIntPtr(p *int) *int {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
-}
-
-func cloneInt64Ptr(p *int64) *int64 {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
-}
-
-func cloneFloat64Ptr(p *float64) *float64 {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
-}
-
-func cloneBoolPtr(p *bool) *bool {
+func clonePtr[T any](p *T) *T {
 	if p == nil {
 		return nil
 	}

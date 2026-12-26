@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"fmt"
+	"reflect"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -153,89 +154,8 @@ func clonePtr[T any](p *T) *T {
 }
 
 func keyAliasesEqual(a, b schemas.KeyAliases) bool {
-	if len(a) != len(b) {
-		return false
+	if len(a) == 0 && len(b) == 0 {
+		return true
 	}
-	for k, va := range a {
-		vb, ok := b[k]
-		if !ok || !aliasConfigEqual(va, vb) {
-			return false
-		}
-	}
-	return true
-}
-
-func aliasConfigEqual(a, b schemas.AliasConfig) bool {
-	if a.ModelID != b.ModelID ||
-		a.Description != b.Description ||
-		!ptrEqual(a.ModelName, b.ModelName) ||
-		!ptrEqual(a.ModelFamily, b.ModelFamily) ||
-		!secretVarEqual(a.Region, b.Region) ||
-		!secretVarEqual(a.ProjectID, b.ProjectID) ||
-		!ptrEqual(a.UseAnthropicEndpoints, b.UseAnthropicEndpoints) ||
-		!ptrEqual(a.UseOpenAIEndpoints, b.UseOpenAIEndpoints) ||
-		!ptrEqual(a.ServiceTier, b.ServiceTier) {
-		return false
-	}
-	return azureAliasEqual(a.AzureAliasCfg, b.AzureAliasCfg) &&
-		vertexAliasEqual(a.VertexAliasCfg, b.VertexAliasCfg) &&
-		bedrockAliasEqual(a.BedrockAliasCfg, b.BedrockAliasCfg) &&
-		replicateAliasEqual(a.ReplicateAliasCfg, b.ReplicateAliasCfg) &&
-		basetenAliasEqual(a.BasetenAliasCfg, b.BasetenAliasCfg)
-}
-
-func azureAliasEqual(a, b *schemas.AzureAliasCfg) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return ptrEqual(a.APIVersion, b.APIVersion) &&
-		ptrEqual(a.AnthropicVersion, b.AnthropicVersion) &&
-		secretVarEqual(a.Endpoint, b.Endpoint) &&
-		ptrEqual(a.UseSpeechEndpoints, b.UseSpeechEndpoints) &&
-		ptrEqual(a.UseVoiceLiveEndpoints, b.UseVoiceLiveEndpoints)
-}
-
-func vertexAliasEqual(a, b *schemas.VertexAliasCfg) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return secretVarEqual(a.ProjectID, b.ProjectID) &&
-		secretVarEqual(a.ProjectNumber, b.ProjectNumber) &&
-		ptrEqual(a.ForceSingleRegion, b.ForceSingleRegion) &&
-		ptrEqual(a.VertexEndpoint, b.VertexEndpoint)
-}
-
-func bedrockAliasEqual(a, b *schemas.BedrockAliasCfg) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return secretVarEqual(a.InferenceProfileARN, b.InferenceProfileARN)
-}
-
-func replicateAliasEqual(a, b *schemas.ReplicateAliasCfg) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return ptrEqual(a.UseDeploymentsEndpoint, b.UseDeploymentsEndpoint)
-}
-
-func basetenAliasEqual(a, b *schemas.BasetenAliasCfg) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return secretVarEqual(a.DeploymentURL, b.DeploymentURL)
-}
-
-func secretVarEqual(a, b *schemas.SecretVar) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return a.Equals(b)
-}
-
-func ptrEqual[T comparable](a, b *T) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
+	return reflect.DeepEqual(a, b)
 }

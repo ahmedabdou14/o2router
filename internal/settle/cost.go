@@ -59,23 +59,23 @@ func ExtractPricingTier(resp *schemas.BifrostResponse) (*schemas.BifrostServiceT
 	}
 	switch {
 	case resp.ChatResponse != nil:
-		return cloneServiceTierPtr(resp.ChatResponse.ServiceTier),
-			cloneStringPtr(resp.ChatResponse.Speed),
-			cloneStringPtr(resp.ChatResponse.InferenceGeo)
+		return clonePtr(resp.ChatResponse.ServiceTier),
+			clonePtr(resp.ChatResponse.Speed),
+			clonePtr(resp.ChatResponse.InferenceGeo)
 	case resp.ResponsesResponse != nil:
-		return cloneServiceTierPtr(resp.ResponsesResponse.ServiceTier),
-			cloneStringPtr(resp.ResponsesResponse.Speed),
-			cloneStringPtr(resp.ResponsesResponse.InferenceGeo)
+		return clonePtr(resp.ResponsesResponse.ServiceTier),
+			clonePtr(resp.ResponsesResponse.Speed),
+			clonePtr(resp.ResponsesResponse.InferenceGeo)
 	case resp.ResponsesStreamResponse != nil && resp.ResponsesStreamResponse.Response != nil:
 		r := resp.ResponsesStreamResponse.Response
-		return cloneServiceTierPtr(r.ServiceTier),
-			cloneStringPtr(r.Speed),
-			cloneStringPtr(r.InferenceGeo)
+		return clonePtr(r.ServiceTier),
+			clonePtr(r.Speed),
+			clonePtr(r.InferenceGeo)
 	case resp.PassthroughResponse != nil && resp.PassthroughResponse.PassthroughUsage != nil:
 		u := resp.PassthroughResponse.PassthroughUsage
-		return cloneServiceTierPtr(u.ServiceTier),
-			cloneStringPtr(u.Speed),
-			cloneStringPtr(u.InferenceGeo)
+		return clonePtr(u.ServiceTier),
+			clonePtr(u.Speed),
+			clonePtr(u.InferenceGeo)
 	}
 	return nil, nil, nil
 }
@@ -88,17 +88,19 @@ func needsTierOverlay(curTier *schemas.BifrostServiceTier, curSpeed, curGeo *str
 
 func fillTierFields(dstTier **schemas.BifrostServiceTier, dstSpeed, dstGeo **string, tier *PricingTierSnapshot) {
 	if *dstTier == nil {
-		*dstTier = cloneServiceTierPtr(tier.ServiceTier)
+		*dstTier = clonePtr(tier.ServiceTier)
 	}
 	if *dstSpeed == nil {
-		*dstSpeed = cloneStringPtr(tier.Speed)
+		*dstSpeed = clonePtr(tier.Speed)
 	}
 	if *dstGeo == nil {
-		*dstGeo = cloneStringPtr(tier.InferenceGeo)
+		*dstGeo = clonePtr(tier.InferenceGeo)
 	}
 }
 
-func applyPricingTierOverlay(costed *schemas.BifrostResponse, tier *PricingTierSnapshot) *schemas.BifrostResponse {
+// OverlayPricingTier returns costed (or a shallow copy with missing pricing
+// tier fields filled from tier) without mutating the original response.
+func OverlayPricingTier(costed *schemas.BifrostResponse, tier *PricingTierSnapshot) *schemas.BifrostResponse {
 	if costed == nil || tier == nil {
 		return costed
 	}
@@ -197,10 +199,10 @@ func servedProviderForPricing(costed *schemas.BifrostResponse, lc *Lifecycle) sc
 func resolvePricingContext(ctx *schemas.BifrostContext, lc *Lifecycle, costed *schemas.BifrostResponse, err *schemas.BifrostError) *schemas.BifrostContext {
 	servedProv := servedProviderForPricing(costed, lc)
 	keyedLookup := lc != nil &&
-		lc.UsesKeyScopedLookup() &&
+		lc.usesKeyScopedLookup.Load() &&
 		err == nil &&
 		lc.EnteredWorker() &&
-		lc.AttemptProviderRequiresKey(servedProv)
+		lc.attemptProviderRequiresKeyCheck(servedProv)
 
 	curKeyID, _ := ctx.Value(schemas.BifrostContextKeySelectedKeyID).(string)
 	if lc != nil && !keyedLookup {
@@ -235,7 +237,7 @@ func calculateCost(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, e
 	lc := LifecycleFromContext(ctx)
 	if lc != nil {
 		if tierSnap := lc.AttemptPricingTier(); tierSnap != nil {
-			costed = applyPricingTierOverlay(costed, tierSnap)
+			costed = OverlayPricingTier(costed, tierSnap)
 		}
 	}
 	pricingCtx := resolvePricingContext(ctx, lc, costed, err)
@@ -368,4 +370,72 @@ func imageTokens(u *schemas.ImageUsage) int {
 		return n
 	}
 	return max(u.TotalTokens, 0)
+}
+
+// WebSearchCalls returns provider-reported native web search calls from
+// bifrostErr's BilledUsage or resp (never summing both), deduplicating
+// mirrored provider counters with max.
+func WebSearchCalls(resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) int {
+	if bifrostErr != nil && bifrostErr.ExtraFields.BilledUsage != nil {
+		return llmUsageWebSearchCalls(bifrostErr.ExtraFields.BilledUsage)
+	}
+	return responseWebSearchCalls(resp)
+}
+
+func responseWebSearchCalls(r *schemas.BifrostResponse) int {
+	if r == nil {
+		return 0
+	}
+	switch {
+	case r.ChatResponse != nil:
+		return llmUsageWebSearchCalls(r.ChatResponse.Usage)
+	case r.ResponsesResponse != nil:
+		return responsesWebSearchCalls(r.ResponsesResponse)
+	case r.ResponsesStreamResponse != nil:
+		return responsesWebSearchCalls(r.ResponsesStreamResponse.Response)
+	case r.PassthroughResponse != nil && r.PassthroughResponse.PassthroughUsage != nil:
+		return llmUsageWebSearchCalls(r.PassthroughResponse.PassthroughUsage.LLMUsage)
+	default:
+		return 0
+	}
+}
+
+func llmUsageWebSearchCalls(u *schemas.BifrostLLMUsage) int {
+	if u == nil {
+		return 0
+	}
+	n := 0
+	if u.ToolUsage != nil && u.ToolUsage.WebSearch != nil {
+		n = max(n, u.ToolUsage.WebSearch.NumRequests)
+	}
+	//nolint:staticcheck // SA1019: still populated by Bifrost until 3.0.0
+	if u.CompletionTokensDetails != nil && u.CompletionTokensDetails.NumSearchQueries != nil {
+		//nolint:staticcheck // SA1019: still populated by Bifrost until 3.0.0
+		n = max(n, *u.CompletionTokensDetails.NumSearchQueries)
+	}
+	return n
+}
+
+func responsesWebSearchCalls(rr *schemas.BifrostResponsesResponse) int {
+	if rr == nil {
+		return 0
+	}
+	n := 0
+	if rr.ToolUsage != nil && rr.ToolUsage.WebSearch != nil {
+		n = max(n, rr.ToolUsage.WebSearch.NumRequests)
+	}
+	if rr.Usage != nil {
+		if rr.Usage.ToolUsage != nil && rr.Usage.ToolUsage.WebSearch != nil {
+			n = max(n, rr.Usage.ToolUsage.WebSearch.NumRequests)
+		}
+		if rr.Usage.ServerSideToolUsageDetails != nil {
+			n = max(n, rr.Usage.ServerSideToolUsageDetails.WebSearchCalls)
+		}
+		//nolint:staticcheck // SA1019: still populated by Bifrost until 3.0.0
+		if rr.Usage.OutputTokensDetails != nil && rr.Usage.OutputTokensDetails.NumSearchQueries != nil {
+			//nolint:staticcheck // SA1019: still populated by Bifrost until 3.0.0
+			n = max(n, *rr.Usage.OutputTokensDetails.NumSearchQueries)
+		}
+	}
+	return n
 }

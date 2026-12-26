@@ -890,6 +890,10 @@ func (g *Gateway) closeRealtimeConnsIfRestrictive() {
 	for _, c := range conns {
 		_ = c.Close()
 	}
+	if len(conns) > 0 && g.log != nil {
+		g.log.Info("o2router: closed active realtime and websocket connections after restrictive websearch policy reload",
+			"closed_connections", len(conns))
+	}
 }
 
 // withWebSearchHeaders runs on every HTTP request (even when websearch is
@@ -995,10 +999,6 @@ func peerInTrustedPrefixes(addr net.Addr, prefixes []netip.Prefix) bool {
 
 func (g *Gateway) guardRealtimeAndWebSocket(ctx *fasthttp.RequestCtx, next fasthttp.RequestHandler) {
 	rawPath := string(ctx.Request.URI().PathOriginal())
-	if isInvalidWebSearchPath(rawPath) {
-		writeJSONError(ctx, fasthttp.StatusBadRequest, "invalid_path", "The request path is not valid.")
-		return
-	}
 	decoded, err := url.PathUnescape(rawPath)
 	if err != nil {
 		writeJSONError(ctx, fasthttp.StatusBadRequest, "invalid_path", "The request path is not valid.")
@@ -1050,49 +1050,4 @@ func isRealtimeOrLivePath(grp edge.RouteGroup, decoded string) bool {
 		}
 	}
 	return false
-}
-
-func isInvalidWebSearchPath(rawPath string) bool {
-	if !strings.HasPrefix(rawPath, "/") {
-		return true
-	}
-	segments := strings.Split(rawPath[1:], "/")
-	for i, seg := range segments {
-		if strings.ContainsFunc(seg, isUnsafeWebSearchPathRune) {
-			return true
-		}
-		if !strings.Contains(seg, "%") {
-			if seg == "." || seg == ".." {
-				return true
-			}
-			continue
-		}
-		decoded, err := url.PathUnescape(seg)
-		if err != nil || decoded == "." || decoded == ".." || strings.ContainsFunc(decoded, isUnsafeWebSearchPathRune) {
-			return true
-		}
-		if hasInvalidEncodedSlash(decoded, i == 0 || (i == 1 && segments[0] == "v1")) {
-			return true
-		}
-	}
-	return false
-}
-
-func hasInvalidEncodedSlash(decoded string, deciding bool) bool {
-	if !strings.Contains(decoded, "/") {
-		return false
-	}
-	if deciding {
-		return true
-	}
-	for name := range strings.SplitSeq(decoded, "/") {
-		if name == "" || name == "." || name == ".." {
-			return true
-		}
-	}
-	return false
-}
-
-func isUnsafeWebSearchPathRune(r rune) bool {
-	return r < 0x20 || r == 0x7f || r == '\\'
 }

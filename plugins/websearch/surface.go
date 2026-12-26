@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -124,6 +125,7 @@ type surfaceReport struct {
 	hasNova2History            bool
 	hasClientWebSearchFunc     bool
 	hasHostedWebSearchTool     bool
+	hasPreviewWebSearchTool    bool
 	hasCodeInterpreterOrShell  bool
 	hasContainerIDReplay       bool
 	hasAnthropicCodeExecSearch bool
@@ -152,6 +154,7 @@ func (r *surfaceReport) denied() bool {
 
 type scanOptions struct {
 	eff           EffectivePolicy
+	baseProvider  schemas.ModelProvider
 	restrictive   bool
 	isNova2Target bool
 	reservedNames map[string]bool
@@ -526,6 +529,9 @@ func scanRawTypedTool(typ string, opts scanOptions, rep *surfaceReport) {
 		rep.hasSearchSurface = true
 		rep.hasNativeToolSearch = true
 		rep.hasHostedWebSearchTool = true
+		if isWebSearchPreviewToolType(typ) {
+			rep.hasPreviewWebSearchTool = true
+		}
 		if isAnthropicCodeExecSearchType(typ) {
 			rep.hasAnthropicCodeExecSearch = true
 		}
@@ -567,6 +573,10 @@ func isAllowedRawToolType(typ string) bool {
 
 func isWebSearchToolType(typ string) bool {
 	return typ == clientWebSearchName || typ == "openrouter:web_search" || strings.HasPrefix(typ, "web_search_")
+}
+
+func isWebSearchPreviewToolType(typ string) bool {
+	return typ == "web_search_preview" || strings.HasPrefix(typ, "web_search_preview_")
 }
 
 func isWebFetchToolType(typ string) bool {
@@ -851,6 +861,9 @@ func classifyResponsesTool(t *schemas.ResponsesTool, typ string, opts scanOption
 	case schemas.ResponsesToolTypeNamespace:
 		scanResponsesNamespace(t, opts, rep)
 	case schemas.ResponsesToolTypeWebSearch, schemas.ResponsesToolTypeWebSearchPreview:
+		if t.Type == schemas.ResponsesToolTypeWebSearchPreview {
+			rep.hasPreviewWebSearchTool = true
+		}
 		markResponsesWebSearch(t.ResponsesToolWebSearch, rep)
 	case schemas.ResponsesToolTypeWebFetch, schemas.ResponsesToolTypeXSearch:
 		checkResponsesFetchOrXTool(t.Type, opts, rep)
@@ -1391,6 +1404,10 @@ func scanRestrictiveExtraParams(extra map[string]any, isChat bool, opts scanOpti
 			rep.hasNativeToolSearch = true
 			continue
 		}
+		if isPerplexityProvider(opts.baseProvider) && (lk == extraParamSearchDomainFilter || lk == extraParamSearchRecencyFilter) {
+			rep.hasSearchSurface = true
+			continue
+		}
 		if lk == "context_management" && val != nil {
 			raw, err := json.Marshal(val)
 			if err != nil {
@@ -1438,244 +1455,136 @@ func hasTypedInput(req *schemas.BifrostRequest) bool {
 	}
 }
 
+var (
+	rawBodySliceType   = reflect.TypeFor[[]byte]()
+	extraParamsMapType = reflect.TypeFor[map[string]any]()
+)
+
+// requestRawBody returns RawRequestBody from whichever BifrostRequest variant is populated.
 func requestRawBody(req *schemas.BifrostRequest) []byte {
 	if req == nil {
 		return nil
 	}
-	switch {
-	case req.ChatRequest != nil:
+	if req.ChatRequest != nil {
 		return req.ChatRequest.RawRequestBody
-	case req.ResponsesRequest != nil:
+	}
+	if req.ResponsesRequest != nil {
 		return req.ResponsesRequest.RawRequestBody
-	case req.TextCompletionRequest != nil:
-		return req.TextCompletionRequest.RawRequestBody
-	case req.CompactionRequest != nil:
-		return req.CompactionRequest.RawRequestBody
-	case req.CountTokensRequest != nil:
-		return req.CountTokensRequest.RawRequestBody
-	case req.EmbeddingRequest != nil:
-		return req.EmbeddingRequest.RawRequestBody
-	case req.RerankRequest != nil:
-		return req.RerankRequest.RawRequestBody
-	case req.DecisionRequest != nil:
-		return req.DecisionRequest.RawRequestBody
-	case req.OCRRequest != nil:
-		return req.OCRRequest.RawRequestBody
-	default:
-		return requestMediaRawBody(req)
 	}
+	v := reflect.ValueOf(*req)
+	for _, f := range v.Fields() {
+		if f.Kind() != reflect.Pointer || f.IsNil() || f.Elem().Kind() != reflect.Struct {
+			continue
+		}
+		rb := f.Elem().FieldByName("RawRequestBody")
+		if rb.IsValid() && rb.Type() == rawBodySliceType {
+			if raw := rb.Bytes(); len(raw) > 0 {
+				return raw
+			}
+		}
+	}
+	return nil
 }
 
-func requestMediaRawBody(req *schemas.BifrostRequest) []byte {
-	switch {
-	case req.SpeechRequest != nil:
-		return req.SpeechRequest.RawRequestBody
-	case req.TranscriptionRequest != nil:
-		return req.TranscriptionRequest.RawRequestBody
-	case req.ImageGenerationRequest != nil:
-		return req.ImageGenerationRequest.RawRequestBody
-	case req.ImageEditRequest != nil:
-		return req.ImageEditRequest.RawRequestBody
-	case req.ImageVariationRequest != nil:
-		return req.ImageVariationRequest.RawRequestBody
-	case req.VideoGenerationRequest != nil:
-		return req.VideoGenerationRequest.RawRequestBody
-	case req.VideoEditRequest != nil:
-		return req.VideoEditRequest.RawRequestBody
-	case req.VideoRemixRequest != nil:
-		return req.VideoRemixRequest.RawRequestBody
-	case req.CachedContentCreateRequest != nil:
-		return req.CachedContentCreateRequest.RawRequestBody
-	case req.CachedContentUpdateRequest != nil:
-		return req.CachedContentUpdateRequest.RawRequestBody
-	default:
-		return nil
-	}
-}
-
+// requestExtraParams returns ExtraParams (directly or via Params) from whichever
+// BifrostRequest variant is populated.
 func requestExtraParams(req *schemas.BifrostRequest) map[string]any {
 	if req == nil {
 		return nil
 	}
-	if extra := requestTextExtraParams(req); extra != nil {
-		return extra
-	}
-	if extra := requestAudioImageExtraParams(req); extra != nil {
-		return extra
-	}
-	if extra := requestVideoFileExtraParams(req); extra != nil {
-		return extra
-	}
-	return requestResourceExtraParams(req)
-}
-
-func requestTextExtraParams(req *schemas.BifrostRequest) map[string]any {
-	switch {
-	case req.ChatRequest != nil && req.ChatRequest.Params != nil:
+	if req.ChatRequest != nil && req.ChatRequest.Params != nil {
 		return req.ChatRequest.Params.ExtraParams
-	case req.ResponsesRequest != nil && req.ResponsesRequest.Params != nil:
+	}
+	if req.ResponsesRequest != nil && req.ResponsesRequest.Params != nil {
 		return req.ResponsesRequest.Params.ExtraParams
-	case req.TextCompletionRequest != nil && req.TextCompletionRequest.Params != nil:
-		return req.TextCompletionRequest.Params.ExtraParams
-	case req.CompactionRequest != nil:
-		return req.CompactionRequest.ExtraParams
-	case req.EmbeddingRequest != nil && req.EmbeddingRequest.Params != nil:
-		return req.EmbeddingRequest.Params.ExtraParams
-	case req.RerankRequest != nil && req.RerankRequest.Params != nil:
-		return req.RerankRequest.Params.ExtraParams
-	case req.DecisionRequest != nil:
-		return req.DecisionRequest.ExtraParams
-	case req.OCRRequest != nil && req.OCRRequest.Params != nil:
-		return req.OCRRequest.Params.ExtraParams
-	default:
-		return nil
 	}
+	v := reflect.ValueOf(*req)
+	for _, f := range v.Fields() {
+		if ep := extractVariantExtraParams(f); ep != nil {
+			return ep
+		}
+	}
+	return nil
 }
 
-func requestAudioImageExtraParams(req *schemas.BifrostRequest) map[string]any {
-	switch {
-	case req.SpeechRequest != nil && req.SpeechRequest.Params != nil:
-		return req.SpeechRequest.Params.ExtraParams
-	case req.TranscriptionRequest != nil && req.TranscriptionRequest.Params != nil:
-		return req.TranscriptionRequest.Params.ExtraParams
-	case req.ImageGenerationRequest != nil && req.ImageGenerationRequest.Params != nil:
-		return req.ImageGenerationRequest.Params.ExtraParams
-	case req.ImageEditRequest != nil && req.ImageEditRequest.Params != nil:
-		return req.ImageEditRequest.Params.ExtraParams
-	case req.ImageVariationRequest != nil && req.ImageVariationRequest.Params != nil:
-		return req.ImageVariationRequest.Params.ExtraParams
-	default:
+func extractVariantExtraParams(f reflect.Value) map[string]any {
+	if f.Kind() != reflect.Pointer || f.IsNil() || f.Elem().Kind() != reflect.Struct {
 		return nil
 	}
+	sub := f.Elem()
+	if ep := extractExtraParamsField(sub); ep != nil {
+		return ep
+	}
+	params := sub.FieldByName("Params")
+	if params.IsValid() && params.Kind() == reflect.Pointer && !params.IsNil() && params.Elem().Kind() == reflect.Struct {
+		return extractExtraParamsField(params.Elem())
+	}
+	return nil
 }
 
-func requestVideoFileExtraParams(req *schemas.BifrostRequest) map[string]any {
-	switch {
-	case req.VideoGenerationRequest != nil && req.VideoGenerationRequest.Params != nil:
-		return req.VideoGenerationRequest.Params.ExtraParams
-	case req.VideoEditRequest != nil && req.VideoEditRequest.Params != nil:
-		return req.VideoEditRequest.Params.ExtraParams
-	case req.VideoRemixRequest != nil:
-		return req.VideoRemixRequest.ExtraParams
-	case req.VideoDownloadRequest != nil:
-		return req.VideoDownloadRequest.ExtraParams
-	case req.FileUploadRequest != nil:
-		return req.FileUploadRequest.ExtraParams
-	case req.FileListRequest != nil:
-		return req.FileListRequest.ExtraParams
-	case req.FileRetrieveRequest != nil:
-		return req.FileRetrieveRequest.ExtraParams
-	case req.FileDeleteRequest != nil:
-		return req.FileDeleteRequest.ExtraParams
-	case req.FileContentRequest != nil:
-		return req.FileContentRequest.ExtraParams
-	default:
+func extractExtraParamsField(st reflect.Value) map[string]any {
+	ep := st.FieldByName("ExtraParams")
+	if !ep.IsValid() || ep.Type() != extraParamsMapType || ep.IsNil() {
 		return nil
 	}
-}
-
-func requestResourceExtraParams(req *schemas.BifrostRequest) map[string]any {
-	if extra := requestBatchCacheExtraParams(req); extra != nil {
-		return extra
-	}
-	return requestContainerExtraParams(req)
-}
-
-func requestBatchCacheExtraParams(req *schemas.BifrostRequest) map[string]any {
-	switch {
-	case req.BatchCreateRequest != nil:
-		return req.BatchCreateRequest.ExtraParams
-	case req.BatchListRequest != nil:
-		return req.BatchListRequest.ExtraParams
-	case req.BatchRetrieveRequest != nil:
-		return req.BatchRetrieveRequest.ExtraParams
-	case req.BatchCancelRequest != nil:
-		return req.BatchCancelRequest.ExtraParams
-	case req.BatchResultsRequest != nil:
-		return req.BatchResultsRequest.ExtraParams
-	case req.BatchDeleteRequest != nil:
-		return req.BatchDeleteRequest.ExtraParams
-	case req.CachedContentCreateRequest != nil:
-		return req.CachedContentCreateRequest.ExtraParams
-	case req.CachedContentListRequest != nil:
-		return req.CachedContentListRequest.ExtraParams
-	case req.CachedContentRetrieveRequest != nil:
-		return req.CachedContentRetrieveRequest.ExtraParams
-	case req.CachedContentUpdateRequest != nil:
-		return req.CachedContentUpdateRequest.ExtraParams
-	case req.CachedContentDeleteRequest != nil:
-		return req.CachedContentDeleteRequest.ExtraParams
-	default:
-		return nil
-	}
-}
-
-func requestContainerExtraParams(req *schemas.BifrostRequest) map[string]any {
-	switch {
-	case req.ContainerCreateRequest != nil:
-		return req.ContainerCreateRequest.ExtraParams
-	case req.ContainerListRequest != nil:
-		return req.ContainerListRequest.ExtraParams
-	case req.ContainerRetrieveRequest != nil:
-		return req.ContainerRetrieveRequest.ExtraParams
-	case req.ContainerDeleteRequest != nil:
-		return req.ContainerDeleteRequest.ExtraParams
-	case req.ContainerFileCreateRequest != nil:
-		return req.ContainerFileCreateRequest.ExtraParams
-	case req.ContainerFileListRequest != nil:
-		return req.ContainerFileListRequest.ExtraParams
-	case req.ContainerFileRetrieveRequest != nil:
-		return req.ContainerFileRetrieveRequest.ExtraParams
-	case req.ContainerFileContentRequest != nil:
-		return req.ContainerFileContentRequest.ExtraParams
-	case req.ContainerFileDeleteRequest != nil:
-		return req.ContainerFileDeleteRequest.ExtraParams
-	default:
-		return nil
-	}
+	m, _ := reflect.TypeAssert[map[string]any](ep)
+	return m
 }
 
 type nativeSearchCaps struct {
 	supported              bool
 	supportsAllowedDomains bool
 	supportsBlockedDomains bool
+	supportsBothDomains    bool
+	maxDomains             int
 	supportsMaxUses        bool
+	supportsOffline        bool
 	supportsForcedChoice   bool
 }
 
-func resolveNativeCapabilities(baseProvider schemas.ModelProvider, isResponses bool, model string) nativeSearchCaps {
+func isPerplexitySonarModel(model string) bool {
+	bare := strings.ToLower(strings.TrimSpace(model))
+	bare = strings.TrimPrefix(bare, "perplexity/")
+	return bare == "sonar" || strings.HasPrefix(bare, "sonar-")
+}
+
+// canSuppressImplicitSearch reports whether Bifrost's outbound serializer for
+// this route honors ExtraParams["disable_search"]=true so implicit search can be
+// guaranteed off without rejecting the request.
+func canSuppressImplicitSearch(baseProvider schemas.ModelProvider, isResponses bool, model string, aliases []string) bool {
+	if baseProvider != schemas.Perplexity {
+		return false
+	}
+	if !isResponses {
+		return true
+	}
+	if !isPerplexitySonarModel(model) {
+		return false
+	}
+	for _, a := range aliases {
+		if !isPerplexitySonarModel(a) {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveNativeCapabilities(baseProvider schemas.ModelProvider, isResponses bool, model string, hasPreviewTool bool) nativeSearchCaps {
 	switch baseProvider {
 	case schemas.OpenAI, schemas.Azure:
-		if isResponses {
-			return nativeSearchCaps{supported: true, supportsAllowedDomains: true, supportsForcedChoice: true}
-		}
-		return nativeSearchCaps{supported: true}
+		return resolveOpenAINativeCaps(isResponses, hasPreviewTool)
 	case schemas.Anthropic:
-		return nativeSearchCaps{
-			supported:              true,
-			supportsAllowedDomains: true,
-			supportsBlockedDomains: true,
-			supportsMaxUses:        true,
-			supportsForcedChoice:   true,
-		}
+		return resolveAnthropicNativeCaps(isResponses, hasPreviewTool)
 	case schemas.Bedrock:
-		if schemas.IsNova2Model(model) {
-			return nativeSearchCaps{supported: true}
-		}
-		return nativeSearchCaps{}
+		return nativeSearchCaps{supported: schemas.IsNova2Model(model)}
 	case schemas.BedrockMantle:
-		if isResponses {
-			return nativeSearchCaps{supported: true}
-		}
-		return nativeSearchCaps{}
+		return nativeSearchCaps{supported: isResponses}
 	case schemas.Gemini, schemas.Vertex:
-		return nativeSearchCaps{supported: true}
-	case schemas.Perplexity, schemas.XAI:
-		return nativeSearchCaps{
-			supported:              true,
-			supportsAllowedDomains: true,
-			supportsBlockedDomains: true,
-		}
+		return nativeSearchCaps{supported: true, supportsBlockedDomains: !isResponses || !hasPreviewTool}
+	case schemas.Perplexity:
+		return resolvePerplexityNativeCaps(isResponses, model)
+	case schemas.XAI:
+		return resolveXAINativeCaps(isResponses, hasPreviewTool)
 	case schemas.OpenRouter:
 		return nativeSearchCaps{supported: true}
 	default:
@@ -1683,14 +1592,81 @@ func resolveNativeCapabilities(baseProvider schemas.ModelProvider, isResponses b
 	}
 }
 
-func nativeSupportsExplicitFilters(caps nativeSearchCaps, eff EffectivePolicy) bool {
+func resolveOpenAINativeCaps(isResponses, hasPreviewTool bool) nativeSearchCaps {
+	if !isResponses {
+		return nativeSearchCaps{supported: true}
+	}
+	if hasPreviewTool {
+		return nativeSearchCaps{supported: true, supportsForcedChoice: true}
+	}
+	return nativeSearchCaps{
+		supported:              true,
+		supportsAllowedDomains: true,
+		supportsOffline:        true,
+		supportsForcedChoice:   true,
+	}
+}
+
+func resolveAnthropicNativeCaps(isResponses, hasPreviewTool bool) nativeSearchCaps {
+	if isResponses && hasPreviewTool {
+		return nativeSearchCaps{}
+	}
+	return nativeSearchCaps{
+		supported:              true,
+		supportsAllowedDomains: true,
+		supportsBlockedDomains: true,
+		supportsBothDomains:    false,
+		supportsMaxUses:        true,
+		supportsForcedChoice:   true,
+	}
+}
+
+func resolvePerplexityNativeCaps(isResponses bool, model string) nativeSearchCaps {
+	if isResponses && !isPerplexitySonarModel(model) {
+		return nativeSearchCaps{supported: true}
+	}
+	return nativeSearchCaps{
+		supported:              true,
+		supportsAllowedDomains: true,
+		supportsBlockedDomains: true,
+		supportsBothDomains:    false,
+		maxDomains:             20,
+	}
+}
+
+func resolveXAINativeCaps(isResponses, hasPreviewTool bool) nativeSearchCaps {
+	if !isResponses {
+		return nativeSearchCaps{}
+	}
+	if hasPreviewTool {
+		return nativeSearchCaps{supported: true}
+	}
+	return nativeSearchCaps{
+		supported:              true,
+		supportsAllowedDomains: true,
+		maxDomains:             5,
+	}
+}
+
+func nativeSupportsEffectiveFilters(caps nativeSearchCaps, eff EffectivePolicy, externalWebAccessFalse bool) bool {
 	if !caps.supported {
 		return false
 	}
-	if len(eff.AllowedDomains) > 0 && !caps.supportsAllowedDomains {
+	if externalWebAccessFalse && !caps.supportsOffline {
 		return false
 	}
-	if len(eff.BlockedDomains) > 0 && !caps.supportsBlockedDomains {
+	hasAllowed := len(eff.AllowedDomains) > 0
+	hasBlocked := len(eff.BlockedDomains) > 0
+	if hasAllowed && !caps.supportsAllowedDomains {
+		return false
+	}
+	if hasBlocked && !caps.supportsBlockedDomains {
+		return false
+	}
+	if hasAllowed && hasBlocked && !caps.supportsBothDomains {
+		return false
+	}
+	if caps.maxDomains > 0 && len(eff.AllowedDomains)+len(eff.BlockedDomains) > caps.maxDomains {
 		return false
 	}
 	if eff.ExplicitMaxUses != nil && !caps.supportsMaxUses {

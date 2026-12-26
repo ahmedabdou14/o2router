@@ -167,6 +167,12 @@ type outputAttemptKey struct{}
 
 // outputAttempt is the inspection state of one provider attempt. PreLLMHook
 // opens a new one, so a fallback never inherits held text.
+type streamEditLog struct {
+	origLen int
+	newLen  int
+	edits   []textEdit
+}
+
 type outputAttempt struct {
 	mu        sync.Mutex
 	stream    bool
@@ -177,6 +183,7 @@ type outputAttempt struct {
 	retries   int
 	paused    bool
 	windows   map[outputField]*outputWindow
+	edits     map[outputField]*streamEditLog
 	clean     map[[32]byte]struct{} // texts already inspected
 }
 
@@ -229,6 +236,7 @@ func (p *Plugin) openOutput(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 		stream:  bifrost.IsStreamRequestType(req.RequestType),
 		exempt:  carriesNoText(req.RequestType),
 		windows: map[outputField]*outputWindow{},
+		edits:   map[outputField]*streamEditLog{},
 		clean:   map[[32]byte]struct{}{},
 	}
 	ctx.SetValue(outputAttemptKey{}, a)
@@ -588,14 +596,9 @@ func (m *Masking) withoutCallerValues(text string, spans []Span) []Span {
 	})
 }
 
-// redactRange returns text[from:to] with every span replaced, and what the spans
-// held. The marker never has the form of a placeholder, or Restore would put a
-// caller's value in its place.
-func redactRange(text string, from, to int, spans []Span) (string, []mappedValue) {
-	out, found, _ := redactRangeWithEdits(text, from, to, spans)
-	return out, found
-}
-
+// redactRangeWithEdits returns text[from:to] with every span replaced, what the
+// spans held, and sorted UTF-8 byte edits relative to from. The marker never
+// has the form of a placeholder, or Restore would put a caller's value in its place.
 func redactRangeWithEdits(text string, from, to int, spans []Span) (string, []mappedValue, []textEdit) {
 	var b strings.Builder
 	var found []mappedValue

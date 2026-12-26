@@ -2,11 +2,11 @@ package websearch
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"maps"
 	"net/http"
 	"strings"
+	"time"
 )
 
 const defaultTavilyURL = "https://api.tavily.com/search"
@@ -17,15 +17,16 @@ type tavilyBackend struct {
 	apiKey  string
 	headers map[string]string
 	client  *http.Client
+	now     func() time.Time
 }
 
-func newTavilyBackend(name string, pc ProviderConfig, client *http.Client) (Backend, error) {
+func newTavilyBackend(name string, pc ProviderConfig, client *http.Client, nowFn func() time.Time) (Backend, error) {
 	if strings.TrimSpace(pc.APIKey) == "" {
 		return nil, errors.New("tavily requires api_key")
 	}
-	base := strings.TrimSpace(pc.URL)
-	if base == "" {
-		base = defaultTavilyURL
+	base, err := resolveAndCheckBackendURL(pc.URL, defaultTavilyURL, pc)
+	if err != nil {
+		return nil, err
 	}
 	return &tavilyBackend{
 		name:    name,
@@ -33,6 +34,7 @@ func newTavilyBackend(name string, pc ProviderConfig, client *http.Client) (Back
 		apiKey:  pc.APIKey,
 		headers: maps.Clone(pc.Headers),
 		client:  client,
+		now:     nowFn,
 	}, nil
 }
 
@@ -40,7 +42,6 @@ func (b *tavilyBackend) Name() string { return b.name }
 
 func (b *tavilyBackend) Search(ctx context.Context, req SearchRequest) (SearchResponse, error) {
 	payload := map[string]any{
-		"api_key":    b.apiKey,
 		jsonKeyQuery: req.Query,
 	}
 	if req.MaxResults > 0 {
@@ -68,7 +69,7 @@ func (b *tavilyBackend) Search(ctx context.Context, req SearchRequest) (SearchRe
 	if err != nil {
 		return SearchResponse{}, err
 	}
-	body, err := doSearchHTTP(ctx, b.client, httpReq)
+	body, err := doSearchHTTP(ctx, b.client, httpReq, b.now)
 	if err != nil {
 		return SearchResponse{}, err
 	}
@@ -80,7 +81,7 @@ func (b *tavilyBackend) Search(ctx context.Context, req SearchRequest) (SearchRe
 			PublishedDate string `json:"published_date"`
 		} `json:"results"`
 	}
-	if err := json.Unmarshal(body, &decoded); err != nil {
+	if err := decodeSearchJSON(body, &decoded); err != nil {
 		return SearchResponse{}, err
 	}
 	out := make([]SearchResult, 0, len(decoded.Results))

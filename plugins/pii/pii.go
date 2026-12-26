@@ -200,21 +200,22 @@ func (h *maskingHolder) guardrailFlag() string {
 // Masking holds per-request placeholder mappings and streaming carry buffers.
 // Nothing found leaves the request: values are never logged or stored.
 type Masking struct {
-	tenant        string
-	mode          Mode
-	entities      []Entity
-	mapping       mapping
-	known         map[string]string
-	plain, inJSON *strings.Replacer
-	restores      int
-	jsonAnswer    bool
-	streaming     bool
-	mu            sync.Mutex
-	carried       map[carryKey]string
-	chatReasoning map[chatReasoningKey]chatReasoningIdentity
-	streamEdits   map[carryKey][]textEdit
-	streamOrigLen map[carryKey]int
-	streamNewLen  map[carryKey]int
+	tenant              string
+	mode                Mode
+	entities            []Entity
+	mapping             mapping
+	known               map[string]string
+	plain, inJSON       *strings.Replacer
+	plainMap, inJSONMap map[string]string
+	restores            int
+	jsonAnswer          bool
+	streaming           bool
+	mu                  sync.Mutex
+	carried             map[carryKey]string
+	chatReasoning       map[chatReasoningKey]chatReasoningIdentity
+	streamEdits         map[carryKey][]textEdit
+	streamOrigLen       map[carryKey]int
+	streamNewLen        map[carryKey]int
 }
 
 func newMasking(tenant string, mode Mode, entities []Entity) *Masking {
@@ -793,6 +794,10 @@ func (p *Plugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 }
 
 func (p *Plugin) restoreOutput(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse) *schemas.BifrostResponse {
+	return p.restoreOutputPending(ctx, resp, nil)
+}
+
+func (p *Plugin) restoreOutputPending(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, pending map[carryKey]string) *schemas.BifrostResponse {
 	if resp == nil {
 		return nil
 	}
@@ -808,7 +813,7 @@ func (p *Plugin) restoreOutput(ctx *schemas.BifrostContext, resp *schemas.Bifros
 	m.mu.Lock()
 	streaming := m.streaming
 	m.mu.Unlock()
-	return m.Restore(resp, !streaming || streamEnd)
+	return m.restoreWithPending(resp, !streaming || streamEnd, pending)
 }
 
 func (p *Plugin) maskRequestParts(ctx context.Context, m *Masking, parts []textPart) error {
@@ -852,6 +857,7 @@ func (p *Plugin) maskRequestParts(ctx context.Context, m *Masking, parts []textP
 	err = applyKnownLocked(m.known, plain, structured)
 	if m.restores != len(m.mapping.order) {
 		m.plain, m.inJSON = m.mapping.restorers()
+		m.plainMap, m.inJSONMap = m.mapping.restoreMaps()
 		m.restores = len(m.mapping.order)
 	}
 	newValues := slices.Clone(m.mapping.order[madeBefore:])

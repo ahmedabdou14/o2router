@@ -130,10 +130,7 @@ type usageRecord struct {
 	finalImageObserved           bool
 	chunkAttemptSeq              uint64
 	chunkSeq                     uint64
-	pendingErrAttemptSeq         uint64
-	pendingErrSnap               *settle.AccountingSnapshot
-	pendingRespAttemptSeq        uint64
-	pendingRespSnap              *settle.AccountingSnapshot
+	pending                      settle.Pending[settle.AccountingSnapshot]
 
 	state                  atomic.Int32
 	attemptActive          atomic.Bool
@@ -221,13 +218,6 @@ func (r *usageRecord) shouldYieldHTTPPostHook(endedSSE bool) bool {
 
 func (r *usageRecord) isCommitted(ctx *schemas.BifrostContext) bool {
 	return r.committed.Load() || (r.sawOutputBeforeHandoff.Load() && settle.IsStreamHandedOff(ctx))
-}
-
-func (r *usageRecord) clearPendingLocked() {
-	r.pendingErrAttemptSeq = 0
-	r.pendingErrSnap = nil
-	r.pendingRespAttemptSeq = 0
-	r.pendingRespSnap = nil
 }
 
 func (r *usageRecord) resetAttemptOutputLocked() {
@@ -961,7 +951,7 @@ func (p *Plugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 	}()
 
 	attemptSeq := settle.CurrentAttemptSeq(ctx)
-	releasePub := beginAccountingPublish(ctx, rec, resp, bifrostErr)
+	releasePub := settle.BeginPrePIIPublish(ctx, rec.lifecycle.Load(), resp, bifrostErr)
 	defer releasePub()
 
 	if p.maybeDeferStartup(ctx, rec, attemptSeq, resp, bifrostErr) {
@@ -1020,22 +1010,6 @@ func (p *Plugin) recordStreamChunkBody(ctx *schemas.BifrostContext, rec *usageRe
 	}
 }
 
-func beginAccountingPublish(ctx *schemas.BifrostContext, rec *usageRecord, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) func() {
-	lc := rec.lifecycle.Load()
-	if lc == nil || !lc.EnteredWorker() {
-		return func() {}
-	}
-	donePub := lc.BeginAccountingPublish()
-	settle.ObservePrePII(ctx, resp, bifrostErr)
-	return func() {
-		if donePub != nil {
-			fn := donePub
-			donePub = nil
-			fn()
-		}
-	}
-}
-
 func captureLiveSnapshot(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) settle.AccountingSnapshot {
 	cost, costOK := settle.CalculateCostWithFlag(ctx, resp, bifrostErr)
 	return settle.AccountingSnapshot{
@@ -1044,12 +1018,16 @@ func captureLiveSnapshot(ctx *schemas.BifrostContext, resp *schemas.BifrostRespo
 		CostMicroUSD:   cost,
 		CostComputed:   costOK,
 		TotalTokens:    settle.TotalTokens(resp, bifrostErr),
+		WebSearchCalls: settle.WebSearchCalls(resp, bifrostErr),
 		HadBilledUsage: bifrostErr != nil && bifrostErr.ExtraFields.BilledUsage != nil,
 		ErrCancelled:   settle.Cancelled(bifrostErr),
 	}
 }
 
 func (p *Plugin) maybeDeferStartup(ctx *schemas.BifrostContext, rec *usageRecord, attemptSeq uint64, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) bool {
+	if attemptSeq == 0 {
+		return false
+	}
 	if isStreamStartupErrorCandidate(ctx, rec, bifrostErr) {
 		rec.storePendingSnapshot(attemptSeq, settle.CaptureAccounting(ctx, nil, bifrostErr), false)
 		return settle.ShouldDeferStreamStartupError(ctx, rec.isCommitted(ctx), bifrostErr)
@@ -1069,23 +1047,19 @@ func isStreamStartupErrorCandidate(ctx *schemas.BifrostContext, rec *usageRecord
 }
 
 func (r *usageRecord) storePendingSnapshot(attemptSeq uint64, snap settle.AccountingSnapshot, isResp bool) {
+	if attemptSeq == 0 {
+		return
+	}
 	r.mu.Lock()
 	if cur := r.state.Load(); (cur == stateWaiting || cur == stateStreaming) &&
-		(attemptSeq == 0 || r.foldedAttemptSeq != attemptSeq) {
-		cp := snap
+		r.foldedAttemptSeq != attemptSeq {
+		r.pending.Set(attemptSeq, snap, isResp)
 		if isResp {
-			r.pendingRespAttemptSeq = attemptSeq
-			r.pendingRespSnap = &cp
 			r.observeFinalImageLocked(attemptSeq, snap.Resp)
-		} else {
-			r.pendingErrAttemptSeq = attemptSeq
-			r.pendingErrSnap = &cp
 		}
 	}
 	r.mu.Unlock()
-	if attemptSeq != 0 {
-		r.observedAttemptSeq.Store(attemptSeq)
-	}
+	r.observedAttemptSeq.Store(attemptSeq)
 }
 
 func isCompletedImageStreamEvent(resp *schemas.BifrostResponse) bool {
@@ -1405,28 +1379,20 @@ func (p *Plugin) claimExternalTerminal(
 	workerGrace time.Duration,
 	resolveLocked func(was int32, willEmit bool) terminalPlan,
 ) (terminalPlan, bool, bool) {
-	for {
-		if !rec.isOpenState() {
-			return terminalPlan{}, false, false
+	lc := rec.lifecycle.Load()
+	var plan terminalPlan
+	var tracked bool
+	won := settle.WaitExternalClaim(lc, rec.done, workerGrace, rec.isOpenState, func(ignoreDeferred bool) (retry, claimed bool) {
+		var pPlan terminalPlan
+		var pTracked bool
+		pPlan, pTracked, retry, claimed = p.tryClaimExternalOnce(rec, lc, workerGrace, ignoreDeferred, resolveLocked)
+		if claimed {
+			plan, tracked = pPlan, pTracked
+			rec.attemptActive.Store(false)
 		}
-		lc := rec.lifecycle.Load()
-		ignoreDeferred := false
-		if workerGrace > 0 {
-			ignoreDeferred = lc.WaitWorkerExitAndGrace(rec.done, workerGrace)
-		}
-		lc.WaitAccountingPublish()
-
-		plan, tracked, retry, won := p.tryClaimExternalOnce(rec, lc, workerGrace, ignoreDeferred, resolveLocked)
-		if retry {
-			continue
-		}
-		if !won {
-			return terminalPlan{}, false, false
-		}
-		rec.attemptActive.Store(false)
-		lc.RunCleanups()
-		return plan, tracked, true
-	}
+		return retry, claimed
+	})
+	return plan, tracked, won
 }
 
 func (p *Plugin) tryClaimExternalOnce(
@@ -1506,31 +1472,30 @@ func (p *Plugin) emitOlderPending(ctx *schemas.BifrostContext, rec *usageRecord,
 	ev.ID = plan.olderEventID
 	ev.CostMicroUSD = plan.olderSnap.CostMicroUSD
 	ev.ImageCount = plan.olderImgs
+	if n := snapNativeWebSearchCalls(plan.olderSnap); n > 0 {
+		ev.WebSearchCalls += n
+	}
 	ev.servedRoute(ctx, plan.olderSnap.Resp, plan.olderSnap.Err)
 	p.emit(ev)
 }
 
 func (p *Plugin) resolveExternalPlanLocked(ctx *schemas.BifrostContext, rec *usageRecord, was int32, willEmit, isAbandon bool) terminalPlan {
 	snap, finalSeq := takeExternalSnapshotLocked(rec)
-	rec.clearPendingLocked()
+	rec.pending.Clear()
 	outcome := externalOutcome(ctx, rec, was, snap, isAbandon)
 	return p.finalizePlanLocked(rec, finalSeq, willEmit, outcome, snap, false, terminalPlan{})
 }
 
 func takeExternalSnapshotLocked(rec *usageRecord) (settle.AccountingSnapshot, uint64) {
-	switch {
-	case rec.pendingRespSnap != nil:
-		return *rec.pendingRespSnap, rec.pendingRespAttemptSeq
-	case rec.pendingErrSnap != nil:
-		return *rec.pendingErrSnap, rec.pendingErrAttemptSeq
-	default:
-		if lc := rec.lifecycle.Load(); lc != nil {
-			if captured := lc.LatestCapturedAccounting(); captured != nil && captured.AttemptSeq != 0 && captured.AttemptSeq != rec.foldedAttemptSeq {
-				return captured.Snap, captured.AttemptSeq
-			}
-		}
-		return settle.AccountingSnapshot{}, 0
+	if snap, seq, _, ok := rec.pending.Peek(); ok {
+		return snap, seq
 	}
+	if lc := rec.lifecycle.Load(); lc != nil {
+		if captured := lc.LatestCapturedAccounting(); captured != nil && captured.AttemptSeq != 0 && captured.AttemptSeq != rec.foldedAttemptSeq {
+			return captured.Snap, captured.AttemptSeq
+		}
+	}
+	return settle.AccountingSnapshot{}, 0
 }
 
 func externalOutcome(ctx *schemas.BifrostContext, rec *usageRecord, was int32, snap settle.AccountingSnapshot, isAbandon bool) string {
@@ -1557,7 +1522,7 @@ func externalOutcome(ctx *schemas.BifrostContext, rec *usageRecord, was int32, s
 
 func (p *Plugin) resolvePostHookTerminalPlanLocked(ctx *schemas.BifrostContext, rec *usageRecord, attemptSeq uint64, was int32, willEmit bool, liveSnap settle.AccountingSnapshot) terminalPlan {
 	snap, outcome := reconcilePostHookSnapLocked(ctx, rec, attemptSeq, was, liveSnap)
-	rec.clearPendingLocked()
+	rec.pending.Clear()
 	return p.finalizePlanLocked(rec, attemptSeq, willEmit, outcome, snap, false, terminalPlan{})
 }
 
@@ -1588,20 +1553,16 @@ func recoverUnbilledErrSnapLocked(rec *usageRecord, attemptSeq uint64, liveSnap 
 	if attemptSeq == 0 || liveSnap.Resp != nil || liveSnap.Err == nil || liveSnap.HasBilledUsage() {
 		return settle.AccountingSnapshot{}, false
 	}
-	switch {
-	case rec.pendingRespAttemptSeq == attemptSeq && rec.pendingRespSnap != nil:
-		snap := *rec.pendingRespSnap
+	if snap, isResp, ok := rec.pending.Match(attemptSeq); ok {
+		if !isResp {
+			snap.Resp = nil
+		}
 		snap.Err = liveSnap.Err
 		snap.ErrCancelled = liveSnap.ErrCancelled
 		return snap, true
-	case rec.pendingErrAttemptSeq == attemptSeq && rec.pendingErrSnap != nil:
-		snap := *rec.pendingErrSnap
-		snap.Resp = nil
-		snap.Err = liveSnap.Err
-		snap.ErrCancelled = liveSnap.ErrCancelled
-		return snap, true
-	case rec.lifecycle.Load() != nil:
-		if captured := rec.lifecycle.Load().LatestCapturedAccounting(); captured != nil && captured.AttemptSeq == attemptSeq && captured.Snap.HasBilledUsage() {
+	}
+	if lc := rec.lifecycle.Load(); lc != nil {
+		if captured := lc.LatestCapturedAccounting(); captured != nil && captured.AttemptSeq == attemptSeq && captured.Snap.HasBilledUsage() {
 			snap := captured.Snap
 			snap.Err = liveSnap.Err
 			snap.ErrCancelled = liveSnap.ErrCancelled
@@ -1660,7 +1621,7 @@ func (p *Plugin) noteFailedAttempt(ctx *schemas.BifrostContext, rec *usageRecord
 		return
 	}
 
-	effResp, effU, effCost, consumedHeld := resolveFailedAttemptBillingLocked(rec, attemptSeq, bifrostErr, cost, costOK, lc)
+	effResp, effU, effCost, effWebSearch, consumedHeld := resolveFailedAttemptBillingLocked(rec, attemptSeq, bifrostErr, cost, costOK, lc)
 	if !p.perAttempt {
 		in, out := tokenCounts(effU)
 		rec.wastedIn += in
@@ -1676,7 +1637,7 @@ func (p *Plugin) noteFailedAttempt(ctx *schemas.BifrostContext, rec *usageRecord
 		}
 		return
 	}
-	p.emitFailedAttemptFromLock(ctx, rec, attemptSeq, effResp, bifrostErr, effU, effCost, consumedHeld, releasePub)
+	p.emitFailedAttemptFromLock(ctx, rec, attemptSeq, effResp, bifrostErr, effU, effCost, effWebSearch, consumedHeld, releasePub)
 }
 
 func resolveFailedAttemptBillingLocked(
@@ -1686,10 +1647,10 @@ func resolveFailedAttemptBillingLocked(
 	cost int64,
 	costOK bool,
 	lc *settle.Lifecycle,
-) (*schemas.BifrostResponse, *schemas.BifrostLLMUsage, int64, bool) {
+) (*schemas.BifrostResponse, *schemas.BifrostLLMUsage, int64, int, bool) {
 	if attemptSeq != 0 && bifrostErr != nil && bifrostErr.ExtraFields.BilledUsage == nil {
-		if resp, u, c, ok := consumeHeldFailedAttemptLocked(rec, attemptSeq, lc); ok {
-			return resp, u, c, true
+		if resp, u, c, ws, ok := consumeHeldFailedAttemptLocked(rec, attemptSeq, lc); ok {
+			return resp, u, c, ws, true
 		}
 	}
 	var effU *schemas.BifrostLLMUsage
@@ -1700,43 +1661,35 @@ func resolveFailedAttemptBillingLocked(
 	if costOK {
 		effCost = cost
 	}
-	if attemptSeq != 0 && rec.pendingErrAttemptSeq == attemptSeq {
-		rec.pendingErrAttemptSeq = 0
-		rec.pendingErrSnap = nil
-	}
+	rec.pending.ClearErrIf(attemptSeq)
 	if attemptSeq != 0 {
 		rec.foldedAttemptSeq = attemptSeq
 	}
-	return nil, effU, effCost, false
+	return nil, effU, effCost, settle.WebSearchCalls(nil, bifrostErr), false
 }
 
-func consumeHeldFailedAttemptLocked(rec *usageRecord, attemptSeq uint64, lc *settle.Lifecycle) (*schemas.BifrostResponse, *schemas.BifrostLLMUsage, int64, bool) {
-	switch {
-	case rec.pendingRespAttemptSeq == attemptSeq && rec.pendingRespSnap != nil:
-		resp := rec.pendingRespSnap.Resp
-		u := usageOf(resp, rec.pendingRespSnap.Err)
-		cost := rec.pendingRespSnap.CostMicroUSD
-		rec.observeFinalImageLocked(attemptSeq, resp)
-		rec.clearPendingLocked()
+func consumeHeldFailedAttemptLocked(rec *usageRecord, attemptSeq uint64, lc *settle.Lifecycle) (*schemas.BifrostResponse, *schemas.BifrostLLMUsage, int64, int, bool) {
+	if snap, isResp, ok := rec.pending.Match(attemptSeq); ok {
+		var resp *schemas.BifrostResponse
+		if isResp {
+			resp = snap.Resp
+			rec.observeFinalImageLocked(attemptSeq, resp)
+		}
+		u := usageOf(resp, snap.Err)
+		rec.pending.Clear()
 		rec.foldedAttemptSeq = attemptSeq
-		return resp, u, cost, true
-	case rec.pendingErrAttemptSeq == attemptSeq && rec.pendingErrSnap != nil:
-		u := usageOf(rec.pendingErrSnap.Resp, rec.pendingErrSnap.Err)
-		cost := rec.pendingErrSnap.CostMicroUSD
-		rec.clearPendingLocked()
-		rec.foldedAttemptSeq = attemptSeq
-		return nil, u, cost, true
-	case lc != nil:
+		return resp, u, snap.CostMicroUSD, snapNativeWebSearchCalls(snap), true
+	}
+	if lc != nil {
 		if captured := lc.LatestCapturedAccounting(); captured != nil && captured.AttemptSeq == attemptSeq && captured.Snap.HasBilledUsage() {
 			resp := captured.Snap.Resp
 			u := usageOf(resp, captured.Snap.Err)
-			cost := captured.Snap.CostMicroUSD
-			rec.clearPendingLocked()
+			rec.pending.Clear()
 			rec.foldedAttemptSeq = attemptSeq
-			return resp, u, cost, true
+			return resp, u, captured.Snap.CostMicroUSD, snapNativeWebSearchCalls(captured.Snap), true
 		}
 	}
-	return nil, nil, 0, false
+	return nil, nil, 0, 0, false
 }
 
 func (p *Plugin) emitFailedAttemptFromLock(
@@ -1747,6 +1700,7 @@ func (p *Plugin) emitFailedAttemptFromLock(
 	bifrostErr *schemas.BifrostError,
 	effU *schemas.BifrostLLMUsage,
 	effCost int64,
+	effWebSearch int,
 	consumedHeld bool,
 	releasePub func(),
 ) {
@@ -1784,8 +1738,18 @@ func (p *Plugin) emitFailedAttemptFromLock(
 	ev.ID = evID
 	ev.CostMicroUSD = effCost
 	ev.ImageCount = imgs
+	if effWebSearch > 0 {
+		ev.WebSearchCalls += effWebSearch
+	}
 	ev.servedRoute(ctx, effResp, bifrostErr)
 	p.emit(ev)
+}
+
+func snapNativeWebSearchCalls(snap settle.AccountingSnapshot) int {
+	if snap.WebSearchCalls > 0 {
+		return snap.WebSearchCalls
+	}
+	return settle.WebSearchCalls(snap.Resp, snap.Err)
 }
 
 func (p *Plugin) finishRecordSnap(ctx *schemas.BifrostContext, rec *usageRecord, plan terminalPlan) {
@@ -1820,7 +1784,9 @@ func (p *Plugin) finishRecordSnap(ctx *schemas.BifrostContext, rec *usageRecord,
 	p.maybeTokenizeCancelled(ctx, rec, &ev, u)
 	ev.ImageCount = plan.termImgs
 	if !isStreamFailedOrCancelled {
-		ev.recordResponseUnits(snap.Resp, snap.Err)
+		ev.recordResponseUnits(snap.Resp, snap.Err, snap.WebSearchCalls)
+	} else if n := snapNativeWebSearchCalls(snap); n > 0 {
+		ev.WebSearchCalls += n
 	}
 	p.emit(ev)
 }
@@ -1836,7 +1802,7 @@ func (p *Plugin) lifecycleBackstop(rec *usageRecord) settle.Backstop {
 				rec.state.CompareAndSwap(stateWaiting, stateStreaming)
 			}
 			rec.mu.Lock()
-			hasPending := rec.pendingErrSnap != nil || rec.pendingRespSnap != nil
+			hasPending := rec.pending.HasAny()
 			rec.mu.Unlock()
 			if !hasPending {
 				rec.attemptActive.Store(false)
@@ -1892,33 +1858,23 @@ func (p *Plugin) onFlushPendingAsIntermediate(ctx *schemas.BifrostContext, rec *
 		rec.mu.Unlock()
 		return
 	}
-	if pending, pendingSeq, isResp := takeHeldPendingLocked(rec); pending != nil {
+	if pending, pendingSeq, isResp, ok := rec.pending.Peek(); ok {
 		p.flushHeldPendingFromLock(ctx, rec, pending, pendingSeq, isResp, sameAttemptRetry)
 		return
 	}
 	p.flushNoPendingRetryFromLock(ctx, rec, prevAttemptSeq, sameAttemptRetry, prevRoute)
 }
 
-func takeHeldPendingLocked(rec *usageRecord) (*settle.AccountingSnapshot, uint64, bool) {
-	if rec.pendingRespSnap != nil {
-		return rec.pendingRespSnap, rec.pendingRespAttemptSeq, true
-	}
-	if rec.pendingErrSnap != nil {
-		return rec.pendingErrSnap, rec.pendingErrAttemptSeq, false
-	}
-	return nil, 0, false
-}
-
 func (p *Plugin) flushHeldPendingFromLock(
 	ctx *schemas.BifrostContext,
 	rec *usageRecord,
-	pending *settle.AccountingSnapshot,
+	pending settle.AccountingSnapshot,
 	pendingSeq uint64,
 	isResp bool,
 	sameAttemptRetry bool,
 ) {
 	if !p.perAttempt {
-		foldPendingIntoWastedLocked(rec, *pending)
+		foldPendingIntoWastedLocked(rec, pending)
 		finishPendingClearLocked(rec, pendingSeq)
 		rec.mu.Unlock()
 		return
@@ -1950,6 +1906,9 @@ func (p *Plugin) flushHeldPendingFromLock(
 		ev.CostMicroUSD = pending.CostMicroUSD
 	}
 	ev.ImageCount = imgs
+	if n := snapNativeWebSearchCalls(pending); n > 0 {
+		ev.WebSearchCalls += n
+	}
 	ev.servedRoute(ctx, pending.Resp, pending.Err)
 	p.emit(ev)
 }
@@ -1967,7 +1926,7 @@ func finishPendingClearLocked(rec *usageRecord, pendingSeq uint64) {
 	if pendingSeq != 0 {
 		rec.foldedAttemptSeq = pendingSeq
 	}
-	rec.clearPendingLocked()
+	rec.pending.Clear()
 	rec.resetAttemptOutputLocked()
 }
 
@@ -2056,24 +2015,21 @@ func takeSkippedFailureSnapLocked(
 	attemptSeq uint64,
 	snap settle.AccountingSnapshot,
 ) (settle.AccountingSnapshot, *schemas.BifrostResponse, bool, bool) {
-	switch {
-	case attemptSeq != 0 && rec.pendingRespAttemptSeq == attemptSeq && rec.pendingRespSnap != nil:
-		eff := *rec.pendingRespSnap
-		rec.observeFinalImageLocked(attemptSeq, eff.Resp)
-		rec.clearPendingLocked()
+	if eff, isResp, ok := rec.pending.Match(attemptSeq); ok {
+		var pendingResp *schemas.BifrostResponse
+		if isResp {
+			pendingResp = eff.Resp
+			rec.observeFinalImageLocked(attemptSeq, eff.Resp)
+		}
+		rec.pending.Clear()
 		rec.foldedAttemptSeq = attemptSeq
-		return eff, eff.Resp, true, true
-	case attemptSeq != 0 && rec.pendingErrAttemptSeq == attemptSeq && rec.pendingErrSnap != nil:
-		eff := *rec.pendingErrSnap
-		rec.clearPendingLocked()
-		rec.foldedAttemptSeq = attemptSeq
-		return eff, nil, true, true
-	case attemptSeq == 0 || rec.observedAttemptSeq.Load() == attemptSeq:
-		return settle.AccountingSnapshot{}, nil, false, false
-	default:
-		rec.foldedAttemptSeq = attemptSeq
-		return snap, nil, false, true
+		return eff, pendingResp, true, true
 	}
+	if attemptSeq == 0 || rec.observedAttemptSeq.Load() == attemptSeq {
+		return settle.AccountingSnapshot{}, nil, false, false
+	}
+	rec.foldedAttemptSeq = attemptSeq
+	return snap, nil, false, true
 }
 
 func (p *Plugin) emitSkippedFailureFromLock(
@@ -2120,6 +2076,9 @@ func (p *Plugin) emitSkippedFailureFromLock(
 		ev.CostMicroUSD = effSnap.CostMicroUSD
 	}
 	ev.ImageCount = imgs
+	if n := snapNativeWebSearchCalls(effSnap); n > 0 {
+		ev.WebSearchCalls += n
+	}
 	if fromPending {
 		ev.servedRoute(ctx, pendingResp, snapErr)
 	} else {
@@ -2130,7 +2089,7 @@ func (p *Plugin) emitSkippedFailureFromLock(
 
 func (p *Plugin) onTerminalBackstop(ctx *schemas.BifrostContext, rec *usageRecord, attemptSeq uint64, snap settle.AccountingSnapshot) {
 	hasOlder := func() bool {
-		return hasOlderPendingLocked(rec, attemptSeq)
+		return rec.pending.HasOlder(attemptSeq)
 	}
 	p.claimTerminal(ctx, rec, false, 0, nil, hasOlder, func(was int32, willEmit bool) terminalPlan {
 		if plan, ok := p.resolveSameAttemptPendingLocked(ctx, rec, attemptSeq, was, willEmit, snap); ok {
@@ -2141,11 +2100,6 @@ func (p *Plugin) onTerminalBackstop(ctx *schemas.BifrostContext, rec *usageRecor
 	})
 }
 
-func hasOlderPendingLocked(rec *usageRecord, attemptSeq uint64) bool {
-	return (rec.pendingRespAttemptSeq != 0 && rec.pendingRespAttemptSeq != attemptSeq && rec.pendingRespSnap != nil) ||
-		(rec.pendingErrAttemptSeq != 0 && rec.pendingErrAttemptSeq != attemptSeq && rec.pendingErrSnap != nil)
-}
-
 func (p *Plugin) resolveSameAttemptPendingLocked(
 	ctx *schemas.BifrostContext,
 	rec *usageRecord,
@@ -2154,25 +2108,21 @@ func (p *Plugin) resolveSameAttemptPendingLocked(
 	willEmit bool,
 	snap settle.AccountingSnapshot,
 ) (terminalPlan, bool) {
-	// Case 1b: held pending 1-chunk final response on attemptSeq.
-	if rec.pendingRespAttemptSeq != 0 && rec.pendingRespAttemptSeq == attemptSeq && rec.pendingRespSnap != nil {
-		eff := *rec.pendingRespSnap
+	if eff, ok := rec.pending.MatchResp(attemptSeq); ok {
 		eff.Err = snap.Err
 		eff.ErrCancelled = snap.ErrCancelled
 		eff.ErrFailureClass = snap.ErrFailureClass
-		rec.clearPendingLocked()
+		rec.pending.Clear()
 		outcome := resolveOutcome(ctx, rec, was, eff.Resp, eff.Err)
 		return p.finalizePlanLocked(rec, attemptSeq, willEmit, outcome, eff, false, terminalPlan{}), true
 	}
-	// Case 1: held pending error on attemptSeq.
-	if rec.pendingErrAttemptSeq != 0 && rec.pendingErrAttemptSeq == attemptSeq && rec.pendingErrSnap != nil && snap.Resp == nil {
-		eff := *rec.pendingErrSnap
+	if eff, ok := rec.pending.MatchErr(attemptSeq); ok && snap.Resp == nil {
 		if snap.Err != nil {
 			eff.Err = snap.Err
 			eff.ErrCancelled = snap.ErrCancelled
 			eff.ErrFailureClass = snap.ErrFailureClass
 		}
-		rec.clearPendingLocked()
+		rec.pending.Clear()
 		outcome := resolveOutcome(ctx, rec, was, nil, eff.Err)
 		return p.finalizePlanLocked(rec, attemptSeq, willEmit, outcome, eff, false, terminalPlan{}), true
 	}
@@ -2180,10 +2130,10 @@ func (p *Plugin) resolveSameAttemptPendingLocked(
 }
 
 func (p *Plugin) consumeOlderPendingLocked(rec *usageRecord, attemptSeq uint64) (terminalPlan, bool) {
-	if !hasOlderPendingLocked(rec, attemptSeq) {
+	olderSnap, olderSeq, isOlderResp, ok := rec.pending.PeekOlder(attemptSeq)
+	if !ok {
 		return terminalPlan{}, false
 	}
-	olderSnap, olderSeq, isOlderResp := takeOlderPendingLocked(rec, attemptSeq)
 	var olderPlan terminalPlan
 	hasOlderEmit := false
 	if p.perAttempt {
@@ -2203,16 +2153,9 @@ func (p *Plugin) consumeOlderPendingLocked(rec *usageRecord, attemptSeq uint64) 
 	} else {
 		foldPendingIntoWastedLocked(rec, olderSnap)
 	}
-	rec.clearPendingLocked()
+	rec.pending.Clear()
 	rec.resetAttemptOutputLocked()
 	return olderPlan, hasOlderEmit
-}
-
-func takeOlderPendingLocked(rec *usageRecord, attemptSeq uint64) (settle.AccountingSnapshot, uint64, bool) {
-	if rec.pendingRespAttemptSeq != 0 && rec.pendingRespAttemptSeq != attemptSeq && rec.pendingRespSnap != nil {
-		return *rec.pendingRespSnap, rec.pendingRespAttemptSeq, true
-	}
-	return *rec.pendingErrSnap, rec.pendingErrAttemptSeq, false
 }
 
 func (p *Plugin) resolveBackstopTerminalLocked(

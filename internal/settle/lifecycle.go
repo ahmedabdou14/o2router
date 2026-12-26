@@ -21,6 +21,14 @@ const (
 	deferredPollInterval      = 25 * time.Millisecond
 )
 
+var forcedAbandons atomic.Uint64
+
+// ForcedAbandons reports how many active lifecycles hit ForceAbandon during
+// drain timeout or forced shutdown.
+func ForcedAbandons() uint64 {
+	return forcedAbandons.Load()
+}
+
 type (
 	lifecycleKey          struct{}
 	deferredAbandonCapKey struct{}
@@ -306,8 +314,7 @@ func (lc *Lifecycle) AttemptSeq() uint64 {
 	return lc.attemptSeqAtomic.Load()
 }
 
-// AttemptCtx returns the context of the latest attempt, falling back to root.
-func (lc *Lifecycle) AttemptCtx() *schemas.BifrostContext {
+func (lc *Lifecycle) attemptContext() *schemas.BifrostContext {
 	if lc == nil {
 		return nil
 	}
@@ -317,33 +324,21 @@ func (lc *Lifecycle) AttemptCtx() *schemas.BifrostContext {
 	return lc.root
 }
 
-// TotalFallbacks returns the number of fallbacks recorded on the latest attempt.
-func (lc *Lifecycle) TotalFallbacks() int {
+func (lc *Lifecycle) totalFallbacks() int {
 	if lc == nil {
 		return 0
 	}
 	return lc.fallbacks.Total()
 }
 
-// UsesKeyScopedLookup reports whether the active request matches Core's
-// callAcrossKeys / key-list lookup path.
-func (lc *Lifecycle) UsesKeyScopedLookup() bool {
-	return lc != nil && lc.usesKeyScopedLookup.Load()
-}
-
-// ProviderRequiresKey queries the configured providerRequiresKey predicate,
-// defaulting to true when nil.
-func (lc *Lifecycle) ProviderRequiresKey(p schemas.ModelProvider) bool {
+func (lc *Lifecycle) providerRequiresKeyCheck(p schemas.ModelProvider) bool {
 	if lc == nil || lc.providerRequiresKey == nil || p == "" {
 		return true
 	}
 	return lc.providerRequiresKey(p)
 }
 
-// AttemptProviderRequiresKey returns the key requirement snapshotted at
-// EnterWorker (right before core/bifrost.go:8491) for the attempt's provider,
-// closing mid-flight live provider keyless/keyed reload races.
-func (lc *Lifecycle) AttemptProviderRequiresKey(servedProv schemas.ModelProvider) bool {
+func (lc *Lifecycle) attemptProviderRequiresKeyCheck(servedProv schemas.ModelProvider) bool {
 	if lc == nil {
 		return true
 	}
@@ -351,7 +346,7 @@ func (lc *Lifecycle) AttemptProviderRequiresKey(servedProv schemas.ModelProvider
 	if lc.EnteredWorker() && (servedProv == "" || servedProv == attemptProv) {
 		return lc.attemptProviderRequiresKey.Load()
 	}
-	return lc.ProviderRequiresKey(servedProv)
+	return lc.providerRequiresKeyCheck(servedProv)
 }
 
 // AttemptProvider returns the lock-free provider of the active attempt.
@@ -399,19 +394,19 @@ func (lc *Lifecycle) ObservePricingTier(attemptSeq uint64, tier *schemas.Bifrost
 	var merged PricingTierSnapshot
 	if cur := lc.attemptTier.Load(); cur != nil {
 		merged = PricingTierSnapshot{
-			ServiceTier:  cloneServiceTierPtr(cur.ServiceTier),
-			Speed:        cloneStringPtr(cur.Speed),
-			InferenceGeo: cloneStringPtr(cur.InferenceGeo),
+			ServiceTier:  clonePtr(cur.ServiceTier),
+			Speed:        clonePtr(cur.Speed),
+			InferenceGeo: clonePtr(cur.InferenceGeo),
 		}
 	}
 	if tier != nil {
-		merged.ServiceTier = cloneServiceTierPtr(tier)
+		merged.ServiceTier = clonePtr(tier)
 	}
 	if speed != nil {
-		merged.Speed = cloneStringPtr(speed)
+		merged.Speed = clonePtr(speed)
 	}
 	if geo != nil {
-		merged.InferenceGeo = cloneStringPtr(geo)
+		merged.InferenceGeo = clonePtr(geo)
 	}
 	lc.attemptTier.Store(&merged)
 }
@@ -437,13 +432,6 @@ func (lc *Lifecycle) IsSettled() bool {
 	return lc != nil && lc.settled.Load()
 }
 
-// MarkSettled marks the lifecycle as terminally settled.
-func (lc *Lifecycle) MarkSettled() {
-	if lc != nil {
-		lc.settled.Store(true)
-	}
-}
-
 // MarkSawInjectedInAttempt flags that the current attempt has entered a
 // multi-turn injected tool flow.
 func (lc *Lifecycle) MarkSawInjectedInAttempt() {
@@ -452,9 +440,7 @@ func (lc *Lifecycle) MarkSawInjectedInAttempt() {
 	}
 }
 
-// DeferredAbandonCap returns the cap duration for waiting on abandoned
-// multi-turn streams.
-func (lc *Lifecycle) DeferredAbandonCap() time.Duration {
+func (lc *Lifecycle) deferredAbandonCapDuration() time.Duration {
 	if lc == nil {
 		return defaultDeferredAbandonCap
 	}
@@ -462,13 +448,6 @@ func (lc *Lifecycle) DeferredAbandonCap() time.Duration {
 		return d
 	}
 	return defaultDeferredAbandonCap
-}
-
-// SetDeferredAbandonCap updates the cap duration for abandoned multi-turn streams.
-func (lc *Lifecycle) SetDeferredAbandonCap(d time.Duration) {
-	if lc != nil && d > 0 {
-		lc.deferredAbandonCap.Store(int64(d))
-	}
 }
 
 // RegisterBackstop appends a settlement backstop for this request.
@@ -533,7 +512,7 @@ func (lc *Lifecycle) snapshotBackstops() []Backstop {
 }
 
 // BeginAccountingPublish increments the active accounting publisher count under
-// pure-leaf pubMu and returns a sync.Once-guarded release closure.
+// pure-leaf pubMu and returns a single-shot release closure.
 func (lc *Lifecycle) BeginAccountingPublish() func() {
 	if lc == nil {
 		return func() {}
@@ -545,18 +524,15 @@ func (lc *Lifecycle) BeginAccountingPublish() func() {
 	}
 	lc.pubMu.Unlock()
 
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			lc.pubMu.Lock()
-			lc.pubActive--
-			if lc.pubActive == 0 && lc.pubDone != nil {
-				close(lc.pubDone)
-				lc.pubDone = nil
-			}
-			lc.pubMu.Unlock()
-		})
-	}
+	return sync.OnceFunc(func() {
+		lc.pubMu.Lock()
+		lc.pubActive--
+		if lc.pubActive == 0 && lc.pubDone != nil {
+			close(lc.pubDone)
+			lc.pubDone = nil
+		}
+		lc.pubMu.Unlock()
+	})
 }
 
 // WaitAccountingPublish waits with zero locks held until all active
@@ -588,7 +564,7 @@ func (lc *Lifecycle) ExecutedInjectedToolsThisAttempt(ctx context.Context) bool 
 		return true
 	}
 	if ctx == nil {
-		ctx = lc.AttemptCtx()
+		ctx = lc.attemptContext()
 	}
 	if ctx == nil {
 		return false
@@ -603,7 +579,7 @@ func (lc *Lifecycle) ExecutedInjectedToolsThisAttempt(ctx context.Context) bool 
 }
 
 func (lc *Lifecycle) isStreamTurnPendingLocked() bool {
-	actx := lc.AttemptCtx()
+	actx := lc.attemptContext()
 	if actx == nil {
 		return false
 	}
@@ -615,7 +591,7 @@ func (lc *Lifecycle) isStreamTurnPendingLocked() bool {
 }
 
 func (lc *Lifecycle) isMultiTurnStreamInFlightLocked() bool {
-	return lc.ExecutedInjectedToolsThisAttempt(lc.AttemptCtx())
+	return lc.ExecutedInjectedToolsThisAttempt(lc.attemptContext())
 }
 
 // RunIfIdle atomically runs commitLocked under pure-leaf pubMu iff no
@@ -664,8 +640,7 @@ func (lc *Lifecycle) isDeferredMultiTurnLocked() bool {
 	return lc.isStreamTurnPendingLocked()
 }
 
-// BeginInFlightWorker marks a Core worker active for this lifecycle.
-func (lc *Lifecycle) BeginInFlightWorker() {
+func (lc *Lifecycle) beginInFlightWorker() {
 	if lc == nil {
 		return
 	}
@@ -679,9 +654,7 @@ func (lc *Lifecycle) BeginInFlightWorker() {
 	lc.pubMu.Unlock()
 }
 
-// EndInFlightWorker marks a Core worker exited and optionally starts the
-// post-exit grace window.
-func (lc *Lifecycle) EndInFlightWorker() {
+func (lc *Lifecycle) endInFlightWorker() {
 	if lc == nil {
 		return
 	}
@@ -732,9 +705,7 @@ func (lc *Lifecycle) EndDeferredStream(stampGrace bool) {
 	lc.pubMu.Unlock()
 }
 
-// MarkDeferredTimedOut captures any active Turn-1 usage into latestCaptured and
-// wakes every waiter blocked on deferredDone or workerDone.
-func (lc *Lifecycle) MarkDeferredTimedOut() {
+func (lc *Lifecycle) markDeferredTimedOut() {
 	if lc == nil {
 		return
 	}
@@ -763,15 +734,14 @@ func (lc *Lifecycle) ForceAbandon() {
 	lc.pubMu.Lock()
 	if !lc.forced.Load() {
 		lc.forced.Store(true)
+		forcedAbandons.Add(1)
 		close(lc.forceDone)
 	}
 	lc.pubMu.Unlock()
 	lc.RunCleanups()
 }
 
-// ResetWorkerTracking clears per-attempt worker and deferred tracking state
-// without touching forced/forceDone.
-func (lc *Lifecycle) ResetWorkerTracking() {
+func (lc *Lifecycle) resetWorkerTracking() {
 	if lc == nil {
 		return
 	}
@@ -849,7 +819,7 @@ func (lc *Lifecycle) waitWorkerStep(step waitSnapshot, recDone <-chan struct{}, 
 		case <-lc.forceDone:
 			return true, false
 		case <-ensureCap():
-			lc.MarkDeferredTimedOut()
+			lc.markDeferredTimedOut()
 			return true, true
 		}
 	}
@@ -887,7 +857,7 @@ func (lc *Lifecycle) waitMultiTurnStep(dch chan struct{}, recDone <-chan struct{
 		case <-lc.forceDone:
 			return true, false
 		case <-capC:
-			lc.MarkDeferredTimedOut()
+			lc.markDeferredTimedOut()
 			return true, true
 		}
 	}
@@ -901,7 +871,7 @@ func (lc *Lifecycle) waitMultiTurnStep(dch chan struct{}, recDone <-chan struct{
 	case <-lc.forceDone:
 		return true, false
 	case <-capC:
-		lc.MarkDeferredTimedOut()
+		lc.markDeferredTimedOut()
 		return true, true
 	}
 }
@@ -935,7 +905,7 @@ func (lc *Lifecycle) WaitWorkerExitAndGrace(recDone <-chan struct{}, grace time.
 	}()
 	ensureCapTimer := func() <-chan time.Time {
 		if capTimer == nil {
-			capTimer = time.NewTimer(lc.DeferredAbandonCap())
+			capTimer = time.NewTimer(lc.deferredAbandonCapDuration())
 		}
 		return capTimer.C
 	}
@@ -1017,7 +987,8 @@ func (lc *Lifecycle) BeginAttempt(ctx *schemas.BifrostContext, req *schemas.Bifr
 	lc.attemptTier.Store(nil)
 	lc.attemptSelectedKeyIDAtomic.Store(nil)
 	lc.sawInjectedInAttempt.Store(false)
-	lc.ResetWorkerTracking()
+	lc.resetWorkerTracking()
+	websearchctx.SetRetryRestore(ctx, nil)
 
 	priorExec, _ := ctx.Value(schemas.BifrostContextKeyInjectedToolsExecuted).(bool)
 	lc.priorInjectedToolsExecuted.Store(priorExec)
@@ -1124,14 +1095,14 @@ func (lc *Lifecycle) SetFallbackRoute(prov schemas.ModelProvider, model string) 
 	lc.mu.Unlock()
 }
 
-// EnterWorker marks Core's worker-setup entry (bifrost.go:8443), snapshotting
-// providerRequiresKey immediately before core/bifrost.go:8491.
+// EnterWorker marks Core's worker-setup entry and snapshots whether the
+// attempt provider requires a key before live reload can change it mid-flight.
 func (lc *Lifecycle) EnterWorker() {
 	if lc == nil {
 		return
 	}
-	lc.BeginInFlightWorker()
-	lc.attemptProviderRequiresKey.Store(lc.ProviderRequiresKey(lc.AttemptProvider()))
+	lc.beginInFlightWorker()
+	lc.attemptProviderRequiresKey.Store(lc.providerRequiresKeyCheck(lc.AttemptProvider()))
 	lc.latestCaptured.Store(nil)
 	lc.attemptTier.Store(nil)
 	lc.attemptSelectedKeyIDAtomic.Store(nil)
@@ -1162,7 +1133,7 @@ func (lc *Lifecycle) EnterWorker() {
 	lc.mu.Unlock()
 }
 
-// RecordKeySelection records the key.selection span result (core/bifrost.go:7484-7502).
+// RecordKeySelection records the key.selection span result.
 func (lc *Lifecycle) RecordKeySelection(keyID, keyName string, prov schemas.ModelProvider, model string, ok bool) {
 	if lc == nil {
 		return
@@ -1186,7 +1157,7 @@ func (lc *Lifecycle) RecordKeySelection(keyID, keyName string, prov schemas.Mode
 	lc.mu.Unlock()
 }
 
-// BeginLLMCallSpan records Attempt 0 dispatch (SpanKindLLMCall at bifrost.go:7723).
+// BeginLLMCallSpan records attempt 0 dispatch (SpanKindLLMCall).
 func (lc *Lifecycle) BeginLLMCallSpan() uint64 {
 	if lc == nil {
 		return 0
@@ -1216,9 +1187,10 @@ func (lc *Lifecycle) BeginLLMCallSpan() uint64 {
 	return seq
 }
 
-// BeginRetry records Retry N >= 1 dispatch (SpanKindRetry at bifrost.go:7723),
-// flushing Retry N-1 as intermediate before advancing attemptSeq and running
-// cleanupMaps inside lc.mu (preserving lc.mu -> tracer.mu).
+// BeginRetry records same-attempt retry dispatch (SpanKindRetry), flushing the
+// previous retry as intermediate before advancing attemptSeq, running
+// cleanupMaps inside lc.mu (preserving lc.mu -> tracer.mu), and re-applying any
+// policy retry-restore callback outside lc.mu.
 func (lc *Lifecycle) BeginRetry(ctx *schemas.BifrostContext, cleanupMaps func(traceID string)) uint64 {
 	if lc == nil {
 		return 0
@@ -1286,6 +1258,7 @@ func (lc *Lifecycle) BeginRetry(ctx *schemas.BifrostContext, cleanupMaps func(tr
 		cleanupMaps(delTraceID)
 	}
 	lc.mu.Unlock()
+	websearchctx.RestoreForRetry(actx)
 	return seq
 }
 
@@ -1410,8 +1383,7 @@ func (lc *Lifecycle) MarkSilentEOFSettling(attemptSeq uint64) {
 	lc.mu.Unlock()
 }
 
-// EndAttemptSpan records Core's SpanKindLLMCall/SpanKindRetry EndSpan signals
-// (bifrost.go:7912, 7914).
+// EndAttemptSpan records Core's SpanKindLLMCall/SpanKindRetry EndSpan signals.
 func (lc *Lifecycle) EndAttemptSpan(attemptSeq uint64, isStream bool, status schemas.SpanStatus, msg string) {
 	if lc == nil {
 		return
@@ -1434,8 +1406,8 @@ func (lc *Lifecycle) EndAttemptSpan(attemptSeq uint64, isStream bool, status sch
 	}
 }
 
-// LeaveWorker handles Core's "miscellaneous" worker exit transition at
-// bifrost.go:8923 (error) and 8955 (success / empty stream / live handoff).
+// LeaveWorker handles Core's "miscellaneous" worker exit transition for
+// errors, empty streams, and live stream handoffs.
 func (lc *Lifecycle) LeaveWorker(ctx *schemas.BifrostContext, cleanupMaps func(traceID string, liveHandoff bool)) {
 	if lc == nil {
 		return
@@ -1448,7 +1420,7 @@ func (lc *Lifecycle) LeaveWorker(ctx *schemas.BifrostContext, cleanupMaps func(t
 	}
 	// Release worker tracking strictly AFTER lc.mu unlocks and AFTER any
 	// OnStreamHandoff or RunTerminalBackstops triggered below.
-	defer lc.EndInFlightWorker()
+	defer lc.endInFlightWorker()
 
 	lc.inWorker = false
 	alreadyCleaned := lc.cleanupsRan || lc.settled.Load()
@@ -1646,7 +1618,7 @@ func (lc *Lifecycle) EndFallbackSpan(fallbackIdx int, startAttemptSeq uint64, st
 		return
 	}
 	lc.fallbackDepth.Add(-1)
-	if status != schemas.SpanStatusError || fallbackIdx < lc.TotalFallbacks() || lc.AttemptSeq() != startAttemptSeq {
+	if status != schemas.SpanStatusError || fallbackIdx < lc.totalFallbacks() || lc.AttemptSeq() != startAttemptSeq {
 		return
 	}
 	lc.mu.Lock()
@@ -1698,9 +1670,7 @@ func (lc *Lifecycle) EndStreamPostHookSpan(attemptSeq uint64) {
 	}
 }
 
-// ResetForNextTurn prepares the lifecycle for an ordinary unary MCP agent
-// continuation without clearing fallbackDepth, inWorker, or attemptSawFinalPostHook.
-func (lc *Lifecycle) ResetForNextTurn() {
+func (lc *Lifecycle) resetForNextTurn() {
 	if lc == nil {
 		return
 	}
@@ -1710,7 +1680,7 @@ func (lc *Lifecycle) ResetForNextTurn() {
 	lc.attemptSelectedKeyIDAtomic.Store(nil)
 	lc.sawInjectedInAttempt.Store(false)
 	lc.usesKeyScopedLookup.Store(false)
-	lc.ResetWorkerTracking()
+	lc.resetWorkerTracking()
 
 	lc.streamCommitted.Store(false)
 	lc.streamHandedOff.Store(false)
@@ -1992,11 +1962,10 @@ func (lc *Lifecycle) noteStreamChunk(ctx *schemas.BifrostContext, resp *schemas.
 	return attemptSeq, chunkSeq, flushSeq, backstops
 }
 
-// ResolvePostHookTerminal executes the outermost o2router.websearch_settle_guard
-// PostLLMHook settlement logic (Step 2 of §5.7), coordinating pre-PII snapshots,
-// Step A skipped-plugin deferral publication, Step B single-lock serialization
-// against LeaveWorker, terminal cancellation fallback veto, and clean unary
-// turn resets.
+// ResolvePostHookTerminal executes the outermost settle-guard PostLLMHook
+// settlement logic, coordinating pre-PII snapshots, skipped-plugin deferral
+// publication, single-lock serialization against LeaveWorker, terminal
+// cancellation fallback veto, and clean unary turn resets.
 func ResolvePostHookTerminal(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 	lc := LifecycleFromContext(ctx)
 	if lc == nil {
@@ -2118,7 +2087,7 @@ func (lc *Lifecycle) resolvePostHookStepB(
 		backstops := lc.snapshotBackstopsLocked()
 		lc.mu.Unlock()
 		if preLLMCallExit {
-			lc.EndInFlightWorker()
+			lc.endInFlightWorker()
 		}
 		for _, b := range backstops {
 			if b.OnIntermediateFailure != nil {
@@ -2135,7 +2104,7 @@ func (lc *Lifecycle) resolvePostHookStepB(
 	outErr := vetoCancelledFallback(ctx, bifrostErr)
 	if outErr == nil && !isStream {
 		websearchctx.ResetTracker(ctx)
-		lc.ResetForNextTurn()
+		lc.resetForNextTurn()
 	}
 	return resp, outErr
 }
@@ -2180,6 +2149,7 @@ func (lc *Lifecycle) carryForwardPendingBillingLocked(attemptSeq uint64, effSnap
 		effSnap.CostMicroUSD = lc.pendingStreamResp.CostMicroUSD
 		effSnap.CostComputed = lc.pendingStreamResp.CostComputed
 		effSnap.TotalTokens = lc.pendingStreamResp.TotalTokens
+		effSnap.WebSearchCalls = lc.pendingStreamResp.WebSearchCalls
 	case lc.silentEOFMultiTurn && lc.silentEOFMultiTurnSnap != nil && lc.silentEOFMultiTurnSnap.HasBilledUsage():
 		copyBilledFields(effSnap, lc.silentEOFMultiTurnSnap)
 		lc.silentEOFMultiTurnSnap = nil
@@ -2190,6 +2160,7 @@ func copyBilledFields(dst, src *AccountingSnapshot) {
 	dst.CostMicroUSD = src.CostMicroUSD
 	dst.CostComputed = src.CostComputed
 	dst.TotalTokens = src.TotalTokens
+	dst.WebSearchCalls = src.WebSearchCalls
 	dst.HadBilledUsage = src.HadBilledUsage
 	if src.Err != nil && src.Err.ExtraFields.BilledUsage != nil {
 		dst.Err.ExtraFields.BilledUsage = CloneLLMUsage(src.Err.ExtraFields.BilledUsage)
@@ -2234,7 +2205,7 @@ func RunTerminalBackstops(ctx *schemas.BifrostContext, attemptSeq uint64, snap A
 			b.OnTerminal(ctx, attemptSeq, snap)
 		}
 	}
-	lc.EndInFlightWorker()
+	lc.endInFlightWorker()
 	lc.RunCleanups()
 }
 
@@ -2268,8 +2239,8 @@ func setAtomicString(dst *atomic.Pointer[string], s string) {
 	dst.Store(&cp)
 }
 
-// requestUsesKeyScopedLookup mirrors core/bifrost.go:8538-8545 and
-// core/utils.go:670-690 verbatim.
+// requestUsesKeyScopedLookup mirrors Bifrost Core's callAcrossKeys and
+// key-list lookup operations.
 func requestUsesKeyScopedLookup(req *schemas.BifrostRequest) bool {
 	if req == nil {
 		return false

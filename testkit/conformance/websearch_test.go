@@ -314,7 +314,7 @@ func TestWebSearchNativePassThroughNormalizationAndClosure(t *testing.T) {
 		"model": "openai/gpt-4o-mini",
 		"input": "latest docs",
 		"tools": []map[string]any{
-			{"type": "web_search_preview"},
+			{"type": "web_search"},
 		},
 	}))
 	if resp.StatusCode() != http.StatusOK {
@@ -325,6 +325,21 @@ func TestWebSearchNativePassThroughNormalizationAndClosure(t *testing.T) {
 	mu.Unlock()
 	if gotBody == nil {
 		t.Fatal("expected upstream to receive Responses request")
+	}
+	if raw, _ := json.Marshal(gotBody); !strings.Contains(string(raw), `"allowed_domains":["docs.example.com"]`) {
+		t.Fatalf("expected policy allowed_domains injected on wire, got %s", string(raw))
+	}
+
+	// web_search_preview has no filters field on the wire, so native_only with allowed_domains fails closed with 403.
+	respPreview := h.Do(http.MethodPost, "/v1/responses", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+		"model": "openai/gpt-4o-mini",
+		"input": "latest docs",
+		"tools": []map[string]any{
+			{"type": "web_search_preview"},
+		},
+	}))
+	if respPreview.StatusCode() != http.StatusForbidden {
+		t.Fatalf("web_search_preview under allowed_domains status=%d body=%s, want 403", respPreview.StatusCode(), string(respPreview.Body()))
 	}
 
 	// Requesting a domain outside policy allowed_domains fails closed with 403.
@@ -714,6 +729,7 @@ func TestWebSearchPIIPrivacySensitivityAndShadowSuppression(t *testing.T) {
 	var turnCount atomic.Int32
 	var seenSearchQuery atomic.Value
 	var shadowHits atomic.Int32
+	shadowCh := make(chan routing.ShadowRequest, 4)
 
 	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if handleModelsList(w, r) {
@@ -781,8 +797,12 @@ func TestWebSearchPIIPrivacySensitivityAndShadowSuppression(t *testing.T) {
 				},
 			},
 		},
-	}, slog.New(slog.DiscardHandler), routing.WithShadowSender(routing.ShadowSenderFunc(func(context.Context, routing.ShadowRequest) error {
+	}, slog.New(slog.DiscardHandler), routing.WithShadowSender(routing.ShadowSenderFunc(func(_ context.Context, sr routing.ShadowRequest) error {
 		shadowHits.Add(1)
+		select {
+		case shadowCh <- sr:
+		default:
+		}
 		return nil
 	})))
 	if err != nil {
@@ -849,10 +869,28 @@ func TestWebSearchPIIPrivacySensitivityAndShadowSuppression(t *testing.T) {
 	assertNoSubstrings(t, "search backend query", q, secretEmail)
 	assertNoSubstrings(t, "gateway logs", logBuf.String(), secretEmail, "https://internal.example.com/r")
 
-	// Wait briefly to confirm shadow request was suppressed while search ran.
-	time.Sleep(50 * time.Millisecond)
-	if shadowHits.Load() != 0 {
-		t.Fatalf("expected routing shadow suppressed when websearch ran, got %d shadow hits", shadowHits.Load())
+	// Send a non-search control request through the same preset and wait
+	// deterministically for its shadow dispatch to prove shadowing is active and
+	// only the non-search request fired (the earlier websearch request stayed suppressed).
+	plainResp := h.Do(http.MethodPost, "/v1/chat/completions", map[string]string{
+		"Content-Type": "application/json",
+	}, mustMarshalJSON(t, map[string]any{
+		"model":    "@preset/shadow-preset",
+		"messages": []map[string]any{{"role": "user", "content": "plain chat without search"}},
+	}))
+	if plainResp.StatusCode() != http.StatusOK {
+		t.Fatalf("plain shadow control status=%d body=%s", plainResp.StatusCode(), string(plainResp.Body()))
+	}
+	select {
+	case sr := <-shadowCh:
+		if strings.Contains(string(sr.Body), secretEmail) || !strings.Contains(string(sr.Body), "plain chat without search") {
+			t.Fatalf("unexpected shadow payload: %s", string(sr.Body))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for non-search shadow dispatch")
+	}
+	if got := shadowHits.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 shadow hit (only for plain control request, suppressed for websearch), got %d", got)
 	}
 
 	// 2. Trusted-proxy sensitivity header exceeding max_sensitivity blocks search with 403.

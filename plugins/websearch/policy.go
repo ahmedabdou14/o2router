@@ -42,7 +42,6 @@ type compiledRule struct {
 
 // CompiledPolicy is an immutable compiled snapshot of live-reloadable policy fields.
 type CompiledPolicy struct {
-	raw                    PolicyConfig
 	mode                   string
 	defaultChain           []string
 	llmProviderModes       map[string]string
@@ -95,7 +94,6 @@ type EffectivePolicy struct {
 	HighestSensitivityRank int
 	AdditionalImplicit     []string
 	AllowedExtraParams     map[string]bool
-	HasScopedRules         bool
 	IdentityUnresolved     bool
 	HasAnyRestrictiveRule  bool
 }
@@ -114,6 +112,14 @@ func compilePolicy(pc PolicyConfig, knownProviders map[string]bool) (*CompiledPo
 	if pc.MaxUses != nil && *pc.MaxUses < 0 {
 		return nil, errors.New("max_uses must be >= 0")
 	}
+	allowedDomains, err := validateAndNormalizeDomainList(pc.AllowedDomains)
+	if err != nil {
+		return nil, fmt.Errorf("allowed_domains: %w", err)
+	}
+	blockedDomains, err := validateAndNormalizeDomainList(pc.BlockedDomains)
+	if err != nil {
+		return nil, fmt.Errorf("blocked_domains: %w", err)
+	}
 	ranks, err := validateSensitivityConfig(pc)
 	if err != nil {
 		return nil, err
@@ -128,7 +134,6 @@ func compilePolicy(pc PolicyConfig, knownProviders map[string]bool) (*CompiledPo
 	}
 
 	cp := &CompiledPolicy{
-		raw:                    pc,
 		mode:                   pc.Mode,
 		defaultChain:           slices.Clone(pc.DefaultChain),
 		llmProviderModes:       provModes,
@@ -137,10 +142,10 @@ func compilePolicy(pc PolicyConfig, knownProviders map[string]bool) (*CompiledPo
 		vpcOnly:                pc.VPCOnly,
 		onDenied:               pc.OnDenied,
 		allowUpstreamState:     pc.AllowUpstreamState,
-		allowedDomains:         normalizeDomainList(pc.AllowedDomains),
-		blockedDomains:         normalizeDomainList(pc.BlockedDomains),
+		allowedDomains:         allowedDomains,
+		blockedDomains:         blockedDomains,
 		gatewayMaxUses:         pc.GatewayMaxUses,
-		explicitMaxUses:        cloneIntPtr(pc.MaxUses),
+		explicitMaxUses:        clonePtr(pc.MaxUses),
 		sensitivityRank:        ranks,
 		highestSensitivityRank: max(len(ranks)-1, 0),
 		defaultSensitivity:     strings.ToLower(strings.TrimSpace(pc.DefaultSensitivity)),
@@ -148,8 +153,8 @@ func compilePolicy(pc PolicyConfig, knownProviders map[string]bool) (*CompiledPo
 		allowClientRaise:       *pc.AllowClientRaiseSensitivity,
 		allowClientOverride:    pc.AllowClientOverride,
 		allowCodeExecSearch:    pc.AllowCodeExecutionSearch,
-		allowWebFetch:          cloneBoolPtr(pc.AllowWebFetch),
-		allowXSearch:           cloneBoolPtr(pc.AllowXSearch),
+		allowWebFetch:          clonePtr(pc.AllowWebFetch),
+		allowXSearch:           clonePtr(pc.AllowXSearch),
 		additionalImplicit:     normalizeStringList(pc.AdditionalImplicitSearchModels),
 		allowedExtraParams:     toLowerSet(pc.AllowedExtraParams),
 	}
@@ -213,6 +218,14 @@ func compileOneRule(r RuleConfig, knownProviders map[string]bool) (compiledRule,
 	if r.MaxUses != nil && *r.MaxUses < 0 {
 		return compiledRule{}, errors.New("max_uses must be >= 0")
 	}
+	allowedDomains, err := validateAndNormalizeDomainList(r.AllowedDomains)
+	if err != nil {
+		return compiledRule{}, fmt.Errorf("allowed_domains: %w", err)
+	}
+	blockedDomains, err := validateAndNormalizeDomainList(r.BlockedDomains)
+	if err != nil {
+		return compiledRule{}, fmt.Errorf("blocked_domains: %w", err)
+	}
 	return compiledRule{
 		scope:              scope,
 		id:                 id,
@@ -222,14 +235,14 @@ func compileOneRule(r RuleConfig, knownProviders map[string]bool) (compiledRule,
 		airgapMode:         r.AirgapMode,
 		vpcOnly:            r.VPCOnly,
 		onDenied:           r.OnDenied,
-		allowUpstreamState: cloneBoolPtr(r.AllowUpstreamState),
+		allowUpstreamState: clonePtr(r.AllowUpstreamState),
 		defaultSensitivity: strings.ToLower(strings.TrimSpace(r.DefaultSensitivity)),
 		maxSensitivity:     strings.ToLower(strings.TrimSpace(r.MaxSensitivity)),
-		allowedDomains:     normalizeDomainList(r.AllowedDomains),
-		blockedDomains:     normalizeDomainList(r.BlockedDomains),
-		maxUses:            cloneIntPtr(r.MaxUses),
-		allowWebFetch:      cloneBoolPtr(r.AllowWebFetch),
-		allowXSearch:       cloneBoolPtr(r.AllowXSearch),
+		allowedDomains:     allowedDomains,
+		blockedDomains:     blockedDomains,
+		maxUses:            clonePtr(r.MaxUses),
+		allowWebFetch:      clonePtr(r.AllowWebFetch),
+		allowXSearch:       clonePtr(r.AllowXSearch),
 	}, nil
 }
 
@@ -402,10 +415,10 @@ func (cp *CompiledPolicy) baseEffective(targetProvider string) EffectivePolicy {
 		AllowUpstreamState:     cp.allowUpstreamState,
 		AllowedDomains:         slices.Clone(cp.allowedDomains),
 		BlockedDomains:         slices.Clone(cp.blockedDomains),
-		ExplicitMaxUses:        cloneIntPtr(cp.explicitMaxUses),
+		ExplicitMaxUses:        clonePtr(cp.explicitMaxUses),
 		GatewayMaxUses:         cp.gatewayMaxUses,
-		AllowWebFetch:          cloneBoolPtr(cp.allowWebFetch),
-		AllowXSearch:           cloneBoolPtr(cp.allowXSearch),
+		AllowWebFetch:          clonePtr(cp.allowWebFetch),
+		AllowXSearch:           clonePtr(cp.allowXSearch),
 		AllowCodeExecSearch:    cp.allowCodeExecSearch,
 		AllowClientOverride:    cp.allowClientOverride,
 		AllowClientRaise:       cp.allowClientRaise,
@@ -415,7 +428,6 @@ func (cp *CompiledPolicy) baseEffective(targetProvider string) EffectivePolicy {
 		HighestSensitivityRank: cp.highestSensitivityRank,
 		AdditionalImplicit:     cp.additionalImplicit,
 		AllowedExtraParams:     cp.allowedExtraParams,
-		HasScopedRules:         len(cp.rules) > 0,
 		HasAnyRestrictiveRule:  anyRestrictive,
 	}
 }
@@ -594,14 +606,61 @@ func selectScopedChain(rules []compiledRule) ([]string, bool) {
 	return chain, true
 }
 
+type searchModeBits uint8
+
+const (
+	modeBitNative searchModeBits = 1 << iota
+	modeBitGateway
+)
+
+func modeBits(mode string, vpcOnly bool) searchModeBits {
+	var b searchModeBits
+	switch mode {
+	case ModeNativeWithFallback:
+		b = modeBitNative | modeBitGateway
+	case ModeNativeOnly:
+		b = modeBitNative
+	case ModeGatewayOnly:
+		b = modeBitGateway
+	case ModeDeny:
+		b = 0
+	}
+	if vpcOnly {
+		b &^= modeBitNative
+	}
+	return b
+}
+
+func modeFromBits(b searchModeBits) string {
+	switch b {
+	case modeBitNative | modeBitGateway:
+		return ModeNativeWithFallback
+	case modeBitNative:
+		return ModeNativeOnly
+	case modeBitGateway:
+		return ModeGatewayOnly
+	default:
+		return ModeDeny
+	}
+}
+
+func intersectModes(a, b string, vpcOnly bool) string {
+	return modeFromBits(modeBits(a, vpcOnly) & modeBits(b, vpcOnly))
+}
+
 // Tighten monotonically narrows a pinned request policy against a live reload snapshot.
 func Tighten(pinned, live EffectivePolicy) EffectivePolicy {
 	out := pinned
-	out.Denied = pinned.Denied || live.Denied || live.AirgapMode || live.Mode == ModeDeny
 	out.AirgapMode = pinned.AirgapMode || live.AirgapMode
 	out.VPCOnly = pinned.VPCOnly || live.VPCOnly
+	out.Denied = pinned.Denied || live.Denied || out.AirgapMode || live.Mode == ModeDeny
 	if out.Denied {
 		out.Mode = ModeDeny
+	} else {
+		out.Mode = modeFromBits(modeBits(pinned.Mode, out.VPCOnly) & modeBits(live.Mode, out.VPCOnly))
+		if out.Mode == ModeDeny {
+			out.Denied = true
+		}
 	}
 	tightenSensitivityAndLimits(&out, pinned, live)
 	tightenDomainsAndChain(&out, pinned, live)
@@ -636,9 +695,10 @@ func tightenDomainsAndChain(out *EffectivePolicy, pinned, live EffectivePolicy) 
 	if len(live.BlockedDomains) > 0 {
 		out.BlockedDomains = unionDomainLists(out.BlockedDomains, live.BlockedDomains)
 	}
-	if len(live.Chain) > 0 {
-		out.Chain = intersectChain(pinned.Chain, live.Chain)
-	}
+	out.AllowedDomains, out.AllowedDomainsDenyAll, out.BlockedDomains = pruneDomainFilters(
+		out.AllowedDomains, out.AllowedDomainsDenyAll, out.BlockedDomains,
+	)
+	out.Chain = intersectChain(pinned.Chain, live.Chain)
 }
 
 // CheckSensitivity enforces the sensitivity ladder across trusted and opt-in client sources.
@@ -737,15 +797,15 @@ func higherSensitivity(cur, next string, ranks map[string]int) string {
 
 func minIntPtr(a, b *int) *int {
 	if a == nil {
-		return cloneIntPtr(b)
+		return clonePtr(b)
 	}
 	if b == nil {
-		return cloneIntPtr(a)
+		return clonePtr(a)
 	}
 	if *b < *a {
-		return cloneIntPtr(b)
+		return clonePtr(b)
 	}
-	return cloneIntPtr(a)
+	return clonePtr(a)
 }
 
 func combineOptionalBoolStrict(a, b *bool) *bool {
@@ -753,7 +813,7 @@ func combineOptionalBoolStrict(a, b *bool) *bool {
 		return a
 	}
 	if a == nil {
-		return cloneBoolPtr(b)
+		return clonePtr(b)
 	}
 	if !*a || !*b {
 		return new(false)
@@ -778,18 +838,79 @@ func intersectChain(a, b []string) []string {
 	return out
 }
 
-func normalizeDomain(raw string) string {
-	s := strings.ToLower(strings.TrimSpace(raw))
+func parseAndNormalizeDomain(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", errors.New("domain cannot be empty")
+	}
+	if strings.Contains(s, "://") || strings.ContainsAny(s, " \t\r\n/\\:?#@") {
+		return "", fmt.Errorf("invalid domain %q: must be a bare hostname without scheme, port, path, or whitespace", raw)
+	}
+	s = strings.ToLower(s)
 	s = strings.TrimPrefix(s, "*.")
 	s = strings.TrimPrefix(s, ".")
 	s = strings.TrimSuffix(s, ".")
-	if s == "" {
+	if s == "" || strings.Contains(s, "*") {
+		return "", fmt.Errorf("invalid domain %q", raw)
+	}
+	ascii, err := idna.Lookup.ToASCII(s)
+	if err != nil || ascii == "" {
+		return "", fmt.Errorf("invalid domain %q", raw)
+	}
+	ascii = strings.ToLower(ascii)
+	if len(ascii) > 253 {
+		return "", fmt.Errorf("invalid domain %q: exceeds 253 bytes", raw)
+	}
+	for label := range strings.SplitSeq(ascii, ".") {
+		if err := validateDomainLabel(label, raw); err != nil {
+			return "", err
+		}
+	}
+	return ascii, nil
+}
+
+func validateDomainLabel(label, raw string) error {
+	if len(label) == 0 || len(label) > 63 {
+		return fmt.Errorf("invalid domain %q: malformed label", raw)
+	}
+	if label[0] == '-' || label[len(label)-1] == '-' {
+		return fmt.Errorf("invalid domain %q: label cannot start or end with hyphen", raw)
+	}
+	for i := range len(label) {
+		c := label[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+			return fmt.Errorf("invalid domain %q: invalid character in label", raw)
+		}
+	}
+	return nil
+}
+
+func validateAndNormalizeDomainList(in []string) ([]string, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		d, err := parseAndNormalizeDomain(raw)
+		if err != nil {
+			return nil, err
+		}
+		if seen[d] {
+			continue
+		}
+		seen[d] = true
+		out = append(out, d)
+	}
+	return out, nil
+}
+
+func normalizeDomain(raw string) string {
+	d, err := parseAndNormalizeDomain(raw)
+	if err != nil {
 		return ""
 	}
-	if ascii, err := idna.Lookup.ToASCII(s); err == nil && ascii != "" {
-		return strings.ToLower(ascii)
-	}
-	return s
+	return d
 }
 
 func normalizeDomainList(in []string) []string {
@@ -807,6 +928,51 @@ func normalizeDomainList(in []string) []string {
 		out = append(out, d)
 	}
 	return out
+}
+
+// pruneDomainFilters drops allowed domains completely shadowed by blocked domains
+// (returning denyAll=true if none survive) and drops blocked domains that do not
+// sit under any remaining allowed domain.
+func pruneDomainFilters(allowed []string, denyAll bool, blocked []string) ([]string, bool, []string) {
+	if denyAll {
+		return nil, true, nil
+	}
+	if len(allowed) == 0 || len(blocked) == 0 {
+		return allowed, false, blocked
+	}
+	keptAllowed := make([]string, 0, len(allowed))
+	for _, a := range allowed {
+		shadowed := false
+		for _, b := range blocked {
+			if domainMatches(a, b) {
+				shadowed = true
+				break
+			}
+		}
+		if !shadowed {
+			keptAllowed = append(keptAllowed, a)
+		}
+	}
+	if len(keptAllowed) == 0 {
+		return nil, true, nil
+	}
+	keptBlocked := make([]string, 0, len(blocked))
+	for _, b := range blocked {
+		relevant := false
+		for _, a := range keptAllowed {
+			if domainMatches(b, a) {
+				relevant = true
+				break
+			}
+		}
+		if relevant {
+			keptBlocked = append(keptBlocked, b)
+		}
+	}
+	if len(keptBlocked) == 0 {
+		keptBlocked = nil
+	}
+	return keptAllowed, false, keptBlocked
 }
 
 func intersectDomainLists(cur []string, curDenyAll bool, add []string) ([]string, bool) {

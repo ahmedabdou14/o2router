@@ -209,13 +209,13 @@ func (t *settleTracer) wrapStartSpanID(
 	case kind == schemas.SpanKindInternal && name == "miscellaneous":
 		bctx, _ := ctx.(*schemas.BifrostContext)
 		lc.LeaveWorker(bctx, func(delTraceID string, liveHandoff bool) {
-			t.deleteWorkerMaps(delTraceID, lc, liveHandoff)
+			t.deleteMaps(delTraceID, lc, 0, liveHandoff)
 		})
 		return innerH
 	case kind == schemas.SpanKindRetry:
 		bctx, _ := ctx.(*schemas.BifrostContext)
 		seq := lc.BeginRetry(bctx, func(delTraceID string) {
-			t.deleteAllMapsForLC(delTraceID, lc)
+			t.deleteMaps(delTraceID, lc, 0, false)
 		})
 		return wrapAttemptHandle(innerH, lc, seq)
 	case kind == schemas.SpanKindLLMCall:
@@ -399,7 +399,7 @@ func (t *settleTracer) StoreDeferredSpan(traceID string, handle schemas.SpanHand
 	capturedTraceID := traceID
 	capturedLC.RegisterCleanup(func() {
 		capturedLC.CaptureActiveStreamUsage()
-		t.deleteAllMapsForAttempt(capturedTraceID, capturedLC, capturedSeq)
+		t.deleteMaps(capturedTraceID, capturedLC, capturedSeq, false)
 		capturedLC.EndDeferredStream(false)
 	})
 
@@ -709,8 +709,11 @@ func buildSilentEOFSnapshot(da *streamTurnState, route settle.RetryRoute) settle
 	speed := firstNonNilPtr(da.currentSpeed, da.accumulatedSpeed)
 	geo := firstNonNilPtr(da.currentInferenceGeo, da.accumulatedInferenceGeo)
 
-	costed := settle.CostedResponse(nil, synthErr)
-	overlayPricingTierOnResponse(costed, tier, speed, geo)
+	costed := settle.OverlayPricingTier(settle.CostedResponse(nil, synthErr), &settle.PricingTierSnapshot{
+		ServiceTier:  tier,
+		Speed:        speed,
+		InferenceGeo: geo,
+	})
 	cost, costOK := settle.CalculateCostWithFlag(bctx, costed, nil)
 
 	snap := settle.CaptureAccounting(bctx, nil, synthErr)
@@ -744,39 +747,6 @@ func resolvedModelFromRI(ri schemas.RoutingInfo) string {
 	return ri.Model
 }
 
-func overlayPricingTierOnResponse(
-	resp *schemas.BifrostResponse,
-	tier *schemas.BifrostServiceTier,
-	speed, geo *string,
-) {
-	if resp == nil || (tier == nil && speed == nil && geo == nil) {
-		return
-	}
-	if resp.ChatResponse != nil {
-		fillMissingTierFields(&resp.ChatResponse.ServiceTier, &resp.ChatResponse.Speed, &resp.ChatResponse.InferenceGeo, tier, speed, geo)
-	}
-	if resp.ResponsesResponse != nil {
-		fillMissingTierFields(&resp.ResponsesResponse.ServiceTier, &resp.ResponsesResponse.Speed, &resp.ResponsesResponse.InferenceGeo, tier, speed, geo)
-	}
-}
-
-func fillMissingTierFields(
-	dstTier **schemas.BifrostServiceTier,
-	dstSpeed, dstGeo **string,
-	tier *schemas.BifrostServiceTier,
-	speed, geo *string,
-) {
-	if *dstTier == nil && tier != nil {
-		*dstTier = clonePtr(tier)
-	}
-	if *dstSpeed == nil && speed != nil {
-		*dstSpeed = clonePtr(speed)
-	}
-	if *dstGeo == nil && geo != nil {
-		*dstGeo = clonePtr(geo)
-	}
-}
-
 func hasPositiveUsage(u *schemas.BifrostLLMUsage) bool {
 	if u == nil {
 		return false
@@ -803,53 +773,25 @@ func isSyntheticUnfinishedStreamErr(err *schemas.BifrostError) bool {
 		err.Error.Message == "stream ended before completion"
 }
 
-func (t *settleTracer) deleteAllMapsForLC(traceID string, lc *settle.Lifecycle) {
+// deleteMaps removes tracer map entries matching traceID and lc (and attemptSeq
+// when non-zero). When keepActive is true, activeStreams is left intact for a
+// live stream handoff.
+func (t *settleTracer) deleteMaps(traceID string, lc *settle.Lifecycle, attemptSeq uint64, keepActive bool) {
 	if traceID == "" || lc == nil {
 		return
 	}
-	t.mu.Lock()
-	if h := t.deferred[traceID]; h != nil && h.lc == lc {
-		delete(t.deferred, traceID)
-	}
-	if h := t.clearedInAttempt[traceID]; h != nil && h.lc == lc {
-		delete(t.clearedInAttempt, traceID)
-	}
-	if da := t.activeStreams[traceID]; da != nil && da.lc == lc {
-		delete(t.activeStreams, traceID)
-	}
-	t.mu.Unlock()
-}
-
-func (t *settleTracer) deleteAllMapsForAttempt(traceID string, lc *settle.Lifecycle, attemptSeq uint64) {
-	if traceID == "" || lc == nil {
-		return
+	matchAttempt := func(seq uint64) bool {
+		return attemptSeq == 0 || seq == attemptSeq
 	}
 	t.mu.Lock()
-	if h := t.deferred[traceID]; h != nil && h.lc == lc && h.attemptSeq == attemptSeq {
+	if h := t.deferred[traceID]; h != nil && h.lc == lc && matchAttempt(h.attemptSeq) {
 		delete(t.deferred, traceID)
 	}
-	if h := t.clearedInAttempt[traceID]; h != nil && h.lc == lc && h.attemptSeq == attemptSeq {
+	if h := t.clearedInAttempt[traceID]; h != nil && h.lc == lc && matchAttempt(h.attemptSeq) {
 		delete(t.clearedInAttempt, traceID)
 	}
-	if da := t.activeStreams[traceID]; da != nil && da.lc == lc && da.attemptSeq == attemptSeq {
-		delete(t.activeStreams, traceID)
-	}
-	t.mu.Unlock()
-}
-
-func (t *settleTracer) deleteWorkerMaps(traceID string, lc *settle.Lifecycle, liveHandoff bool) {
-	if traceID == "" || lc == nil {
-		return
-	}
-	t.mu.Lock()
-	if h := t.deferred[traceID]; h != nil && h.lc == lc {
-		delete(t.deferred, traceID)
-	}
-	if h := t.clearedInAttempt[traceID]; h != nil && h.lc == lc {
-		delete(t.clearedInAttempt, traceID)
-	}
-	if !liveHandoff {
-		if da := t.activeStreams[traceID]; da != nil && da.lc == lc {
+	if !keepActive {
+		if da := t.activeStreams[traceID]; da != nil && da.lc == lc && matchAttempt(da.attemptSeq) {
 			delete(t.activeStreams, traceID)
 		}
 	}

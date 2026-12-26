@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -13,7 +15,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/core/schemas"
+
+	"github.com/ahmedabdou14/o2router/gateway"
 	"github.com/ahmedabdou14/o2router/internal/websearchctx"
+	"github.com/ahmedabdou14/o2router/plugin"
 	"github.com/ahmedabdou14/o2router/plugins/pii"
 	"github.com/ahmedabdou14/o2router/plugins/usage"
 	"github.com/ahmedabdou14/o2router/plugins/websearch"
@@ -695,4 +701,592 @@ func TestWebSearchCitationsPIICompositionAndNativeDomainFiltering(t *testing.T) 
 			t.Fatalf("expected allowed citation and encrypted_index preserved, got %s", raw)
 		}
 	})
+}
+
+func startMultiProviderWebSearchStack(
+	t *testing.T,
+	upstream http.Handler,
+	extraProviders func(upstreamURL string) map[string]any,
+	wsCfg websearch.Config,
+	wsOpts []websearch.Option,
+	piiCfg *pii.Config,
+) *gateway.Gateway {
+	t.Helper()
+	srv := httptest.NewServer(upstream)
+	t.Cleanup(srv.Close)
+
+	dir := t.TempDir()
+	var extras map[string]any
+	if extraProviders != nil {
+		extras = extraProviders(srv.URL)
+	}
+	writeSQLiteBifrostConfig(t, dir, srv.URL, extras)
+
+	log := slog.New(slog.DiscardHandler)
+	status := plugin.NewStatusRegistry()
+	var gwOpts []gateway.Option
+	gwOpts = append(gwOpts,
+		gateway.WithAppDir(dir),
+		gateway.WithLogger(log),
+		gateway.WithStatusRegistry(status),
+	)
+	if piiCfg != nil {
+		pp, err := pii.New(*piiCfg, nil, log)
+		if err != nil {
+			t.Fatalf("pii.New: %v", err)
+		}
+		gwOpts = append(gwOpts, gateway.WithPlugin(pp, schemas.PluginPlacementPreBuiltin, -200))
+	}
+	if wsCfg.Enabled {
+		wsPlugin, err := websearch.New(wsCfg, plugin.Deps{Logger: log, Status: status}, wsOpts...)
+		if err != nil {
+			t.Fatalf("websearch.New: %v", err)
+		}
+		status.Register(websearch.SectionName, func() any { return wsPlugin.Status() })
+		gwOpts = append(gwOpts, gateway.WithPlugin(wsPlugin, schemas.PluginPlacementPreBuiltin, -190))
+	}
+	gw, err := gateway.New(gwOpts...)
+	if err != nil {
+		t.Fatalf("gateway.New: %v", err)
+	}
+	if err := gw.Bootstrap(t.Context()); err != nil {
+		t.Fatalf("gateway.Bootstrap: %v", err)
+	}
+	t.Cleanup(func() { _ = gw.Close() })
+	return gw
+}
+
+func TestWebSearchNativeWireDomainFiltersAndPerplexityRetry(t *testing.T) {
+	t.Run("openai_and_xai_responses_wire_emit_allowed_domains_while_openai_chat_falls_back_to_gateway", func(t *testing.T) {
+		var mu sync.Mutex
+		var capturedBodies []map[string]any
+		var gatewayCalls atomic.Int32
+
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if handleModelsList(w, r) {
+				return
+			}
+			raw := mustReadBody(t, r)
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			mu.Lock()
+			capturedBodies = append(capturedBodies, body)
+			mu.Unlock()
+
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(r.URL.Path, "/chat/completions") {
+				_, _ = io.WriteString(w, `{"id":"chatcmpl-1","object":"chat.completion","created":1700000000,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"Done."},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"id":"resp_1","object":"response","model":"gpt-4o-mini","status":"completed","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Native OK"}]}],"usage":{"input_tokens":10,"output_tokens":4,"total_tokens":14}}`)
+		})
+
+		wsCfg := websearch.Config{
+			Enabled:        true,
+			Mode:           websearch.ModeNativeWithFallback,
+			DefaultChain:   []string{"sdk1"},
+			AllowedDomains: []string{"docs.example.com"},
+			SearchProviders: map[string]websearch.ProviderConfig{
+				"sdk1": {Type: "sdk", VPCSafe: true},
+			},
+		}
+		wsOpts := []websearch.Option{
+			websearch.WithBackend("sdk1", &funcSearchBackend{
+				name: "sdk1",
+				fn: func(context.Context, websearch.SearchRequest) (websearch.SearchResponse, error) {
+					gatewayCalls.Add(1)
+					return websearch.SearchResponse{Provider: "sdk1"}, nil
+				},
+			}),
+		}
+
+		gw := startMultiProviderWebSearchStack(t, upstream, func(u string) map[string]any {
+			return map[string]any{
+				"xai": map[string]any{
+					"keys": []map[string]any{{
+						"id":     "xai-key-1",
+						"name":   "xai-key",
+						"value":  "xai-test-secret",
+						"models": []string{"grok-4"},
+						"weight": 1.0,
+					}},
+					"network_config": map[string]any{
+						"base_url":                           u,
+						"allow_private_network":              true,
+						"default_request_timeout_in_seconds": 10,
+						"max_retries":                        0,
+					},
+				},
+			}
+		}, wsCfg, wsOpts, nil)
+		h := &testkit.Harness{Gateway: gw}
+
+		// 1. OpenAI Responses carries filters.allowed_domains on the outbound wire.
+		respOpenAI := h.Do(http.MethodPost, "/v1/responses", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+			"model": "openai/gpt-4o-mini",
+			"input": "Check docs",
+			"tools": []map[string]any{{"type": "web_search"}},
+		}))
+		if respOpenAI.StatusCode() != http.StatusOK {
+			t.Fatalf("openai responses status=%d body=%s", respOpenAI.StatusCode(), string(respOpenAI.Body()))
+		}
+		if got := string(respOpenAI.Header.Peek(websearchctx.HeaderMode)); got != "native" {
+			t.Fatalf("openai responses mode = %q, want native", got)
+		}
+
+		// 2. xAI Responses carries filters.allowed_domains on the outbound wire.
+		respXAI := h.Do(http.MethodPost, "/v1/responses", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+			"model": "xai/grok-4",
+			"input": "Check docs",
+			"tools": []map[string]any{{"type": "web_search"}},
+		}))
+		if respXAI.StatusCode() != http.StatusOK {
+			t.Fatalf("xai responses status=%d body=%s", respXAI.StatusCode(), string(respXAI.Body()))
+		}
+		if got := string(respXAI.Header.Peek(websearchctx.HeaderMode)); got != "native" {
+			t.Fatalf("xai responses mode = %q, want native", got)
+		}
+
+		mu.Lock()
+		if len(capturedBodies) != 2 {
+			mu.Unlock()
+			t.Fatalf("expected 2 native upstream bodies, got %d", len(capturedBodies))
+		}
+		bodies := slices.Clone(capturedBodies)
+		mu.Unlock()
+
+		for idx, label := range []string{"openai/responses", "xai/responses"} {
+			rawWire, _ := json.Marshal(bodies[idx])
+			if !strings.Contains(string(rawWire), `"allowed_domains":["docs.example.com"]`) {
+				t.Fatalf("%s outbound wire missing allowed_domains filter: %s", label, string(rawWire))
+			}
+		}
+
+		// 3. OpenAI Chat does not support native domain filtering on the wire, so
+		// native_with_fallback must route to gateway mode instead of leaking un-filtered native search.
+		respChat := h.Do(http.MethodPost, "/v1/chat/completions", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+			"model":              "openai/gpt-4o-mini",
+			"messages":           []map[string]any{{"role": "user", "content": "Check docs"}},
+			"web_search_options": map[string]any{},
+		}))
+		if respChat.StatusCode() != http.StatusOK {
+			t.Fatalf("openai chat status=%d body=%s", respChat.StatusCode(), string(respChat.Body()))
+		}
+		if got := string(respChat.Header.Peek(websearchctx.HeaderMode)); got != "gateway" {
+			t.Fatalf("openai chat under allowed_domains mode = %q, want gateway fallback", got)
+		}
+	})
+
+	t.Run("perplexity_vpc_only_retry_preserves_disable_search_on_chat_and_sonar_responses", func(t *testing.T) {
+		var mu sync.Mutex
+		var captured []map[string]any
+		var attempt atomic.Int32
+
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if handleModelsList(w, r) {
+				return
+			}
+			raw := mustReadBody(t, r)
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			mu.Lock()
+			captured = append(captured, body)
+			mu.Unlock()
+
+			// Fail first attempt of each request with HTTP 500 to force Bifrost retry.
+			if attempt.Add(1)%2 == 1 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = io.WriteString(w, `{"error":{"message":"transient 500","type":"server_error"}}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"pplx-1","object":"chat.completion","created":1700000000,"model":"sonar","choices":[{"index":0,"message":{"role":"assistant","content":"VPC answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`)
+		})
+
+		wsCfg := websearch.Config{
+			Enabled:      true,
+			VPCOnly:      true,
+			Mode:         websearch.ModeNativeWithFallback,
+			DefaultChain: []string{"vpc-internal"},
+			SearchProviders: map[string]websearch.ProviderConfig{
+				"vpc-internal": {Type: "sdk", VPCSafe: true},
+			},
+		}
+		vpcBackend := &funcSearchBackend{
+			name: "vpc-internal",
+			fn: func(context.Context, websearch.SearchRequest) (websearch.SearchResponse, error) {
+				return websearch.SearchResponse{
+					Results: []websearch.SearchResult{{Title: "Internal", URL: "https://internal.corp/doc", Snippet: "ok"}},
+				}, nil
+			},
+		}
+		gw := startMultiProviderWebSearchStack(t, upstream, func(u string) map[string]any {
+			return map[string]any{
+				"perplexity": map[string]any{
+					"keys": []map[string]any{{
+						"id":     "pplx-key-1",
+						"name":   "pplx-key",
+						"value":  "pplx-test-secret",
+						"models": []string{"sonar", "deep-research"},
+						"weight": 1.0,
+					}},
+					"network_config": map[string]any{
+						"base_url":                           u,
+						"allow_private_network":              true,
+						"default_request_timeout_in_seconds": 10,
+						"max_retries":                        1,
+						"retry_backoff_initial":              1,
+						"retry_backoff_max":                  1,
+					},
+				},
+			}
+		}, wsCfg, []websearch.Option{websearch.WithBackend("vpc-internal", vpcBackend)}, nil)
+		h := &testkit.Harness{Gateway: gw}
+
+		// Chat request to perplexity/sonar under vpc_only must stamp disable_search=true on BOTH attempts.
+		chatResp := h.Do(http.MethodPost, "/v1/chat/completions", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+			"model":    "perplexity/sonar",
+			"messages": []map[string]any{{"role": "user", "content": "Hello without search"}},
+		}))
+		if chatResp.StatusCode() != http.StatusOK {
+			t.Fatalf("perplexity chat status=%d body=%s", chatResp.StatusCode(), string(chatResp.Body()))
+		}
+
+		// Responses request to perplexity/sonar under vpc_only must ALSO stamp disable_search=true on BOTH attempts.
+		responsesResp := h.Do(http.MethodPost, "/v1/responses", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+			"model": "perplexity/sonar",
+			"input": "Hello without search on responses",
+		}))
+		if responsesResp.StatusCode() != http.StatusOK {
+			t.Fatalf("perplexity responses status=%d body=%s", responsesResp.StatusCode(), string(responsesResp.Body()))
+		}
+
+		// Non-Sonar Perplexity implicit model on /v1/responses cannot suppress search via disable_search -> 403.
+		nonSonarResp := h.Do(http.MethodPost, "/v1/responses", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+			"model": "perplexity/deep-research",
+			"input": "Research topic",
+		}))
+		if nonSonarResp.StatusCode() != http.StatusForbidden {
+			t.Fatalf("non-sonar perplexity responses under vpc_only status=%d, want 403 (body=%s)", nonSonarResp.StatusCode(), string(nonSonarResp.Body()))
+		}
+
+		mu.Lock()
+		got := slices.Clone(captured)
+		mu.Unlock()
+		if len(got) != 4 {
+			t.Fatalf("expected 4 upstream attempts (2 initial + 2 retries), got %d", len(got))
+		}
+		for i, body := range got {
+			if ds, _ := body["disable_search"].(bool); !ds {
+				raw, _ := json.Marshal(body)
+				t.Fatalf("attempt %d missing disable_search=true on wire: %s", i, string(raw))
+			}
+		}
+	})
+
+	t.Run("perplexity_native_domain_filter_survives_retry_on_chat_and_sonar_responses", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			allowed    []string
+			blocked    []string
+			wantFilter string
+			wantReject bool
+		}{
+			{
+				name:       "allowlist",
+				allowed:    []string{"docs.example.com"},
+				wantFilter: `"search_domain_filter":["docs.example.com"]`,
+			},
+			{
+				name:       "blocklist",
+				blocked:    []string{"evil.test"},
+				wantFilter: `"search_domain_filter":["-evil.test"]`,
+			},
+			{
+				name:       "overlapping_allow_and_block_rejected_in_native_only",
+				allowed:    []string{"example.com"},
+				blocked:    []string{"evil.example.com"},
+				wantReject: true,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var mu sync.Mutex
+				var captured []map[string]any
+				var attempt atomic.Int32
+
+				upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if handleModelsList(w, r) {
+						return
+					}
+					raw := mustReadBody(t, r)
+					var body map[string]any
+					_ = json.Unmarshal(raw, &body)
+					mu.Lock()
+					captured = append(captured, body)
+					mu.Unlock()
+
+					if attempt.Add(1)%2 == 1 {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusInternalServerError)
+						_, _ = io.WriteString(w, `{"error":{"message":"transient 500","type":"server_error"}}`)
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"id":"pplx-2","object":"chat.completion","created":1700000000,"model":"sonar","choices":[{"index":0,"message":{"role":"assistant","content":"Filtered answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`)
+				})
+
+				wsCfg := websearch.Config{
+					Enabled:        true,
+					Mode:           websearch.ModeNativeOnly,
+					AllowedDomains: tc.allowed,
+					BlockedDomains: tc.blocked,
+				}
+				gw := startMultiProviderWebSearchStack(t, upstream, func(u string) map[string]any {
+					return map[string]any{
+						"perplexity": map[string]any{
+							"keys": []map[string]any{{
+								"id":     "pplx-key-1",
+								"name":   "pplx-key",
+								"value":  "pplx-test-secret",
+								"models": []string{"sonar"},
+								"weight": 1.0,
+							}},
+							"network_config": map[string]any{
+								"base_url":                           u,
+								"allow_private_network":              true,
+								"default_request_timeout_in_seconds": 10,
+								"max_retries":                        1,
+								"retry_backoff_initial":              1,
+								"retry_backoff_max":                  1,
+							},
+						},
+					}
+				}, wsCfg, nil, nil)
+				h := &testkit.Harness{Gateway: gw}
+
+				chatResp := h.Do(http.MethodPost, "/v1/chat/completions", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+					"model":    "perplexity/sonar",
+					"messages": []map[string]any{{"role": "user", "content": "Search docs"}},
+				}))
+				if tc.wantReject {
+					if chatResp.StatusCode() != http.StatusForbidden {
+						t.Fatalf("perplexity chat status=%d, want 403 (body=%s)", chatResp.StatusCode(), string(chatResp.Body()))
+					}
+					return
+				}
+				if chatResp.StatusCode() != http.StatusOK {
+					t.Fatalf("perplexity chat status=%d body=%s", chatResp.StatusCode(), string(chatResp.Body()))
+				}
+
+				responsesResp := h.Do(http.MethodPost, "/v1/responses", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+					"model": "perplexity/sonar",
+					"input": "Search docs on responses",
+				}))
+				if responsesResp.StatusCode() != http.StatusOK {
+					t.Fatalf("perplexity responses status=%d body=%s", responsesResp.StatusCode(), string(responsesResp.Body()))
+				}
+
+				mu.Lock()
+				got := slices.Clone(captured)
+				mu.Unlock()
+				if len(got) != 4 {
+					t.Fatalf("expected 4 upstream attempts (2 initial + 2 retries), got %d", len(got))
+				}
+				for i, body := range got {
+					raw, _ := json.Marshal(body)
+					if !strings.Contains(string(raw), tc.wantFilter) {
+						t.Fatalf("attempt %d missing expected %s on wire: %s", i, tc.wantFilter, string(raw))
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestResponsesStreamPIIRedactAndRestoreCitationsThroughStreamGate(t *testing.T) {
+	fullModel := "Café 🚀 for <EMAIL_ADDRESS_1>, email [leak@corp.test](https://docs.example.com/pii) and [Docs](https://docs.example.com/ok)."
+	piiCite := "[leak@corp.test](https://docs.example.com/pii)"
+	okCite := "[Docs](https://docs.example.com/ok)"
+	s1 := strings.Index(fullModel, piiCite)
+	s2 := strings.Index(fullModel, okCite)
+
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if handleModelsList(w, r) {
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeSSE := func(event string, payload any) {
+			b, _ := json.Marshal(payload)
+			_, _ = io.WriteString(w, "event: "+event+"\ndata: "+string(b)+"\n\n")
+		}
+		writeSSE("response.output_text.delta", map[string]any{
+			"type": "response.output_text.delta", "sequence_number": 1,
+			"item_id": "msg_1", "output_index": 0, "content_index": 0,
+			"delta": "Café 🚀 for <EMAIL_ADDR",
+		})
+		writeSSE("response.output_text.delta", map[string]any{
+			"type": "response.output_text.delta", "sequence_number": 2,
+			"item_id": "msg_1", "output_index": 0, "content_index": 0,
+			"delta": "ESS_1>, email [leak@co",
+		})
+		writeSSE("response.output_text.delta", map[string]any{
+			"type": "response.output_text.delta", "sequence_number": 3,
+			"item_id": "msg_1", "output_index": 0, "content_index": 0,
+			"delta": "rp.test](https://docs.example.com/pii) and [Docs](https://docs.example.com/ok).",
+		})
+		writeSSE("response.output_text.done", map[string]any{
+			"type": "response.output_text.done", "sequence_number": 4,
+			"item_id": "msg_1", "output_index": 0, "content_index": 0,
+			"text": fullModel,
+		})
+		writeSSE("response.output_text.annotation.added", map[string]any{
+			"type": "response.output_text.annotation.added", "sequence_number": 5,
+			"item_id": "msg_1", "output_index": 0, "content_index": 0, "annotation_index": 0,
+			"annotation": map[string]any{
+				"type": "url_citation", "url": "https://docs.example.com/pii", "title": "PII",
+				"start_index": s1, "end_index": s1 + len(piiCite),
+			},
+		})
+		writeSSE("response.output_text.annotation.added", map[string]any{
+			"type": "response.output_text.annotation.added", "sequence_number": 6,
+			"item_id": "msg_1", "output_index": 0, "content_index": 0, "annotation_index": 1,
+			"annotation": map[string]any{
+				"type": "url_citation", "url": "https://docs.example.com/ok", "title": "Docs",
+				"start_index": s2, "end_index": s2 + len(okCite),
+			},
+		})
+		writeSSE("response.content_part.done", map[string]any{
+			"type": "response.content_part.done", "sequence_number": 7,
+			"item_id": "msg_1", "output_index": 0, "content_index": 0,
+			"part": map[string]any{
+				"type": "output_text",
+				"text": fullModel,
+				"annotations": []map[string]any{
+					{"type": "url_citation", "url": "https://docs.example.com/pii", "title": "PII", "start_index": s1, "end_index": s1 + len(piiCite)},
+					{"type": "url_citation", "url": "https://docs.example.com/ok", "title": "Docs", "start_index": s2, "end_index": s2 + len(okCite)},
+				},
+			},
+		})
+		writeSSE("response.completed", map[string]any{
+			"type": "response.completed", "sequence_number": 8,
+			"response": map[string]any{
+				"id": "resp_stream_1", "object": "response", "model": "gpt-4o-mini", "status": "completed",
+				"output": []map[string]any{{
+					"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+					"content": []map[string]any{{
+						"type": "output_text",
+						"text": fullModel,
+						"annotations": []map[string]any{
+							{"type": "url_citation", "url": "https://docs.example.com/pii", "title": "PII", "start_index": s1, "end_index": s1 + len(piiCite)},
+							{"type": "url_citation", "url": "https://docs.example.com/ok", "title": "Docs", "start_index": s2, "end_index": s2 + len(okCite)},
+						},
+					}},
+				}},
+				"usage": map[string]any{"input_tokens": 10, "output_tokens": 20, "total_tokens": 30},
+			},
+		})
+	})
+
+	piiCfg := &pii.Config{
+		Enabled:  true,
+		Mode:     pii.ModeMaskRestore,
+		Entities: []pii.Entity{pii.EntityEmail},
+		Output: pii.OutputConfig{
+			Mode:     pii.OutputRedact,
+			Entities: []pii.Entity{pii.EntityEmail},
+		},
+	}
+	gw := startMultiProviderWebSearchStack(t, upstream, nil, websearch.Config{}, nil, piiCfg)
+	if err := gw.Server().RemovePlugin(t.Context(), "governance"); err != nil {
+		t.Fatalf("RemovePlugin(governance): %v", err)
+	}
+	h := &testkit.Harness{Gateway: gw}
+
+	resp := h.Do(http.MethodPost, "/v1/responses", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+		"model":  "openai/gpt-4o-mini",
+		"input":  "Lookup a@b.co",
+		"stream": true,
+	}))
+	if resp.StatusCode() != http.StatusOK {
+		t.Fatalf("responses stream status=%d body=%s", resp.StatusCode(), string(resp.Body()))
+	}
+
+	type annView struct {
+		Type       string `json:"type"`
+		URL        string `json:"url"`
+		StartIndex int    `json:"start_index"`
+		EndIndex   int    `json:"end_index"`
+	}
+	var streamedText strings.Builder
+	var addedAnns []annView
+	var partAnns []annView
+	var completedAnns []annView
+
+	scanner := bufio.NewScanner(strings.NewReader(string(resp.Body())))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if payload == "" || payload == "[DONE]" {
+			continue
+		}
+		var ev struct {
+			Type       string   `json:"type"`
+			Delta      string   `json:"delta"`
+			Annotation *annView `json:"annotation"`
+			Part       *struct {
+				Text        string    `json:"text"`
+				Annotations []annView `json:"annotations"`
+			} `json:"part"`
+			Response *struct {
+				Output []struct {
+					Content []struct {
+						Text        string    `json:"text"`
+						Annotations []annView `json:"annotations"`
+					} `json:"content"`
+				} `json:"output"`
+			} `json:"response"`
+		}
+		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+			continue
+		}
+		switch ev.Type {
+		case "response.output_text.delta":
+			streamedText.WriteString(ev.Delta)
+		case "response.output_text.annotation.added":
+			if ev.Annotation != nil {
+				addedAnns = append(addedAnns, *ev.Annotation)
+			}
+		case "response.content_part.done":
+			if ev.Part != nil {
+				partAnns = ev.Part.Annotations
+			}
+		case "response.completed":
+			if ev.Response != nil && len(ev.Response.Output) > 0 && len(ev.Response.Output[0].Content) > 0 {
+				completedAnns = ev.Response.Output[0].Content[0].Annotations
+			}
+		}
+	}
+
+	got := streamedText.String()
+	want := "Café 🚀 for a@b.co, email [[REDACTED_EMAIL_ADDRESS]](https://docs.example.com/pii) and [Docs](https://docs.example.com/ok)."
+	if got != want {
+		t.Fatalf("streamed text = %q, want %q\nraw=%s", got, want, string(resp.Body()))
+	}
+	for label, anns := range map[string][]annView{
+		"annotation.added":  addedAnns,
+		"content_part.done": partAnns,
+		"completed":         completedAnns,
+	} {
+		if len(anns) != 1 || anns[0].URL != "https://docs.example.com/ok" {
+			t.Fatalf("%s: expected only non-overlapping ok citation, got %+v", label, anns)
+		}
+		if got[anns[0].StartIndex:anns[0].EndIndex] != okCite {
+			t.Fatalf("%s: slice [%d:%d] = %q, want %q", label, anns[0].StartIndex, anns[0].EndIndex, got[anns[0].StartIndex:anns[0].EndIndex], okCite)
+		}
+	}
 }

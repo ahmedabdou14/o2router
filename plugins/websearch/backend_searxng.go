@@ -2,12 +2,12 @@ package websearch
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"maps"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
 type searxngBackend struct {
@@ -16,19 +16,24 @@ type searxngBackend struct {
 	apiKey  string
 	headers map[string]string
 	client  *http.Client
+	now     func() time.Time
 }
 
-func newSearXNGBackend(name string, pc ProviderConfig, client *http.Client) (Backend, error) {
-	base := strings.TrimRight(strings.TrimSpace(pc.URL), "/")
-	if base == "" {
+func newSearXNGBackend(name string, pc ProviderConfig, client *http.Client, nowFn func() time.Time) (Backend, error) {
+	if strings.TrimSpace(pc.URL) == "" {
 		return nil, errors.New("searxng requires url")
+	}
+	base, err := resolveAndCheckBackendURL(pc.URL, "", pc)
+	if err != nil {
+		return nil, err
 	}
 	return &searxngBackend{
 		name:    name,
-		baseURL: base,
+		baseURL: strings.TrimRight(base, "/"),
 		apiKey:  pc.APIKey,
 		headers: maps.Clone(pc.Headers),
 		client:  client,
+		now:     nowFn,
 	}, nil
 }
 
@@ -61,7 +66,7 @@ func (b *searxngBackend) Search(ctx context.Context, req SearchRequest) (SearchR
 	}
 	applyExtraHeaders(httpReq, b.headers)
 
-	body, err := doSearchHTTP(ctx, b.client, httpReq)
+	body, err := doSearchHTTP(ctx, b.client, httpReq, b.now)
 	if err != nil {
 		return SearchResponse{}, err
 	}
@@ -73,7 +78,7 @@ func (b *searxngBackend) Search(ctx context.Context, req SearchRequest) (SearchR
 			PublishedDate string `json:"publishedDate"`
 		} `json:"results"`
 	}
-	if err := json.Unmarshal(body, &decoded); err != nil {
+	if err := decodeSearchJSON(body, &decoded); err != nil {
 		return SearchResponse{}, err
 	}
 	out := make([]SearchResult, 0, len(decoded.Results))

@@ -334,3 +334,241 @@ func TestLeaveWorkerSkipsPendingOnForcedShutdownAndVetoFallbackOnCancel(t *testi
 		t.Fatal("ResolvePostHookTerminal mutated caller's BifrostError in place")
 	}
 }
+
+func TestLifecycleCharacterizationTable(t *testing.T) {
+	t.Parallel()
+
+	newStreamReq := func() *schemas.BifrostRequest {
+		return &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionStreamRequest,
+			ChatRequest: &schemas.BifrostChatRequest{
+				Provider:  schemas.OpenAI,
+				Model:     "gpt-5",
+				Fallbacks: []schemas.Fallback{{Provider: schemas.Anthropic, Model: "claude-sonnet-4-6"}},
+			},
+		}
+	}
+
+	t.Run("BeginRetry_flushes_pending_advances_seq_and_cleans_maps", func(t *testing.T) {
+		t.Parallel()
+		root := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		root.SetValue(schemas.BifrostContextKeyTraceID, "trace-retry")
+		lc := settle.ResetRequestLifecycle(root, nil)
+		seq1 := lc.BeginAttempt(root, newStreamReq())
+		lc.EnterWorker()
+		lc.RecordKeySelection("k1", "key-one", schemas.OpenAI, "gpt-5", true)
+		lc.BeginLLMCallSpan()
+		tier := schemas.BifrostServiceTier("priority")
+		lc.ObservePricingTier(seq1, &tier, nil, nil)
+		lc.StoreDeferredSpanLocked(seq1, "trace-retry", nil, nil)
+
+		var flushedSeq uint64
+		var flushedSameRetry bool
+		var flushedRoute settle.RetryRoute
+		lc.RegisterBackstop(settle.Backstop{
+			OnFlushPendingAsIntermediate: func(_ *schemas.BifrostContext, prevSeq uint64, sameRetry bool, route settle.RetryRoute) {
+				flushedSeq = prevSeq
+				flushedSameRetry = sameRetry
+				flushedRoute = route
+			},
+		})
+
+		var cleanedTrace string
+		restored := 0
+		websearchctx.SetRetryRestore(root, func() { restored++ })
+		seq2 := lc.BeginRetry(root, func(traceID string) { cleanedTrace = traceID })
+		if seq2 != seq1+1 {
+			t.Fatalf("BeginRetry seq = %d, want %d", seq2, seq1+1)
+		}
+		if restored != 1 {
+			t.Fatalf("BeginRetry restore callback calls = %d, want 1", restored)
+		}
+		if flushedSeq != seq1 || !flushedSameRetry || flushedRoute.Provider != schemas.OpenAI || flushedRoute.Model != "gpt-5" || flushedRoute.KeyName != "key-one" {
+			t.Fatalf("unexpected retry flush: seq=%d same=%v route=%+v", flushedSeq, flushedSameRetry, flushedRoute)
+		}
+		if cleanedTrace != "trace-retry" {
+			t.Fatalf("cleanupMaps trace = %q, want trace-retry", cleanedTrace)
+		}
+		if lc.LatestCapturedAccounting() != nil {
+			t.Fatal("expected latestCaptured cleared on BeginRetry")
+		}
+	})
+
+	t.Run("ClearActiveStreamAndCheckSilentEOF_and_RecordSilentEOFInWorker", func(t *testing.T) {
+		t.Parallel()
+		root := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		lc := settle.ResetRequestLifecycle(root, nil)
+		seq := lc.BeginAttempt(root, newStreamReq())
+		lc.EnterWorker()
+		lc.RecordKeySelection("k1", "key-one", schemas.OpenAI, "gpt-5", true)
+		lc.BeginLLMCallSpan()
+		lc.StoreDeferredSpanLocked(seq, "trace-eof", nil, nil)
+
+		need, inWorker, route := lc.ClearActiveStreamAndCheckSilentEOF("trace-eof", seq, true)
+		if !need || !inWorker || route.Provider != schemas.OpenAI || route.Model != "gpt-5" {
+			t.Fatalf("silent EOF check = (need=%v, inWorker=%v, route=%+v), want (true, true, openai/gpt-5)", need, inWorker, route)
+		}
+
+		snap := settle.AccountingSnapshot{TotalTokens: 42, CostMicroUSD: 123, CostComputed: true}
+		if handedOff := lc.RecordSilentEOFInWorker(seq, snap); !handedOff {
+			t.Fatal("expected RecordSilentEOFInWorker to hand off while inWorker")
+		}
+		var termSnap settle.AccountingSnapshot
+		lc.RegisterBackstop(settle.Backstop{
+			OnTerminal: func(_ *schemas.BifrostContext, _ uint64, s settle.AccountingSnapshot) {
+				termSnap = s
+			},
+		})
+		lc.LeaveWorker(root, nil)
+		if termSnap.TotalTokens != 42 || termSnap.CostMicroUSD != 123 {
+			t.Fatalf("LeaveWorker silent EOF terminal = %+v, want tokens=42 cost=123", termSnap)
+		}
+		if handedOff := lc.RecordSilentEOFInWorker(seq, snap); handedOff {
+			t.Fatal("expected RecordSilentEOFInWorker=false after LeaveWorker")
+		}
+	})
+
+	t.Run("UnaryTerminalReset_preserves_inWorker_and_fallbackDepth", func(t *testing.T) {
+		t.Parallel()
+		root := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		lc := settle.ResetRequestLifecycle(root, nil)
+		unaryReq := &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionRequest,
+			ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-5"},
+		}
+		lc.BeginAttempt(root, unaryReq)
+		lc.EnterWorker()
+		lc.EnterFallbackSpan()
+		okResp := &schemas.BifrostResponse{
+			ChatResponse: &schemas.BifrostChatResponse{
+				Usage: &schemas.BifrostLLMUsage{PromptTokens: 4, CompletionTokens: 2},
+			},
+		}
+		settle.ResolvePostHookTerminal(root, okResp, nil)
+		if lc.IsSettled() {
+			t.Fatal("expected unary terminal reset to clear settled for next turn")
+		}
+		if !lc.EnteredWorker() {
+			t.Fatal("expected unary terminal reset to preserve worker tracking flag")
+		}
+		if !lc.InFallback() {
+			t.Fatal("expected unary terminal reset to preserve fallbackDepth")
+		}
+	})
+
+	t.Run("ResolvePostHookStepB_intermediate_fallback_and_unary_terminal_reset", func(t *testing.T) {
+		t.Parallel()
+		root := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		lc := settle.ResetRequestLifecycle(root, nil)
+		unaryReq := &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionRequest,
+			ChatRequest: &schemas.BifrostChatRequest{
+				Provider:  schemas.OpenAI,
+				Model:     "gpt-5",
+				Fallbacks: []schemas.Fallback{{Provider: schemas.Anthropic, Model: "claude-sonnet-4-6"}},
+			},
+		}
+		lc.BeginAttempt(root, unaryReq)
+		lc.EnterWorker()
+		lc.BeginLLMCallSpan()
+
+		var intermediateCalls, terminalCalls int
+		lc.RegisterBackstop(settle.Backstop{
+			OnIntermediateFailure: func(*schemas.BifrostContext, uint64, settle.AccountingSnapshot) {
+				intermediateCalls++
+			},
+			OnTerminal: func(*schemas.BifrostContext, uint64, settle.AccountingSnapshot) {
+				terminalCalls++
+			},
+		})
+
+		// Retryable primary failure fires OnIntermediateFailure, not OnTerminal.
+		failErr := &schemas.BifrostError{
+			StatusCode: new(503),
+			Error:      &schemas.ErrorField{Message: "overloaded"},
+			ExtraFields: schemas.BifrostErrorExtraFields{
+				RequestType: schemas.ChatCompletionRequest,
+				RoutingInfo: schemas.RoutingInfo{Provider: schemas.OpenAI},
+				BilledUsage: &schemas.BifrostLLMUsage{PromptTokens: 7, CompletionTokens: 0},
+			},
+		}
+		settle.ResolvePostHookTerminal(root, nil, failErr)
+		if intermediateCalls != 1 || terminalCalls != 0 {
+			t.Fatalf("after intermediate failure: intermediate=%d terminal=%d, want 1, 0", intermediateCalls, terminalCalls)
+		}
+
+		// Fallback unary success fires OnTerminal and resets tracker/lifecycle for next turn.
+		root.SetValue(schemas.BifrostContextKeyFallbackIndex, 1)
+		lc.BeginAttempt(root, unaryReq)
+		lc.EnterWorker()
+		lc.BeginLLMCallSpan()
+		websearchctx.ResetTracker(root).MarkExecuted()
+		okResp := &schemas.BifrostResponse{
+			ChatResponse: &schemas.BifrostChatResponse{
+				Usage: &schemas.BifrostLLMUsage{PromptTokens: 10, CompletionTokens: 5},
+				ExtraFields: schemas.BifrostResponseExtraFields{
+					RequestType: schemas.ChatCompletionRequest,
+					RoutingInfo: schemas.RoutingInfo{Provider: schemas.Anthropic},
+				},
+			},
+		}
+		settle.ResolvePostHookTerminal(root, okResp, nil)
+		if terminalCalls != 1 {
+			t.Fatalf("after unary success: terminal=%d, want 1", terminalCalls)
+		}
+		if websearchctx.Executed(root) {
+			t.Fatal("expected unary terminal success to reset websearch execution tracker for next turn")
+		}
+	})
+
+	t.Run("CaptureAccounting_preserves_Responses_ToolUsage_and_BilledUsage_WebSearchCalls", func(t *testing.T) {
+		t.Parallel()
+		root := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+		// Top-level ToolUsage only (Usage.ToolUsage nil): previously dropped by cloneAccountingResponsesResponse.
+		rrResp := &schemas.BifrostResponse{
+			ResponsesResponse: &schemas.BifrostResponsesResponse{
+				Model:     "gpt-5",
+				ToolUsage: &schemas.ToolUsage{WebSearch: &schemas.WebSearchToolUsage{NumRequests: 2}},
+				Usage:     &schemas.ResponsesResponseUsage{InputTokens: 10, OutputTokens: 5},
+			},
+		}
+		snap := settle.CaptureAccounting(root, rrResp, nil)
+		if snap.WebSearchCalls != 2 {
+			t.Fatalf("CaptureAccounting WebSearchCalls = %d, want 2", snap.WebSearchCalls)
+		}
+		if snap.Resp == nil || snap.Resp.ResponsesResponse == nil || snap.Resp.ResponsesResponse.ToolUsage == nil ||
+			snap.Resp.ResponsesResponse.ToolUsage.WebSearch == nil || snap.Resp.ResponsesResponse.ToolUsage.WebSearch.NumRequests != 2 {
+			t.Fatalf("cloned ResponsesResponse dropped ToolUsage: %+v", snap.Resp)
+		}
+
+		// Mirrored fields must deduplicate with max rather than summing.
+		mirrored := &schemas.BifrostResponse{
+			ResponsesResponse: &schemas.BifrostResponsesResponse{
+				ToolUsage: &schemas.ToolUsage{WebSearch: &schemas.WebSearchToolUsage{NumRequests: 3}},
+				Usage: &schemas.ResponsesResponseUsage{
+					ToolUsage:                  &schemas.ToolUsage{WebSearch: &schemas.WebSearchToolUsage{NumRequests: 3}},
+					ServerSideToolUsageDetails: &schemas.ResponsesServerSideToolUsageDetails{WebSearchCalls: 4},
+				},
+			},
+		}
+		if got := settle.CaptureAccounting(root, mirrored, nil).WebSearchCalls; got != 4 {
+			t.Fatalf("mirrored WebSearchCalls = %d, want 4", got)
+		}
+
+		// Failed request with BilledUsage carries WebSearchCalls cleanly.
+		billedErr := &schemas.BifrostError{
+			StatusCode: new(502),
+			ExtraFields: schemas.BifrostErrorExtraFields{
+				BilledUsage: &schemas.BifrostLLMUsage{
+					PromptTokens: 20,
+					ToolUsage:    &schemas.ToolUsage{WebSearch: &schemas.WebSearchToolUsage{NumRequests: 2}},
+				},
+			},
+		}
+		errSnap := settle.CaptureAccounting(root, nil, billedErr)
+		if errSnap.WebSearchCalls != 2 {
+			t.Fatalf("BilledUsage WebSearchCalls = %d, want 2", errSnap.WebSearchCalls)
+		}
+	})
+}

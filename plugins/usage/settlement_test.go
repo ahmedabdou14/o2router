@@ -7,12 +7,14 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
 
+	"github.com/ahmedabdou14/o2router/internal/settle"
 	"github.com/ahmedabdou14/o2router/plugins/usage"
 )
 
@@ -307,6 +309,69 @@ func TestUsagePlugin_EstimatedStreamUsage(t *testing.T) {
 			ev := onlyEvent(t, p, sink)
 			if ev.InputTokens != 9 || ev.OutputTokens != tc.wantOutput || ev.TokenSource != tc.wantSource {
 				t.Fatalf("event = %+v, want input 9, output %d, token_source %q", ev, tc.wantOutput, tc.wantSource)
+			}
+		})
+	}
+}
+
+func TestUsagePlugin_ConcurrentPostHookAndEndRequestsDoubleSettle(t *testing.T) {
+	t.Parallel()
+	for _, withLifecycle := range []bool{false, true} {
+		name := "without_lifecycle"
+		if withLifecycle {
+			name = "with_lifecycle"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			for range 12 {
+				p, sink := newCapturePlugin(t)
+				bc := requestCtx(context.Background())
+				var lc *settle.Lifecycle
+				if withLifecycle {
+					lc = settle.ResetRequestLifecycle(bc, nil)
+				}
+				_, _ = p.HTTPTransportPreHook(bc, &schemas.HTTPRequest{})
+				req := &schemas.BifrostRequest{
+					RequestType: schemas.ChatCompletionRequest,
+					ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4o"},
+				}
+				if lc != nil {
+					lc.BeginAttempt(bc, req)
+					lc.EnterWorker()
+					lc.BeginLLMCallSpan()
+				}
+				_, _, _ = p.PreLLMHook(bc, req)
+
+				resp := &schemas.BifrostResponse{
+					ChatResponse: &schemas.BifrostChatResponse{
+						Usage: &schemas.BifrostLLMUsage{PromptTokens: 13, CompletionTokens: 8},
+						ExtraFields: schemas.BifrostResponseExtraFields{
+							RequestType: schemas.ChatCompletionRequest,
+							RoutingInfo: schemas.RoutingInfo{Provider: schemas.OpenAI},
+						},
+					},
+				}
+
+				start := make(chan struct{})
+				var wg sync.WaitGroup
+				wg.Go(func() {
+					<-start
+					_, _, _ = p.PostLLMHook(bc, resp, nil)
+					if lc != nil {
+						lc.LeaveWorker(bc, nil)
+					}
+				})
+				wg.Go(func() {
+					<-start
+					_, _ = p.EndRequests(context.Background())
+				})
+				close(start)
+				wg.Wait()
+
+				ev := onlyEvent(t, p, sink)
+				if ev.Outcome == usage.OutcomeSuccess && (ev.InputTokens != 13 || ev.OutputTokens != 8) {
+					t.Fatalf("success event tokens = (%d, %d), want (13, 8)", ev.InputTokens, ev.OutputTokens)
+				}
 			}
 		})
 	}

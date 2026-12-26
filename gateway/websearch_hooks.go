@@ -200,7 +200,11 @@ func (p *webSearchPostBuiltinPlugin) PreLLMHook(
 	req *schemas.BifrostRequest,
 ) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
 	if p.ws != nil && p.ws.host != nil {
-		if sc := p.ws.host.VerifyPostBuiltin(ctx, req); sc != nil {
+		outReq, sc := p.ws.host.VerifyPostBuiltin(ctx, req)
+		if outReq != nil {
+			req = outReq
+		}
+		if sc != nil {
 			return req, sc, nil
 		}
 	}

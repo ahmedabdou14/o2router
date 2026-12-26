@@ -3,12 +3,15 @@ package limits_test
 import (
 	"context"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
 
+	"github.com/ahmedabdou14/o2router/internal/settle"
 	"github.com/ahmedabdou14/o2router/plugins/limits"
 )
 
@@ -209,5 +212,139 @@ func TestPlugin_SettledCostCountsOnlyRecordedCharges(t *testing.T) {
 	}
 	if got := p.Status()["cost_micro_usd_settled_total"]; got != int64(0) {
 		t.Fatalf("cost_micro_usd_settled_total = %v, want 0 for a dropped charge", got)
+	}
+}
+
+type countingStore struct {
+	limits.Store
+	finishes atomic.Int32
+	tokens   atomic.Int64
+	cost     atomic.Int64
+}
+
+func (s *countingStore) Finish(ctx context.Context, tenant, id string, scopes []limits.ScopeLimit, tokens int, cost int64, held limits.Held) ([]limits.BudgetAlert, bool) {
+	s.finishes.Add(1)
+	s.tokens.Add(int64(tokens))
+	s.cost.Add(cost)
+	return s.Store.Finish(ctx, tenant, id, scopes, tokens, cost, held)
+}
+
+func TestPlugin_ConcurrentPostHookAndEndRequestsDoubleSettle(t *testing.T) {
+	t.Parallel()
+	for _, withLifecycle := range []bool{false, true} {
+		name := "without_lifecycle"
+		if withLifecycle {
+			name = "with_lifecycle"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			for range 12 {
+				cs := &countingStore{Store: limits.NewMemoryStore(time.Minute, 30*time.Second)}
+				p := limits.NewWithStore(limits.Config{
+					Enabled: true,
+					Rules: []limits.ScopeRule{{
+						Scope:       "vk",
+						MaxInFlight: 1,
+						Budgets:     []limits.BudgetRule{{Window: "24h", LimitUSD: 10}},
+					}},
+				}, "memory", cs, nil, discard)
+
+				bc, hreq := budgetCtx("vk-race", 0.25)
+				var lc *settle.Lifecycle
+				if withLifecycle {
+					lc = settle.ResetRequestLifecycle(bc, nil)
+				}
+				_, _ = p.HTTPTransportPreHook(bc, hreq)
+				req := chatReq
+				if lc != nil {
+					lc.BeginAttempt(bc, req)
+					lc.EnterWorker()
+					lc.BeginLLMCallSpan()
+				}
+				_, sc, err := p.PreLLMHook(bc, req)
+				if err != nil || sc != nil {
+					t.Fatalf("PreLLMHook failed: sc=%+v err=%v", sc, err)
+				}
+
+				resp := chatResp(11, 7)
+
+				start := make(chan struct{})
+				var wg sync.WaitGroup
+				wg.Go(func() {
+					<-start
+					_, _, _ = p.PostLLMHook(bc, resp, nil)
+					if lc != nil {
+						lc.LeaveWorker(bc, nil)
+					}
+				})
+				wg.Go(func() {
+					<-start
+					_, _ = p.EndRequests(context.Background())
+				})
+				close(start)
+				wg.Wait()
+
+				if got := cs.finishes.Load(); got != 1 {
+					t.Fatalf("Finish count = %d, want 1", got)
+				}
+				if got := p.Status()["in_flight"]; got != int64(0) {
+					t.Fatalf("in_flight = %v, want 0", got)
+				}
+				_ = p.Cleanup()
+			}
+
+			// Verify subsequent admission succeeds cleanly after concurrent PostLLMHook + HTTPTransportPostHook.
+			cs := &countingStore{Store: limits.NewMemoryStore(time.Minute, 30*time.Second)}
+			p := limits.NewWithStore(limits.Config{
+				Enabled: true,
+				Rules: []limits.ScopeRule{{
+					Scope:       "vk",
+					MaxInFlight: 1,
+					Budgets:     []limits.BudgetRule{{Window: "24h", LimitUSD: 10}},
+				}},
+			}, "memory", cs, nil, discard)
+			t.Cleanup(func() { _ = p.Cleanup() })
+
+			bc, hreq := budgetCtx("vk-reuse", 0.25)
+			var lc *settle.Lifecycle
+			if withLifecycle {
+				lc = settle.ResetRequestLifecycle(bc, nil)
+			}
+			_, _ = p.HTTPTransportPreHook(bc, hreq)
+			req := chatReq
+			if lc != nil {
+				lc.BeginAttempt(bc, req)
+				lc.EnterWorker()
+			}
+			_, sc, _ := p.PreLLMHook(bc, req)
+			if sc != nil {
+				t.Fatalf("first PreLLMHook short-circuited: %+v", sc)
+			}
+			resp := chatResp(6, 4)
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				<-start
+				_, _, _ = p.PostLLMHook(bc, resp, nil)
+				if lc != nil {
+					lc.LeaveWorker(bc, nil)
+				}
+			})
+			wg.Go(func() {
+				<-start
+				_ = p.HTTPTransportPostHook(bc, hreq, &schemas.HTTPResponse{StatusCode: 200})
+			})
+			close(start)
+			wg.Wait()
+
+			if got := cs.finishes.Load(); got != 1 {
+				t.Fatalf("Finish count = %d, want 1", got)
+			}
+			bc2, hreq2 := budgetCtx("vk-reuse", 0.25)
+			_, _ = p.HTTPTransportPreHook(bc2, hreq2)
+			if _, sc2, _ := p.PreLLMHook(bc2, chatReq); sc2 != nil {
+				t.Fatalf("subsequent admission blocked after settlement: %+v", sc2)
+			}
+		})
 	}
 }

@@ -4,6 +4,8 @@ import (
 	"math"
 
 	"github.com/maximhq/bifrost/core/schemas"
+
+	"github.com/ahmedabdou14/o2router/internal/settle"
 )
 
 func (e *Event) servedRoute(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, failure *schemas.BifrostError) {
@@ -47,10 +49,21 @@ func (e *Event) tokenizerModel() string {
 	return e.Model
 }
 
-func (e *Event) recordResponseUnits(r *schemas.BifrostResponse, failure *schemas.BifrostError) {
-	if r == nil || failure != nil {
-		return
+func (e *Event) recordResponseUnits(r *schemas.BifrostResponse, failure *schemas.BifrostError, snapWebSearchCalls int) {
+	if r != nil && failure == nil {
+		e.recordTypedResponseUnits(r)
 	}
+	if n := snapWebSearchCalls; n > 0 {
+		e.WebSearchCalls += n
+	} else if n := settle.WebSearchCalls(r, failure); n > 0 {
+		e.WebSearchCalls += n
+	}
+	if failure == nil && e.Outcome == OutcomeUnknown && e.hasResponseUnits() {
+		e.Outcome = OutcomeSuccess
+	}
+}
+
+func (e *Event) recordTypedResponseUnits(r *schemas.BifrostResponse) {
 	switch {
 	case r.CountTokensResponse != nil:
 		// This is the size of the input inspected, not billable inference.
@@ -70,58 +83,10 @@ func (e *Event) recordResponseUnits(r *schemas.BifrostResponse, failure *schemas
 		u := r.ImageGenerationStreamResponse.Usage
 		e.InputTokens, e.OutputTokens = max(u.InputTokens, 0), max(u.OutputTokens, 0)
 	}
-	if n := responseNativeWebSearchCalls(r); n > 0 {
-		e.WebSearchCalls += n
-	}
-	if e.Outcome == OutcomeUnknown && e.hasResponseUnits() {
-		e.Outcome = OutcomeSuccess
-	}
 }
 
 func (e *Event) hasResponseUnits() bool {
 	return e.ImageCount > 0 || e.AudioSeconds > 0 || e.Characters > 0 || e.WebSearchCalls > 0 || e.HasTokens()
-}
-
-func responseNativeWebSearchCalls(r *schemas.BifrostResponse) int {
-	if r == nil {
-		return 0
-	}
-	switch {
-	case r.ChatResponse != nil:
-		return llmUsageWebSearchCalls(r.ChatResponse.Usage)
-	case r.ResponsesResponse != nil:
-		return responsesWebSearchCalls(r.ResponsesResponse)
-	case r.ResponsesStreamResponse != nil:
-		return responsesWebSearchCalls(r.ResponsesStreamResponse.Response)
-	default:
-		return 0
-	}
-}
-
-func llmUsageWebSearchCalls(u *schemas.BifrostLLMUsage) int {
-	if u == nil || u.ToolUsage == nil || u.ToolUsage.WebSearch == nil {
-		return 0
-	}
-	return max(u.ToolUsage.WebSearch.NumRequests, 0)
-}
-
-func responsesWebSearchCalls(rr *schemas.BifrostResponsesResponse) int {
-	if rr == nil {
-		return 0
-	}
-	n := 0
-	if rr.ToolUsage != nil && rr.ToolUsage.WebSearch != nil {
-		n = max(n, rr.ToolUsage.WebSearch.NumRequests)
-	}
-	if rr.Usage != nil {
-		if rr.Usage.ToolUsage != nil && rr.Usage.ToolUsage.WebSearch != nil {
-			n = max(n, rr.Usage.ToolUsage.WebSearch.NumRequests)
-		}
-		if rr.Usage.ServerSideToolUsageDetails != nil {
-			n = max(n, rr.Usage.ServerSideToolUsageDetails.WebSearchCalls)
-		}
-	}
-	return n
 }
 
 func (e *Event) speechUnits(u *schemas.SpeechUsage) {

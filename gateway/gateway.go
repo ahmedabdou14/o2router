@@ -38,6 +38,7 @@ import (
 	"github.com/ahmedabdou14/o2router/edge"
 	"github.com/ahmedabdou14/o2router/internal/compactapi"
 	"github.com/ahmedabdou14/o2router/internal/egress"
+	"github.com/ahmedabdou14/o2router/internal/settle"
 	"github.com/ahmedabdou14/o2router/internal/version"
 	"github.com/ahmedabdou14/o2router/plugin"
 )
@@ -327,6 +328,12 @@ func newGateway(o options) (*Gateway, error) {
 		policy:     policy,
 		clusterCfg: o.clusterCfg.WithDefaults(),
 	}
+	g.status.Register("settlement", func() any {
+		return map[string]any{
+			"accounting_panics_total": settle.AccountingPanics(),
+			"forced_abandons_total":   settle.ForcedAbandons(),
+		}
+	})
 	if policy != nil {
 		g.status.Register("policy", func() any { return policy.active.Current().Metadata })
 		for name, status := range policy.statuses {

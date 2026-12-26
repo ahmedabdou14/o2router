@@ -2,7 +2,6 @@ package websearch
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"maps"
 	"net/http"
@@ -21,13 +20,16 @@ type exaBackend struct {
 	now     func() time.Time
 }
 
-func newExaBackend(name string, pc ProviderConfig, client *http.Client) (Backend, error) {
+func newExaBackend(name string, pc ProviderConfig, client *http.Client, nowFn func() time.Time) (Backend, error) {
 	if strings.TrimSpace(pc.APIKey) == "" {
 		return nil, errors.New("exa requires api_key")
 	}
-	base := strings.TrimSpace(pc.URL)
-	if base == "" {
-		base = defaultExaURL
+	base, err := resolveAndCheckBackendURL(pc.URL, defaultExaURL, pc)
+	if err != nil {
+		return nil, err
+	}
+	if nowFn == nil {
+		nowFn = time.Now
 	}
 	return &exaBackend{
 		name:    name,
@@ -35,7 +37,7 @@ func newExaBackend(name string, pc ProviderConfig, client *http.Client) (Backend
 		apiKey:  pc.APIKey,
 		headers: maps.Clone(pc.Headers),
 		client:  client,
-		now:     time.Now,
+		now:     nowFn,
 	}, nil
 }
 
@@ -77,7 +79,7 @@ func (b *exaBackend) Search(ctx context.Context, req SearchRequest) (SearchRespo
 	if err != nil {
 		return SearchResponse{}, err
 	}
-	body, err := doSearchHTTP(ctx, b.client, httpReq)
+	body, err := doSearchHTTP(ctx, b.client, httpReq, b.now)
 	if err != nil {
 		return SearchResponse{}, err
 	}
@@ -90,7 +92,7 @@ func (b *exaBackend) Search(ctx context.Context, req SearchRequest) (SearchRespo
 			PublishedDate string   `json:"publishedDate"`
 		} `json:"results"`
 	}
-	if err := json.Unmarshal(body, &decoded); err != nil {
+	if err := decodeSearchJSON(body, &decoded); err != nil {
 		return SearchResponse{}, err
 	}
 	out := make([]SearchResult, 0, len(decoded.Results))

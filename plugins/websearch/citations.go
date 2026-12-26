@@ -3,18 +3,28 @@ package websearch
 import (
 	"cmp"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/maximhq/bifrost/core/schemas"
-	"golang.org/x/net/idna"
 )
 
 const (
 	annotationTypeURLCitation = "url_citation"
 	maxStreamCitationBytes    = 256 << 10
+	maxCitationScanBytes      = maxStreamCitationBytes
+)
+
+// citationScanRe scans text once in linear RE2 time, leftmost-first:
+//   - escaped punctuation (`\[`, `\!`, etc.)
+//   - inline Markdown links/images with angle-bracket or balanced-paren destinations
+//   - bare http(s) URLs outside handled Markdown link/image spans
+var citationScanRe = regexp.MustCompile(
+	`\\[^\w\s]|` +
+		`(!?)\[(?:\\[^\r\n]|[^\[\]\\\r\n]|\[(?:\\[^\r\n]|[^\[\]\\\r\n])*\])+\]\([ \t]*(?:<((?i:https?)://[^<>\r\n]*)>|((?i:https?)://(?:[^\s()<>]|\((?:[^\s()<>]|\([^\s()<>]*\))*\))+))(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^()\r\n]*\)))?[ \t]*\)|` +
+		`((?i:https?)://[^\s<>"'\[\]{}\\` + "`" + `]+)`,
 )
 
 type executedSearchCall struct {
@@ -32,41 +42,13 @@ type groundedCitation struct {
 	text       string
 }
 
-type byteSpan struct {
-	start int
-	end   int
-}
-
 func canonicalCitationURL(raw string) string {
-	cleaned := strings.TrimSpace(stripControlAndBidi(raw))
-	if cleaned == "" {
-		return ""
-	}
-	u, err := url.Parse(cleaned)
-	if err != nil {
-		return ""
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return ""
-	}
-	host := u.Hostname()
-	if host == "" {
-		return ""
-	}
-	asciiHost, err := idna.Lookup.ToASCII(strings.TrimSuffix(strings.ToLower(host), "."))
-	if err != nil || asciiHost == "" {
+	u, asciiHost, ok := parseNormalizedHTTPURL(raw)
+	if !ok {
 		return ""
 	}
 	port := u.Port()
-	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
-		port = ""
-	}
-	u.Scheme = scheme
-	u.User = nil
-	if port != "" {
-		u.Host = asciiHost + ":" + port
-	} else {
+	if (u.Scheme == "http" && port == "80") || (u.Scheme == "https" && port == "443") {
 		u.Host = asciiHost
 	}
 	u.Fragment = ""
@@ -95,202 +77,110 @@ func lookupCatalogURL(raw string, catalog map[string]SearchResult) (SearchResult
 	return SearchResult{}, false
 }
 
-// extractGroundedCitations finds inline markdown links and bare URLs in text
+func capCitationScanText(text string) string {
+	if len(text) <= maxCitationScanBytes {
+		return text
+	}
+	cut := truncateUTF8(text, maxCitationScanBytes)
+	if idx := strings.LastIndexAny(cut, " \t\r\n"); idx > 0 {
+		return cut[:idx]
+	}
+	return cut
+}
+
+// extractGroundedCitations finds inline Markdown links and bare URLs in text
 // whose targets match the attempt's sanitized gateway search catalog.
 // Offsets are UTF-8 byte indices, matching Bifrost's Anthropic and Gemini adapters.
 func extractGroundedCitations(text string, catalog map[string]SearchResult) []groundedCitation {
-	if text == "" || len(catalog) == 0 {
+	if text == "" || len(catalog) == 0 || !strings.Contains(text, "://") {
 		return nil
 	}
-	var out []groundedCitation
-	var covered []byteSpan
+	scan := capCitationScanText(text)
+	locs := citationScanRe.FindAllStringIndex(scan, -1)
+	if len(locs) == 0 {
+		return nil
+	}
 
-	// Pass 1: inline markdown links [label](url) or [label](url "title").
-	// Markdown images ![alt](url) are marked covered so Pass 2 does not cite their URL.
-	for i := 0; i < len(text); {
-		if text[i] != '[' {
-			i++
+	var out []groundedCitation
+	for _, loc := range locs {
+		span := scan[loc[0]:loc[1]]
+		if len(span) == 0 {
 			continue
 		}
-		matchEnd, rawURL, ok := parseMarkdownLinkAt(text, i)
-		if !ok {
-			i++
+		switch span[0] {
+		case '\\', '!':
+			// Escaped punctuation or Markdown image: consume span without citing.
 			continue
-		}
-		covered = append(covered, byteSpan{start: i, end: matchEnd})
-		if i == 0 || text[i-1] != '!' {
+		case '[':
+			m := citationScanRe.FindStringSubmatchIndex(span)
+			if len(m) < 8 {
+				continue
+			}
+			var rawURL string
+			switch {
+			case m[4] >= 0:
+				rawURL = span[m[4]:m[5]]
+			case m[6] >= 0:
+				rawURL = span[m[6]:m[7]]
+			default:
+				continue
+			}
 			if res, matched := lookupCatalogURL(rawURL, catalog); matched {
 				out = append(out, groundedCitation{
-					startIndex: i,
-					endIndex:   matchEnd,
+					startIndex: loc[0],
+					endIndex:   loc[1],
 					url:        res.URL,
 					title:      citationTitle(res),
-					text:       text[i:matchEnd],
+					text:       span,
 				})
 			}
-		}
-		i = matchEnd
-	}
-
-	// Pass 2: bare http:// or https:// URLs outside markdown link spans.
-	scanBareURLs(text, covered, catalog, &out)
-	return dedupeGroundedCitations(out)
-}
-
-func parseMarkdownLinkAt(s string, start int) (end int, rawURL string, ok bool) {
-	closeBracket := findClosingBracket(s, start+1)
-	if closeBracket < 0 || closeBracket+1 >= len(s) || s[closeBracket+1] != '(' {
-		return 0, "", false
-	}
-	closeParen := findClosingParen(s, closeBracket+2)
-	if closeParen < 0 {
-		return 0, "", false
-	}
-	dest := strings.TrimSpace(s[closeBracket+2 : closeParen])
-	if dest == "" {
-		return 0, "", false
-	}
-	if strings.HasPrefix(dest, "<") {
-		if gt := strings.IndexByte(dest, '>'); gt > 1 {
-			dest = dest[1:gt]
-		} else {
-			return 0, "", false
-		}
-	} else if sp := strings.IndexAny(dest, " \t"); sp > 0 {
-		dest = dest[:sp]
-	}
-	if !hasHTTPSchemePrefix(dest) {
-		return 0, "", false
-	}
-	return closeParen + 1, dest, true
-}
-
-func findClosingBracket(s string, from int) int {
-	for i := from; i < len(s); i++ {
-		switch s[i] {
-		case '\\':
-			i++
-		case '\n', '\r', '[':
-			return -1
-		case ']':
-			if i == from {
-				return -1
+		default:
+			raw := trimBareURLTail(span)
+			if raw == "" {
+				continue
 			}
-			return i
-		}
-	}
-	return -1
-}
-
-func findClosingParen(s string, from int) int {
-	depth := 0
-	for i := from; i < len(s); i++ {
-		switch s[i] {
-		case '\n', '\r':
-			return -1
-		case '(':
-			depth++
-		case ')':
-			if depth == 0 {
-				return i
-			}
-			depth--
-		}
-	}
-	return -1
-}
-
-func scanBareURLs(text string, covered []byteSpan, catalog map[string]SearchResult, out *[]groundedCitation) {
-	pos := 0
-	for _, span := range covered {
-		if span.start > pos {
-			scanBareURLSegment(text, pos, span.start, catalog, out)
-		}
-		if span.end > pos {
-			pos = span.end
-		}
-	}
-	if pos < len(text) {
-		scanBareURLSegment(text, pos, len(text), catalog, out)
-	}
-}
-
-func scanBareURLSegment(text string, segStart, segEnd int, catalog map[string]SearchResult, out *[]groundedCitation) {
-	seg := text[segStart:segEnd]
-	for i := 0; i < len(seg); {
-		rel := nextHTTPIndex(seg[i:])
-		if rel < 0 {
-			return
-		}
-		urlStart := i + rel
-		urlEnd := scanURLTokenEnd(seg, urlStart)
-		raw := trimBareURLTail(seg[urlStart:urlEnd])
-		if raw != "" {
 			if res, matched := lookupCatalogURL(raw, catalog); matched {
-				absStart := segStart + urlStart
-				absEnd := absStart + len(raw)
-				*out = append(*out, groundedCitation{
-					startIndex: absStart,
+				absEnd := loc[0] + len(raw)
+				out = append(out, groundedCitation{
+					startIndex: loc[0],
 					endIndex:   absEnd,
 					url:        res.URL,
 					title:      citationTitle(res),
-					text:       text[absStart:absEnd],
+					text:       scan[loc[0]:absEnd],
 				})
 			}
 		}
-		i = max(urlEnd, urlStart+1)
 	}
-}
-
-func nextHTTPIndex(s string) int {
-	iHTTPS := strings.Index(s, "https://")
-	iHTTP := strings.Index(s, "http://")
-	switch {
-	case iHTTPS < 0:
-		return iHTTP
-	case iHTTP < 0:
-		return iHTTPS
-	default:
-		return min(iHTTPS, iHTTP)
-	}
-}
-
-func scanURLTokenEnd(s string, start int) int {
-	i := start
-	for i < len(s) {
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if r <= 0x20 || strings.ContainsRune(`<>\"'[]{}`+"`", r) {
-			break
-		}
-		i += size
-	}
-	return i
+	return dedupeGroundedCitations(out)
 }
 
 func trimBareURLTail(raw string) string {
-	for len(raw) > 0 {
-		last := raw[len(raw)-1]
-		switch last {
-		case '.', ',', ';', ':', '!', '?':
-			raw = raw[:len(raw)-1]
+	opens, closes := 0, 0
+	for i := range len(raw) {
+		switch raw[i] {
+		case '(':
+			opens++
 		case ')':
-			if strings.Count(raw, "(") < strings.Count(raw, ")") {
-				raw = raw[:len(raw)-1]
-			} else {
-				return raw
-			}
-		default:
-			return raw
+			closes++
 		}
 	}
-	return raw
-}
-
-func hasHTTPSchemePrefix(s string) bool {
-	if len(s) < 7 {
-		return false
+	end := len(raw)
+	for end > 0 {
+		switch raw[end-1] {
+		case '.', ',', ';', ':', '!', '?':
+			end--
+		case ')':
+			if closes > opens {
+				closes--
+				end--
+			} else {
+				return raw[:end]
+			}
+		default:
+			return raw[:end]
+		}
 	}
-	return strings.EqualFold(s[:7], "http://") || (len(s) >= 8 && strings.EqualFold(s[:8], "https://"))
+	return ""
 }
 
 func citationTitle(res SearchResult) string {
@@ -338,25 +228,42 @@ func applyGatewayCitations(resp *schemas.BifrostResponse, d *attemptDecision, is
 	if resp == nil || d == nil {
 		return resp
 	}
-	calls, catalog := d.snapshotSearchExecution()
-	if len(calls) == 0 {
-		return resp
-	}
 	switch {
 	case resp.ChatResponse != nil && isStream:
-		return applyChatStreamCitations(resp, d, catalog, isFinal)
+		return applyChatStreamCitations(resp, d, isFinal)
 	case resp.ChatResponse != nil:
-		return applyChatUnaryCitations(resp, catalog)
+		calls, catalog := d.snapshotSearchExecution()
+		if !d.useNative {
+			resp = filterResponseCitations(resp, catalogURLPredicate(catalog))
+		}
+		if len(calls) == 0 {
+			return resp
+		}
+		return applyChatUnaryCitations(resp, d, catalog)
 	case resp.ResponsesResponse != nil:
-		return applyResponsesUnaryCitations(resp, calls, catalog, d.clientOpts)
+		calls, catalog := d.snapshotSearchExecution()
+		if !d.useNative {
+			resp = filterResponseCitations(resp, catalogURLPredicate(catalog))
+		}
+		if len(calls) == 0 {
+			return resp
+		}
+		return applyResponsesUnaryCitations(resp, d, calls, catalog)
 	case resp.ResponsesStreamResponse != nil:
-		return applyResponsesStreamCitations(resp, calls, catalog, d.clientOpts)
+		return applyResponsesStreamCitations(resp, d)
 	default:
 		return resp
 	}
 }
 
-func applyChatUnaryCitations(resp *schemas.BifrostResponse, catalog map[string]SearchResult) *schemas.BifrostResponse {
+func catalogURLPredicate(catalog map[string]SearchResult) func(string) bool {
+	return func(raw string) bool {
+		_, ok := lookupCatalogURL(raw, catalog)
+		return ok
+	}
+}
+
+func applyChatUnaryCitations(resp *schemas.BifrostResponse, d *attemptDecision, catalog map[string]SearchResult) *schemas.BifrostResponse {
 	cr := resp.ChatResponse
 	if cr == nil || len(cr.Choices) == 0 {
 		return resp
@@ -368,7 +275,7 @@ func applyChatUnaryCitations(resp *schemas.BifrostResponse, catalog map[string]S
 			continue
 		}
 		text := chatMessagePlainText(ch.Message)
-		cites := extractGroundedCitations(text, catalog)
+		cites := d.extractGroundedCitationsCached(text, catalog)
 		if len(cites) == 0 {
 			continue
 		}
@@ -397,11 +304,55 @@ func applyChatUnaryCitations(resp *schemas.BifrostResponse, catalog map[string]S
 	return &out
 }
 
-func applyChatStreamCitations(resp *schemas.BifrostResponse, d *attemptDecision, catalog map[string]SearchResult, isFinal bool) *schemas.BifrostResponse {
+func chatStreamChunkNeedsCatalog(cr *schemas.BifrostChatResponse, isFinal bool) (hasTerminal, hasPreExisting bool) {
+	if len(cr.SearchResults) > 0 || len(cr.Citations) > 0 {
+		hasPreExisting = true
+	}
+	for i := range cr.Choices {
+		ch := cr.Choices[i]
+		if ch.ChatStreamResponseChoice == nil {
+			continue
+		}
+		if ch.Delta != nil && len(ch.Delta.Annotations) > 0 {
+			hasPreExisting = true
+		}
+		if isTerminalChatStreamChoice(ch.FinishReason, isFinal) {
+			hasTerminal = true
+		}
+	}
+	return hasTerminal, hasPreExisting
+}
+
+func collectChatStreamText(cr *schemas.BifrostChatResponse, d *attemptDecision) {
+	for i := range cr.Choices {
+		ch := cr.Choices[i]
+		if ch.ChatStreamResponseChoice != nil && ch.Delta != nil && ch.Delta.Content != nil && *ch.Delta.Content != "" {
+			d.appendStreamText(ch.Index, *ch.Delta.Content)
+		}
+	}
+}
+
+func applyChatStreamCitations(resp *schemas.BifrostResponse, d *attemptDecision, isFinal bool) *schemas.BifrostResponse {
 	cr := resp.ChatResponse
-	if cr == nil || len(cr.Choices) == 0 {
+	if cr == nil {
 		return resp
 	}
+	collectChatStreamText(cr, d)
+
+	hasTerminal, hasPreExisting := chatStreamChunkNeedsCatalog(cr, isFinal)
+	if !hasTerminal && !hasPreExisting {
+		return resp
+	}
+
+	calls, catalog := d.snapshotSearchExecution()
+	if !d.useNative && hasPreExisting {
+		resp = filterResponseCitations(resp, catalogURLPredicate(catalog))
+		cr = resp.ChatResponse
+	}
+	if !hasTerminal || len(calls) == 0 || len(cr.Choices) == 0 {
+		return resp
+	}
+
 	var clonedChoices []schemas.BifrostResponseChoice
 	for i := range cr.Choices {
 		next, changed := applyChatStreamChoiceCitations(cr.Choices[i], d, catalog, isFinal)
@@ -430,20 +381,14 @@ func applyChatStreamChoiceCitations(
 	catalog map[string]SearchResult,
 	isFinal bool,
 ) (schemas.BifrostResponseChoice, bool) {
-	if ch.ChatStreamResponseChoice == nil {
-		return ch, false
-	}
-	if ch.Delta != nil && ch.Delta.Content != nil && *ch.Delta.Content != "" {
-		d.appendStreamText(ch.Index, *ch.Delta.Content)
-	}
-	if !isTerminalChatStreamChoice(ch.FinishReason, isFinal) {
+	if ch.ChatStreamResponseChoice == nil || !isTerminalChatStreamChoice(ch.FinishReason, isFinal) {
 		return ch, false
 	}
 	fullText := d.streamTextFor(ch.Index)
 	if fullText == "" || !d.markStreamChoiceEmitted(ch.Index) {
 		return ch, false
 	}
-	cites := extractGroundedCitations(fullText, catalog)
+	cites := d.extractGroundedCitationsCached(fullText, catalog)
 	if len(cites) == 0 {
 		return ch, false
 	}
@@ -520,11 +465,11 @@ func appendChatAnnotations(existing []schemas.ChatAssistantMessageAnnotation, ci
 
 func applyResponsesUnaryCitations(
 	resp *schemas.BifrostResponse,
+	d *attemptDecision,
 	calls []executedSearchCall,
 	catalog map[string]SearchResult,
-	opts clientSearchOptions,
 ) *schemas.BifrostResponse {
-	rr, changed := enrichResponsesObject(resp.ResponsesResponse, calls, catalog, opts)
+	rr, changed := enrichResponsesObject(resp.ResponsesResponse, d, calls, catalog)
 	if !changed {
 		return resp
 	}
@@ -533,14 +478,34 @@ func applyResponsesUnaryCitations(
 	return &out
 }
 
-func applyResponsesStreamCitations(
-	resp *schemas.BifrostResponse,
-	calls []executedSearchCall,
-	catalog map[string]SearchResult,
-	opts clientSearchOptions,
-) *schemas.BifrostResponse {
-	ev := resp.ResponsesStreamResponse
+func responsesStreamEventNeedsCatalog(ev *schemas.BifrostResponsesStreamResponse) bool {
 	if ev == nil {
+		return false
+	}
+	if ev.Annotation != nil || len(ev.SearchResults) > 0 || len(ev.Citations) > 0 {
+		return true
+	}
+	switch ev.Type {
+	case schemas.ResponsesStreamResponseTypeContentPartDone,
+		schemas.ResponsesStreamResponseTypeOutputItemDone,
+		schemas.ResponsesStreamResponseTypeCompleted:
+		return true
+	default:
+		return ev.Part != nil || ev.Item != nil || ev.Response != nil
+	}
+}
+
+func applyResponsesStreamCitations(resp *schemas.BifrostResponse, d *attemptDecision) *schemas.BifrostResponse {
+	ev := resp.ResponsesStreamResponse
+	if !responsesStreamEventNeedsCatalog(ev) {
+		return resp
+	}
+	calls, catalog := d.snapshotSearchExecution()
+	if !d.useNative {
+		resp = filterResponseCitations(resp, catalogURLPredicate(catalog))
+		ev = resp.ResponsesStreamResponse
+	}
+	if len(calls) == 0 || ev == nil {
 		return resp
 	}
 	switch ev.Type {
@@ -548,7 +513,7 @@ func applyResponsesStreamCitations(
 		if ev.Part == nil {
 			return resp
 		}
-		partCopy, changed := enrichResponsesContentBlock(*ev.Part, catalog, opts.wire)
+		partCopy, changed := enrichResponsesContentBlock(*ev.Part, d, catalog)
 		if !changed {
 			return resp
 		}
@@ -562,7 +527,7 @@ func applyResponsesStreamCitations(
 		if ev.Item == nil {
 			return resp
 		}
-		itemCopy, changed := enrichResponsesMessage(*ev.Item, catalog, opts.wire)
+		itemCopy, changed := enrichResponsesMessage(*ev.Item, d, catalog)
 		if !changed {
 			return resp
 		}
@@ -576,7 +541,7 @@ func applyResponsesStreamCitations(
 		if ev.Response == nil {
 			return resp
 		}
-		rr, changed := enrichResponsesObject(ev.Response, calls, catalog, opts)
+		rr, changed := enrichResponsesObject(ev.Response, d, calls, catalog)
 		if !changed {
 			return resp
 		}
@@ -593,9 +558,9 @@ func applyResponsesStreamCitations(
 
 func enrichResponsesObject(
 	rr *schemas.BifrostResponsesResponse,
+	d *attemptDecision,
 	calls []executedSearchCall,
 	catalog map[string]SearchResult,
-	opts clientSearchOptions,
 ) (*schemas.BifrostResponsesResponse, bool) {
 	if rr == nil {
 		return nil, false
@@ -607,11 +572,11 @@ func enrichResponsesObject(
 		}
 	}
 
-	wsItems := buildWebSearchCallItems(calls, opts.includeSources, existingIDs)
+	wsItems := buildWebSearchCallItems(calls, d.clientOpts.includeSources, existingIDs)
 	output := slices.Clone(rr.Output)
 	changed := len(wsItems) > 0
 	for i := range output {
-		enriched, itemChanged := enrichResponsesMessage(output[i], catalog, opts.wire)
+		enriched, itemChanged := enrichResponsesMessage(output[i], d, catalog)
 		if itemChanged {
 			output[i] = enriched
 			changed = true
@@ -695,13 +660,13 @@ func syntheticWebSearchCallID(raw string, idx int) string {
 	return b.String()
 }
 
-func enrichResponsesMessage(msg schemas.ResponsesMessage, catalog map[string]SearchResult, wire wireProtocol) (schemas.ResponsesMessage, bool) {
+func enrichResponsesMessage(msg schemas.ResponsesMessage, d *attemptDecision, catalog map[string]SearchResult) (schemas.ResponsesMessage, bool) {
 	if msg.Content == nil || len(msg.Content.ContentBlocks) == 0 {
 		return msg, false
 	}
 	var blocks []schemas.ResponsesMessageContentBlock
 	for i := range msg.Content.ContentBlocks {
-		b, changed := enrichResponsesContentBlock(msg.Content.ContentBlocks[i], catalog, wire)
+		b, changed := enrichResponsesContentBlock(msg.Content.ContentBlocks[i], d, catalog)
 		if !changed {
 			continue
 		}
@@ -721,8 +686,8 @@ func enrichResponsesMessage(msg schemas.ResponsesMessage, catalog map[string]Sea
 
 func enrichResponsesContentBlock(
 	block schemas.ResponsesMessageContentBlock,
+	d *attemptDecision,
 	catalog map[string]SearchResult,
-	wire wireProtocol,
 ) (schemas.ResponsesMessageContentBlock, bool) {
 	if block.Text == nil || *block.Text == "" {
 		return block, false
@@ -730,7 +695,7 @@ func enrichResponsesContentBlock(
 	if block.Type != "" && block.Type != schemas.ResponsesOutputMessageContentTypeText {
 		return block, false
 	}
-	cites := extractGroundedCitations(*block.Text, catalog)
+	cites := d.extractGroundedCitationsCached(*block.Text, catalog)
 	if len(cites) == 0 {
 		return block, false
 	}
@@ -738,7 +703,7 @@ func enrichResponsesContentBlock(
 	if block.ResponsesOutputMessageContentText != nil {
 		textMeta = *block.ResponsesOutputMessageContentText
 	}
-	next, added := appendResponsesAnnotations(textMeta.Annotations, cites, wire != wireOpenAI)
+	next, added := appendResponsesAnnotations(textMeta.Annotations, cites, d.clientOpts.wire != wireOpenAI)
 	if !added {
 		return block, false
 	}
@@ -809,11 +774,24 @@ func filterNativeResponseCitations(
 	if resp == nil || (!denyAll && len(allowed) == 0 && len(blocked) == 0) {
 		return resp
 	}
+	return filterResponseCitations(resp, func(raw string) bool {
+		_, ok := sanitizeResultURL(raw, allowed, denyAll, blocked)
+		return ok
+	})
+}
+
+// filterResponseCitations strips url_citation annotations, search results,
+// citations, and web_search_call sources whose URL does not satisfy allowURL,
+// preserving non-URL annotations and clearing stale RawResponse when changed.
+func filterResponseCitations(resp *schemas.BifrostResponse, allowURL func(string) bool) *schemas.BifrostResponse {
+	if resp == nil || allowURL == nil {
+		return resp
+	}
 	switch {
 	case resp.ChatResponse != nil:
-		return filterChatNativeCitations(resp, allowed, denyAll, blocked)
+		return filterChatResponseCitations(resp, allowURL)
 	case resp.ResponsesResponse != nil:
-		rr, changed := filterResponsesObjectCitations(resp.ResponsesResponse, allowed, denyAll, blocked)
+		rr, changed := filterResponsesObjectCitations(resp.ResponsesResponse, allowURL)
 		if !changed {
 			return resp
 		}
@@ -821,25 +799,20 @@ func filterNativeResponseCitations(
 		out.ResponsesResponse = rr
 		return &out
 	case resp.ResponsesStreamResponse != nil:
-		return filterResponsesStreamNativeCitations(resp, allowed, denyAll, blocked)
+		return filterResponsesStreamCitations(resp, allowURL)
 	default:
 		return resp
 	}
 }
 
-func citationURLAllowed(raw string, allowed []string, denyAll bool, blocked []string) bool {
-	_, ok := sanitizeResultURL(raw, allowed, denyAll, blocked)
-	return ok
-}
-
-func filterChatNativeCitations(resp *schemas.BifrostResponse, allowed []string, denyAll bool, blocked []string) *schemas.BifrostResponse {
+func filterChatResponseCitations(resp *schemas.BifrostResponse, allowURL func(string) bool) *schemas.BifrostResponse {
 	cr := resp.ChatResponse
 	changed := false
 	choices := slices.Clone(cr.Choices)
 	for i := range choices {
 		ch := &choices[i]
 		if ch.ChatNonStreamResponseChoice != nil && ch.Message != nil && ch.Message.ChatAssistantMessage != nil && len(ch.Message.Annotations) > 0 {
-			filtered, dropped := filterChatAnnotationSlice(ch.Message.Annotations, allowed, denyAll, blocked)
+			filtered, dropped := filterChatAnnotationSlice(ch.Message.Annotations, allowURL)
 			if dropped {
 				ns := *ch.ChatNonStreamResponseChoice
 				msg := *ch.Message
@@ -852,7 +825,7 @@ func filterChatNativeCitations(resp *schemas.BifrostResponse, allowed []string, 
 			}
 		}
 		if ch.ChatStreamResponseChoice != nil && ch.Delta != nil && len(ch.Delta.Annotations) > 0 {
-			filtered, dropped := filterChatAnnotationSlice(ch.Delta.Annotations, allowed, denyAll, blocked)
+			filtered, dropped := filterChatAnnotationSlice(ch.Delta.Annotations, allowURL)
 			if dropped {
 				sc := *ch.ChatStreamResponseChoice
 				dl := *ch.Delta
@@ -863,8 +836,8 @@ func filterChatNativeCitations(resp *schemas.BifrostResponse, allowed []string, 
 			}
 		}
 	}
-	searchResults, srDropped := filterSchemaSearchResults(cr.SearchResults, allowed, denyAll, blocked)
-	citations, cDropped := filterStringURLSlice(cr.Citations, allowed, denyAll, blocked)
+	searchResults, srDropped := filterSchemaSearchResults(cr.SearchResults, allowURL)
+	citations, cDropped := filterStringURLSlice(cr.Citations, allowURL)
 	if !changed && !srDropped && !cDropped {
 		return resp
 	}
@@ -878,41 +851,41 @@ func filterChatNativeCitations(resp *schemas.BifrostResponse, allowed []string, 
 	return &out
 }
 
-func filterResponsesStreamNativeCitations(resp *schemas.BifrostResponse, allowed []string, denyAll bool, blocked []string) *schemas.BifrostResponse {
+func filterResponsesStreamCitations(resp *schemas.BifrostResponse, allowURL func(string) bool) *schemas.BifrostResponse {
 	ev := resp.ResponsesStreamResponse
 	changed := false
 	evCopy := *ev
-	if ev.Annotation != nil && ev.Annotation.Type == annotationTypeURLCitation && ev.Annotation.URL != nil &&
-		!citationURLAllowed(*ev.Annotation.URL, allowed, denyAll, blocked) {
+	if ev.Annotation != nil && ev.Annotation.Type == annotationTypeURLCitation &&
+		(ev.Annotation.URL == nil || !allowURL(*ev.Annotation.URL)) {
 		evCopy.Annotation = nil
 		changed = true
 	}
 	if ev.Part != nil {
-		p, pChanged := filterResponsesBlockCitations(*ev.Part, allowed, denyAll, blocked)
+		p, pChanged := filterResponsesBlockCitations(*ev.Part, allowURL)
 		if pChanged {
 			evCopy.Part = &p
 			changed = true
 		}
 	}
 	if ev.Item != nil {
-		it, iChanged := filterResponsesMessageCitations(*ev.Item, allowed, denyAll, blocked)
+		it, iChanged := filterResponsesMessageCitations(*ev.Item, allowURL)
 		if iChanged {
 			evCopy.Item = &it
 			changed = true
 		}
 	}
 	if ev.Response != nil {
-		rr, rChanged := filterResponsesObjectCitations(ev.Response, allowed, denyAll, blocked)
+		rr, rChanged := filterResponsesObjectCitations(ev.Response, allowURL)
 		if rChanged {
 			evCopy.Response = rr
 			changed = true
 		}
 	}
-	if sr, dropped := filterSchemaSearchResults(ev.SearchResults, allowed, denyAll, blocked); dropped {
+	if sr, dropped := filterSchemaSearchResults(ev.SearchResults, allowURL); dropped {
 		evCopy.SearchResults = sr
 		changed = true
 	}
-	if cs, dropped := filterStringURLSlice(ev.Citations, allowed, denyAll, blocked); dropped {
+	if cs, dropped := filterStringURLSlice(ev.Citations, allowURL); dropped {
 		evCopy.Citations = cs
 		changed = true
 	}
@@ -927,21 +900,19 @@ func filterResponsesStreamNativeCitations(resp *schemas.BifrostResponse, allowed
 
 func filterResponsesObjectCitations(
 	rr *schemas.BifrostResponsesResponse,
-	allowed []string,
-	denyAll bool,
-	blocked []string,
+	allowURL func(string) bool,
 ) (*schemas.BifrostResponsesResponse, bool) {
 	changed := false
 	output := slices.Clone(rr.Output)
 	for i := range output {
-		m, mChanged := filterResponsesMessageCitations(output[i], allowed, denyAll, blocked)
+		m, mChanged := filterResponsesMessageCitations(output[i], allowURL)
 		if mChanged {
 			output[i] = m
 			changed = true
 		}
 	}
-	searchResults, srDropped := filterSchemaSearchResults(rr.SearchResults, allowed, denyAll, blocked)
-	citations, cDropped := filterStringURLSlice(rr.Citations, allowed, denyAll, blocked)
+	searchResults, srDropped := filterSchemaSearchResults(rr.SearchResults, allowURL)
+	citations, cDropped := filterStringURLSlice(rr.Citations, allowURL)
 	if !changed && !srDropped && !cDropped {
 		return rr, false
 	}
@@ -953,12 +924,12 @@ func filterResponsesObjectCitations(
 	return &cp, true
 }
 
-func filterResponsesMessageCitations(msg schemas.ResponsesMessage, allowed []string, denyAll bool, blocked []string) (schemas.ResponsesMessage, bool) {
+func filterResponsesMessageCitations(msg schemas.ResponsesMessage, allowURL func(string) bool) (schemas.ResponsesMessage, bool) {
 	changed := false
 	if msg.Content != nil && len(msg.Content.ContentBlocks) > 0 {
 		blocks := slices.Clone(msg.Content.ContentBlocks)
 		for i := range blocks {
-			b, bChanged := filterResponsesBlockCitations(blocks[i], allowed, denyAll, blocked)
+			b, bChanged := filterResponsesBlockCitations(blocks[i], allowURL)
 			if bChanged {
 				blocks[i] = b
 				changed = true
@@ -976,7 +947,7 @@ func filterResponsesMessageCitations(msg schemas.ResponsesMessage, allowed []str
 		orig := msg.Action.ResponsesWebSearchToolCallAction.Sources
 		kept := make([]schemas.ResponsesWebSearchToolCallActionSearchSource, 0, len(orig))
 		for _, s := range orig {
-			if s.URL == "" || citationURLAllowed(s.URL, allowed, denyAll, blocked) {
+			if s.URL != "" && allowURL(s.URL) {
 				kept = append(kept, s)
 			}
 		}
@@ -994,13 +965,13 @@ func filterResponsesMessageCitations(msg schemas.ResponsesMessage, allowed []str
 	return msg, changed
 }
 
-func filterResponsesBlockCitations(b schemas.ResponsesMessageContentBlock, allowed []string, denyAll bool, blocked []string) (schemas.ResponsesMessageContentBlock, bool) {
+func filterResponsesBlockCitations(b schemas.ResponsesMessageContentBlock, allowURL func(string) bool) (schemas.ResponsesMessageContentBlock, bool) {
 	if b.ResponsesOutputMessageContentText == nil || len(b.Annotations) == 0 {
 		return b, false
 	}
 	kept := make([]schemas.ResponsesOutputMessageContentTextAnnotation, 0, len(b.Annotations))
 	for _, a := range b.Annotations {
-		if a.Type == annotationTypeURLCitation && a.URL != nil && !citationURLAllowed(*a.URL, allowed, denyAll, blocked) {
+		if a.Type == annotationTypeURLCitation && (a.URL == nil || !allowURL(*a.URL)) {
 			continue
 		}
 		kept = append(kept, a)
@@ -1014,11 +985,10 @@ func filterResponsesBlockCitations(b schemas.ResponsesMessageContentBlock, allow
 	return b, true
 }
 
-func filterChatAnnotationSlice(anns []schemas.ChatAssistantMessageAnnotation, allowed []string, denyAll bool, blocked []string) ([]schemas.ChatAssistantMessageAnnotation, bool) {
+func filterChatAnnotationSlice(anns []schemas.ChatAssistantMessageAnnotation, allowURL func(string) bool) ([]schemas.ChatAssistantMessageAnnotation, bool) {
 	kept := make([]schemas.ChatAssistantMessageAnnotation, 0, len(anns))
 	for _, a := range anns {
-		if a.Type == annotationTypeURLCitation && a.URLCitation.URL != nil &&
-			!citationURLAllowed(*a.URLCitation.URL, allowed, denyAll, blocked) {
+		if a.Type == annotationTypeURLCitation && (a.URLCitation.URL == nil || !allowURL(*a.URLCitation.URL)) {
 			continue
 		}
 		kept = append(kept, a)
@@ -1026,26 +996,26 @@ func filterChatAnnotationSlice(anns []schemas.ChatAssistantMessageAnnotation, al
 	return kept, len(kept) != len(anns)
 }
 
-func filterSchemaSearchResults(in []schemas.SearchResult, allowed []string, denyAll bool, blocked []string) ([]schemas.SearchResult, bool) {
+func filterSchemaSearchResults(in []schemas.SearchResult, allowURL func(string) bool) ([]schemas.SearchResult, bool) {
 	if len(in) == 0 {
 		return in, false
 	}
 	kept := make([]schemas.SearchResult, 0, len(in))
 	for _, r := range in {
-		if r.URL == "" || citationURLAllowed(r.URL, allowed, denyAll, blocked) {
+		if r.URL != "" && allowURL(r.URL) {
 			kept = append(kept, r)
 		}
 	}
 	return kept, len(kept) != len(in)
 }
 
-func filterStringURLSlice(in, allowed []string, denyAll bool, blocked []string) ([]string, bool) {
+func filterStringURLSlice(in []string, allowURL func(string) bool) ([]string, bool) {
 	if len(in) == 0 {
 		return in, false
 	}
 	kept := make([]string, 0, len(in))
 	for _, u := range in {
-		if citationURLAllowed(u, allowed, denyAll, blocked) {
+		if allowURL(u) {
 			kept = append(kept, u)
 		}
 	}

@@ -250,9 +250,9 @@ func TestSanitizeResultsThreeStages(t *testing.T) {
 			},
 		},
 	}
-	encoded, count := sanitizeResults(resp, []string{"example.com"}, false, []string{"evil.example.com"}, 5, 4096)
-	if count != 1 {
-		t.Fatalf("expected 1 surviving result, got %d (%s)", count, encoded)
+	encoded, kept := sanitizeResultsDetailed(resp, []string{"example.com"}, false, []string{"evil.example.com"}, 5, 4096)
+	if len(kept) != 1 {
+		t.Fatalf("expected 1 surviving result, got %d (%s)", len(kept), encoded)
 	}
 	if strings.Contains(encoded, "user:pass") || strings.Contains(encoded, "javascript:") ||
 		strings.Contains(encoded, "evil.example.com") || strings.Contains(encoded, "<EMAIL_ADDRESS_1>") ||
@@ -364,16 +364,21 @@ func TestBuiltinHTTPBackendsAndFailoverSDK(t *testing.T) {
 	}
 
 	// 429 wraps ErrFallback and fails over to mysdk.
-	chain429 := &chainBackend{backends: []registeredBackend{p.backends["rl"], p.backends["mysdk"]}}
-	resp, err := chain429.Search(context.Background(), SearchRequest{Query: "failover"})
+	dispatcher := &chainDispatcher{}
+	ctx429 := context.WithValue(context.Background(), chainDispatchKey{}, &chainDispatch{
+		backends: []registeredBackend{p.backends["rl"], p.backends["mysdk"]},
+	})
+	resp, err := dispatcher.Search(ctx429, SearchRequest{Query: "failover"})
 	if err != nil || resp.Provider != "mysdk" {
 		t.Fatalf("expected 429 failover to mysdk, got resp=%+v err=%v", resp, err)
 	}
 
 	// 400 does NOT wrap ErrFallback and stops failover.
 	sdkBefore := sdkCalls.Load()
-	chain400 := &chainBackend{backends: []registeredBackend{p.backends["bad"], p.backends["mysdk"]}}
-	if _, err := chain400.Search(context.Background(), SearchRequest{Query: "stop"}); err == nil || errors.Is(err, ErrFallback) {
+	ctx400 := context.WithValue(context.Background(), chainDispatchKey{}, &chainDispatch{
+		backends: []registeredBackend{p.backends["bad"], p.backends["mysdk"]},
+	})
+	if _, err := dispatcher.Search(ctx400, SearchRequest{Query: "stop"}); err == nil || errors.Is(err, ErrFallback) {
 		t.Fatalf("expected non-fallback error on HTTP 400, got %v", err)
 	}
 	if sdkCalls.Load() != sdkBefore {
@@ -381,9 +386,9 @@ func TestBuiltinHTTPBackendsAndFailoverSDK(t *testing.T) {
 	}
 
 	// Cancelled context stops before invoking any backend.
-	cctx, cancel := context.WithCancel(context.Background())
+	cctx, cancel := context.WithCancel(ctx429)
 	cancel()
-	if _, err := chain429.Search(cctx, SearchRequest{Query: "cancelled"}); !errors.Is(err, context.Canceled) {
+	if _, err := dispatcher.Search(cctx, SearchRequest{Query: "cancelled"}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 
@@ -651,8 +656,15 @@ func TestConsumeDiscoveryWindowAndMCPGuards(t *testing.T) {
 
 	// Bounded execution abandons a hung backend promptly and increments abandoned counter.
 	rawTool := websearchctx.ReservedMCPClientKey + "-" + CanonicalToolName
-	eff := p.currentPolicy().Evaluate(nil, "openai")
-	hungSC := p.executeBoundedSearch(ctx, mcpReq, nil, rawTool, CanonicalToolName, eff, SearchRequest{Query: "q", MaxResults: 3}, []registeredBackend{p.backends["hang"]})
+	eff := p.currentPolicyStrict().Evaluate(nil, "openai")
+	decision := &attemptDecision{
+		authorizedTools: map[string]SyntheticToolSpec{CanonicalToolName: p.toolByName[CanonicalToolName]},
+		pinnedPolicy:    eff,
+		actualProvider:  "openai",
+		baseProvider:    "openai",
+	}
+	decision.active.Store(true)
+	hungSC := p.executeBoundedSearch(ctx, mcpReq, decision, rawTool, CanonicalToolName, SearchRequest{Query: "q", MaxResults: 3})
 	if hungSC == nil || hungSC.Response == nil || hungSC.Response.ChatMessage == nil ||
 		!strings.Contains(*hungSC.Response.ChatMessage.Content.ContentStr, "timed out") {
 		t.Fatalf("expected bounded timeout error result, got %+v", hungSC)
@@ -662,7 +674,17 @@ func TestConsumeDiscoveryWindowAndMCPGuards(t *testing.T) {
 	}
 
 	// Panicking backend is recovered cleanly into a sanitized tool error result.
-	panicSC := p.executeBoundedSearch(ctx, mcpReq, nil, rawTool, CanonicalToolName, eff, SearchRequest{Query: "q", MaxResults: 3}, []registeredBackend{p.backends["panic"]})
+	panicEff := eff
+	panicEff.Chain = []string{"panic"}
+	panicDecision := &attemptDecision{
+		authorizedTools: map[string]SyntheticToolSpec{CanonicalToolName: p.toolByName[CanonicalToolName]},
+		pinnedPolicy:    panicEff,
+		actualProvider:  "openai",
+		baseProvider:    "openai",
+		overrideChain:   []string{"panic"},
+	}
+	panicDecision.active.Store(true)
+	panicSC := p.executeBoundedSearch(ctx, mcpReq, panicDecision, rawTool, CanonicalToolName, SearchRequest{Query: "q", MaxResults: 3})
 	if panicSC == nil || panicSC.Response == nil || panicSC.Response.ChatMessage == nil ||
 		panicSC.Response.ChatMessage.ChatToolMessage == nil || !*panicSC.Response.ChatMessage.IsError {
 		t.Fatalf("expected panic to be converted into IsError tool result, got %+v", panicSC)
@@ -721,12 +743,12 @@ func TestChatExtraWebSearchOptionsHandling(t *testing.T) {
 	if _, exists := chatReq.ChatRequest.Params.ExtraParams["web_search_options"]; !exists {
 		t.Fatal("copy-on-write violated: original ExtraParams was mutated")
 	}
-	if scPost := gwPlugin.VerifyPostBuiltin(ctx, outReq); scPost != nil {
+	if _, scPost := gwPlugin.VerifyPostBuiltin(ctx, outReq); scPost != nil {
 		t.Fatalf("VerifyPostBuiltin should pass after strip, got %+v", scPost)
 	}
 	// Post--190 re-injection under gateway_only must fail closed in VerifyPostBuiltin.
 	outReq.ChatRequest.Params.ExtraParams["web_search_options"] = map[string]any{}
-	if scPost := gwPlugin.VerifyPostBuiltin(ctx, outReq); scPost == nil || scPost.Error == nil || *scPost.Error.StatusCode != http.StatusForbidden {
+	if _, scPost := gwPlugin.VerifyPostBuiltin(ctx, outReq); scPost == nil || scPost.Error == nil || *scPost.Error.StatusCode != http.StatusForbidden {
 		t.Fatalf("VerifyPostBuiltin must reject re-injected web_search_options under gateway_only, got %+v", scPost)
 	}
 

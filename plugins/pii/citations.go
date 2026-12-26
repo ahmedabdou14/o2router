@@ -19,19 +19,29 @@ type textEdit struct {
 
 // remapOffsetRange maps [start, end) in an original UTF-8 string to the
 // corresponding [newStart, newEnd) byte range after applying sorted,
-// non-overlapping edits. Endpoints inside an edited span snap to the
-// replacement's outer boundaries so offsets never slice mid-marker or mid-rune.
-func remapOffsetRange(start, end int, edits []textEdit, newLen int) (int, int) {
+// non-overlapping edits. When dropOverlap is true (output PII redaction), any
+// citation overlapping an edited span returns keep=false so redacted PII spans
+// are never referenced by stale or mangled citations. Otherwise (input
+// placeholder restoration), endpoints inside an edited span snap to the
+// replacement's outer boundaries.
+func remapOffsetRange(start, end int, edits []textEdit, newLen int, dropOverlap bool) (int, int, bool) {
 	if len(edits) == 0 {
 		s := clampInt(start, 0, newLen)
 		e := clampInt(end, s, newLen)
-		return s, e
+		return s, e, true
+	}
+	if dropOverlap {
+		for _, e := range edits {
+			if e.origStart < end && e.origEnd > start {
+				return 0, 0, false
+			}
+		}
 	}
 	ns := mapEditPoint(start, false, edits)
 	ne := mapEditPoint(end, true, edits)
 	ns = clampInt(ns, 0, newLen)
 	ne = clampInt(ne, ns, newLen)
-	return ns, ne
+	return ns, ne, true
 }
 
 func mapEditPoint(pos int, isEnd bool, edits []textEdit) int {
@@ -117,55 +127,107 @@ func remapChatAnnotations(
 	anns []schemas.ChatAssistantMessageAnnotation,
 	edits []textEdit,
 	newLen int,
+	dropOverlap bool,
 ) ([]schemas.ChatAssistantMessageAnnotation, bool) {
 	if len(anns) == 0 || len(edits) == 0 {
 		return anns, false
 	}
 	var out []schemas.ChatAssistantMessageAnnotation
+	changed := false
 	for i, a := range anns {
 		if a.Type != urlCitationType {
+			if out != nil {
+				out = append(out, a)
+			}
 			continue
 		}
-		ns, ne := remapOffsetRange(a.URLCitation.StartIndex, a.URLCitation.EndIndex, edits, newLen)
-		if ns == a.URLCitation.StartIndex && ne == a.URLCitation.EndIndex {
+		ns, ne, keep := remapOffsetRange(a.URLCitation.StartIndex, a.URLCitation.EndIndex, edits, newLen, dropOverlap)
+		if !keep {
+			if out == nil {
+				out = append(make([]schemas.ChatAssistantMessageAnnotation, 0, len(anns)-1), anns[:i]...)
+			}
+			changed = true
 			continue
 		}
-		if out == nil {
-			out = slices.Clone(anns)
+		if ns != a.URLCitation.StartIndex || ne != a.URLCitation.EndIndex {
+			if out == nil {
+				out = append(make([]schemas.ChatAssistantMessageAnnotation, 0, len(anns)), anns[:i]...)
+			}
+			a.URLCitation.StartIndex = ns
+			a.URLCitation.EndIndex = ne
+			changed = true
 		}
-		out[i].URLCitation.StartIndex = ns
-		out[i].URLCitation.EndIndex = ne
+		if out != nil {
+			out = append(out, a)
+		}
 	}
-	if out == nil {
+	if !changed {
 		return anns, false
 	}
 	return out, true
+}
+
+func remapResponsesAnnotation(
+	a *schemas.ResponsesOutputMessageContentTextAnnotation,
+	edits []textEdit,
+	newLen int,
+	dropOverlap bool,
+) (*schemas.ResponsesOutputMessageContentTextAnnotation, bool, bool) {
+	if a == nil || a.Type != urlCitationType || a.StartIndex == nil || a.EndIndex == nil || len(edits) == 0 {
+		return a, false, true
+	}
+	ns, ne, keep := remapOffsetRange(*a.StartIndex, *a.EndIndex, edits, newLen, dropOverlap)
+	if !keep {
+		return nil, true, false
+	}
+	if ns == *a.StartIndex && ne == *a.EndIndex {
+		return a, false, true
+	}
+	cp := *a
+	cp.StartIndex = new(ns)
+	cp.EndIndex = new(ne)
+	return &cp, true, true
 }
 
 func remapResponsesAnnotations(
 	anns []schemas.ResponsesOutputMessageContentTextAnnotation,
 	edits []textEdit,
 	newLen int,
+	dropOverlap bool,
 ) ([]schemas.ResponsesOutputMessageContentTextAnnotation, bool) {
 	if len(anns) == 0 || len(edits) == 0 {
 		return anns, false
 	}
 	var out []schemas.ResponsesOutputMessageContentTextAnnotation
+	changed := false
 	for i, a := range anns {
 		if a.Type != urlCitationType || a.StartIndex == nil || a.EndIndex == nil {
+			if out != nil {
+				out = append(out, a)
+			}
 			continue
 		}
-		ns, ne := remapOffsetRange(*a.StartIndex, *a.EndIndex, edits, newLen)
-		if ns == *a.StartIndex && ne == *a.EndIndex {
+		ns, ne, keep := remapOffsetRange(*a.StartIndex, *a.EndIndex, edits, newLen, dropOverlap)
+		if !keep {
+			if out == nil {
+				out = append(make([]schemas.ResponsesOutputMessageContentTextAnnotation, 0, len(anns)-1), anns[:i]...)
+			}
+			changed = true
 			continue
 		}
-		if out == nil {
-			out = slices.Clone(anns)
+		if ns != *a.StartIndex || ne != *a.EndIndex {
+			if out == nil {
+				out = append(make([]schemas.ResponsesOutputMessageContentTextAnnotation, 0, len(anns)), anns[:i]...)
+			}
+			a.StartIndex = new(ns)
+			a.EndIndex = new(ne)
+			changed = true
 		}
-		out[i].StartIndex = new(ns)
-		out[i].EndIndex = new(ne)
+		if out != nil {
+			out = append(out, a)
+		}
 	}
-	if out == nil {
+	if !changed {
 		return anns, false
 	}
 	return out, true
@@ -217,7 +279,7 @@ func remapChatResponseCitations(
 		if len(msgEdits) == 0 {
 			continue
 		}
-		next, changed := remapChatAnnotations(rc.Message.Annotations, msgEdits, newLen)
+		next, changed := remapChatAnnotations(rc.Message.Annotations, msgEdits, newLen, true)
 		if !changed {
 			continue
 		}
@@ -377,7 +439,7 @@ func remapResponsesBlockCitations(
 	if len(es) == 0 {
 		return redacted, false
 	}
-	next, changed := remapResponsesAnnotations(redacted.Annotations, es, len(*redacted.Text))
+	next, changed := remapResponsesAnnotations(redacted.Annotations, es, len(*redacted.Text), true)
 	if !changed {
 		return redacted, false
 	}

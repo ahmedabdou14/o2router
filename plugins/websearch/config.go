@@ -104,6 +104,7 @@ type ProviderConfig struct {
 	URL            string            `json:"url,omitempty" yaml:"url,omitempty"`
 	APIKey         string            `json:"api_key,omitempty" yaml:"api_key,omitempty"`
 	Timeout        time.Duration     `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+	AllowHTTP      bool              `json:"allow_http,omitempty" yaml:"allow_http,omitempty"`
 	AllowPrivate   bool              `json:"allow_private,omitempty" yaml:"allow_private,omitempty"`
 	RequirePrivate bool              `json:"require_private,omitempty" yaml:"require_private,omitempty"`
 	VPCSafe        bool              `json:"vpc_safe,omitempty" yaml:"vpc_safe,omitempty"`
@@ -257,6 +258,14 @@ func validateExtraTools(tools []ToolConfig, knownProviders map[string]bool) ([]S
 		if tc.MaxUses != nil && *tc.MaxUses < 0 {
 			return nil, fmt.Errorf("tools[%d].max_uses must be >= 0", i)
 		}
+		allowed, err := validateAndNormalizeDomainList(tc.AllowedDomains)
+		if err != nil {
+			return nil, fmt.Errorf("tools[%d].allowed_domains: %w", i, err)
+		}
+		blocked, err := validateAndNormalizeDomainList(tc.BlockedDomains)
+		if err != nil {
+			return nil, fmt.Errorf("tools[%d].blocked_domains: %w", i, err)
+		}
 		desc := strings.TrimSpace(tc.Description)
 		if desc == "" {
 			desc = "Search configured web sources using " + tc.Name + "."
@@ -265,9 +274,9 @@ func validateExtraTools(tools []ToolConfig, knownProviders map[string]bool) ([]S
 			Name:           tc.Name,
 			Description:    desc,
 			Chain:          slices.Clone(tc.Chain),
-			AllowedDomains: normalizeDomainList(tc.AllowedDomains),
-			BlockedDomains: normalizeDomainList(tc.BlockedDomains),
-			MaxUses:        cloneIntPtr(tc.MaxUses),
+			AllowedDomains: allowed,
+			BlockedDomains: blocked,
+			MaxUses:        clonePtr(tc.MaxUses),
 		})
 	}
 	return specs, nil
@@ -365,15 +374,7 @@ func validateSensitivityPair(label, defSens, maxSens string, ranks map[string]in
 	return nil
 }
 
-func cloneIntPtr(v *int) *int {
-	if v == nil {
-		return nil
-	}
-	cp := *v
-	return &cp
-}
-
-func cloneBoolPtr(v *bool) *bool {
+func clonePtr[T any](v *T) *T {
 	if v == nil {
 		return nil
 	}

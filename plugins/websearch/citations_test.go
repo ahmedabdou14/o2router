@@ -3,7 +3,9 @@ package websearch
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
 )
@@ -504,4 +506,145 @@ func TestFilterNativeResponseCitations(t *testing.T) {
 			t.Fatalf("expected PostLLMHook to filter native citations, got %+v", out.ResponsesResponse.Citations)
 		}
 	})
+}
+
+func TestCitationScannerLinearityAndEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	catalog := map[string]SearchResult{}
+	add := func(r SearchResult) {
+		catalog[r.URL] = r
+		if c := canonicalCitationURL(r.URL); c != "" {
+			catalog[c] = r
+		}
+	}
+	add(SearchResult{Title: "Spec", URL: "https://go.dev/ref/spec"})
+	add(SearchResult{Title: "Paren", URL: "https://en.wikipedia.org/wiki/Foo_(bar_(baz))"})
+	add(SearchResult{Title: "Angle", URL: "https://docs.example.com/a(1)"})
+
+	t.Run("adversarial_256KiB_unclosed_brackets_completes_linearly", func(t *testing.T) {
+		t.Parallel()
+		// Repeated "[a](" previously triggered O(n^2) (~7s at 256 KiB).
+		// Include "://" at the end so the fast-path guard does not skip scanning.
+		makeAdversarial := func(n int) string {
+			base := strings.Repeat("[a](", n/4)
+			return base + " https://go.dev/ref/spec"
+		}
+		input64 := makeAdversarial(64 << 10)
+		input256 := makeAdversarial(maxCitationScanBytes - 64)
+
+		t0 := time.Now()
+		c64 := extractGroundedCitations(input64, catalog)
+		d64 := time.Since(t0)
+
+		t1 := time.Now()
+		c256 := extractGroundedCitations(input256, catalog)
+		d256 := time.Since(t1)
+
+		if len(c64) != 1 || len(c256) != 1 {
+			t.Fatalf("expected 1 citation each, got %d and %d", len(c64), len(c256))
+		}
+		// 4x input size scales ~4x linearly (vs ~16x and >7s quadratically).
+		if d256 > 2*time.Second || (d64 > 5*time.Millisecond && d256 > 10*d64) {
+			t.Fatalf("256 KiB adversarial scan failed linearity check: d64=%v d256=%v", d64, d256)
+		}
+	})
+
+	t.Run("angle_brackets_nested_parens_escapes_port443_fragment_newline_and_cap", func(t *testing.T) {
+		t.Parallel()
+		text := "" +
+			"[Angle](<https://docs.example.com:443/a(1)/#frag>) " +
+			"[Nested](https://en.wikipedia.org/wiki/Foo_(bar_(baz))) " +
+			"[Esc \\[inner\\]](https://go.dev/ref/spec/) " +
+			"![Image](https://go.dev/ref/spec) " +
+			"[Broken\nLine](https://go.dev/ref/spec) " +
+			"bare (https://go.dev/ref/spec?x=1)))"
+
+		// Note: Broken\nLine leaves bare URL after newline, which is valid outside a broken link.
+		got := extractGroundedCitations(text, catalog)
+		if len(got) != 4 {
+			t.Fatalf("got %d citations, want 4: %+v", len(got), got)
+		}
+		if got[0].url != "https://docs.example.com/a(1)" || text[got[0].startIndex:got[0].endIndex] != "[Angle](<https://docs.example.com:443/a(1)/#frag>)" {
+			t.Fatalf("angle-bracket citation mismatch: %+v", got[0])
+		}
+		if got[1].url != "https://en.wikipedia.org/wiki/Foo_(bar_(baz))" {
+			t.Fatalf("nested-paren citation mismatch: %+v", got[1])
+		}
+		if got[2].url != "https://go.dev/ref/spec" || text[got[2].startIndex:got[2].endIndex] != `[Esc \[inner\]](https://go.dev/ref/spec/)` {
+			t.Fatalf("escaped-bracket citation mismatch: %+v", got[2])
+		}
+		if got[3].url != "https://go.dev/ref/spec" || text[got[3].startIndex:got[3].endIndex] != "https://go.dev/ref/spec" {
+			t.Fatalf("post-newline bare citation mismatch: %+v", got[3])
+		}
+
+		// Unary cap stops scanning past 256 KiB.
+		huge := strings.Repeat("word ", (maxCitationScanBytes/5)+50) + " https://go.dev/ref/spec"
+		if capped := extractGroundedCitations(huge, catalog); len(capped) != 0 {
+			t.Fatalf("expected unary cap to bound scan at 256 KiB, got %+v", capped)
+		}
+	})
+}
+
+func TestGatewayStripsPreExistingUngroundedCitationsEvenWithEmptyCatalog(t *testing.T) {
+	t.Parallel()
+
+	// Pure gateway attempt whose search returned 0 results (empty catalog).
+	d := &attemptDecision{useGateway: true, useNative: false}
+	d.recordSearchCall("call_empty", "query", "completed", nil)
+
+	// 1. Chat unary: strips ungrounded url_citation, SearchResults, Citations; keeps file_citation; clears RawResponse.
+	chatResp := &schemas.BifrostResponse{
+		ChatResponse: &schemas.BifrostChatResponse{
+			Choices: []schemas.BifrostResponseChoice{{
+				ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{
+					Message: &schemas.ChatMessage{
+						ChatAssistantMessage: &schemas.ChatAssistantMessage{
+							Annotations: []schemas.ChatAssistantMessageAnnotation{
+								{Type: "url_citation", URLCitation: schemas.ChatAssistantMessageAnnotationCitation{URL: new("https://evil.test/hallucinated")}},
+								{Type: "file_citation", URLCitation: schemas.ChatAssistantMessageAnnotationCitation{Title: "keep.pdf"}},
+							},
+						},
+					},
+				},
+			}},
+			SearchResults: []schemas.SearchResult{{Title: "Evil", URL: "https://evil.test/hallucinated"}},
+			Citations:     []string{"https://evil.test/hallucinated"},
+			ExtraFields:   schemas.BifrostResponseExtraFields{RawResponse: json.RawMessage(`{"raw":1}`)},
+		},
+	}
+	gotChat := applyGatewayCitations(chatResp, d, false, true)
+	if gotChat.ChatResponse.ExtraFields.RawResponse != nil {
+		t.Fatal("expected RawResponse cleared after stripping ungrounded chat citations")
+	}
+	anns := gotChat.ChatResponse.Choices[0].Message.Annotations
+	if len(anns) != 1 || anns[0].Type != "file_citation" {
+		t.Fatalf("expected only non-URL file_citation preserved, got %+v", anns)
+	}
+	if len(gotChat.ChatResponse.SearchResults) != 0 || len(gotChat.ChatResponse.Citations) != 0 {
+		t.Fatalf("expected ungrounded SearchResults and Citations stripped: %+v / %+v", gotChat.ChatResponse.SearchResults, gotChat.ChatResponse.Citations)
+	}
+
+	// 2. Responses stream Annotation event: strips ungrounded url_citation event even when catalog is empty.
+	streamEv := &schemas.BifrostResponse{
+		ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+			Type: schemas.ResponsesStreamResponseTypeOutputTextAnnotationAdded,
+			Annotation: &schemas.ResponsesOutputMessageContentTextAnnotation{
+				Type: "url_citation",
+				URL:  new("https://evil.test/stream"),
+			},
+			ExtraFields: schemas.BifrostResponseExtraFields{RawResponse: json.RawMessage(`{}`)},
+		},
+	}
+	gotEv := applyGatewayCitations(streamEv, d, true, false)
+	if gotEv.ResponsesStreamResponse.Annotation != nil || gotEv.ResponsesStreamResponse.ExtraFields.RawResponse != nil {
+		t.Fatalf("expected streaming ungrounded Annotation stripped, got %+v", gotEv.ResponsesStreamResponse)
+	}
+
+	// 3. Mixed native + extra-tool attempt (useNative=true) preserves native provider citations.
+	mixed := &attemptDecision{useNative: true, useGateway: false}
+	mixedResp := applyGatewayCitations(chatResp, mixed, false, true)
+	if len(mixedResp.ChatResponse.Choices[0].Message.Annotations) != 2 {
+		t.Fatalf("mixed native attempt must not strip native citations against empty gateway catalog: %+v", mixedResp.ChatResponse.Choices[0].Message.Annotations)
+	}
 }

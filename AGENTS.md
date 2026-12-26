@@ -35,6 +35,7 @@ Only the public SDK entry point [o2router.go](o2router.go) lives at the reposito
 - `internal/valkey/`: the Bifrost-free go-redis client setup every Valkey user shares, for a standalone server or Valkey Cluster.
 - `internal/keypolicy/`: routing-only API key policy (dedicated models, default fallbacks) handed from `plugins/apikeys` to routing through a typed context key.
 - `internal/websearchctx/`: Bifrost-free execution tracking, shadow-suppression, and verified JWT sensitivity context helpers shared across `plugins/websearch`, `plugins/jwtauth`, `plugins/routing`, `internal/settle`, and `gateway/`.
+- `internal/websearchbridge/`: narrow interface connecting `plugins/websearch` to `gateway/` Bifrost seams without violating plugin import boundaries.
 - `internal/archtest/`: transitive import-graph guard for the package boundaries below (see [ADR-0006](docs/adr/0006-single-go-module-pluginsdk-and-repo-layout.md)).
 - `cmd/o2router/`: headless gateway CLI entrypoint; it embeds no UI.
 - `cmd/o2router-ui/`: dashboard server entrypoint that embeds the UI bundle from `cmd/o2router-ui/ui/`.

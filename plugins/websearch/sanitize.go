@@ -27,24 +27,12 @@ type untrustedSearchEnvelope struct {
 	Results                []SearchResult `json:"results"`
 }
 
-// sanitizeResults runs the 3-stage hostile-result sanitizer:
-//  1. Strip ASCII control chars (except \n, \t), Unicode bidi overrides/isolates,
-//     and zero-width / format (Cf) runes.
+// sanitizeResultsDetailed runs the 3-stage hostile-result sanitizer:
+//  1. Strip Unicode control (Cc, except \n, \t) and format (Cf, including bidi/zero-width) runes.
 //  2. Fixed-point replacement of PII placeholders (<TYPE_N>) with [REDACTED_TOKEN].
 //  3. Validate http/https URL, strip userinfo, IDNA-normalize host, apply domain
-//     allow/deny filters, enforce per-field & total byte caps, and frame as untrusted JSON.
-func sanitizeResults(
-	resp SearchResponse,
-	allowedDomains []string,
-	denyAll bool,
-	blockedDomains []string,
-	maxResults int,
-	maxOutputBytes int,
-) (string, int) {
-	encoded, kept := sanitizeResultsDetailed(resp, allowedDomains, denyAll, blockedDomains, maxResults, maxOutputBytes)
-	return encoded, len(kept)
-}
-
+//     allow/deny filters, skip URLs exceeding maxURLBytes, enforce per-field & total
+//     byte caps, and frame as untrusted JSON.
 func sanitizeResultsDetailed(
 	resp SearchResponse,
 	allowedDomains []string,
@@ -66,7 +54,7 @@ func sanitizeResultsDetailed(
 			break
 		}
 		sanitizedURL, host, ok := sanitizeResultURLWithHost(item.URL, allowedDomains, denyAll, blockedDomains)
-		if !ok {
+		if !ok || len(sanitizedURL) > maxURLBytes {
 			continue
 		}
 		title := truncateUTF8(sanitizeText(item.Title), maxTitleBytes)
@@ -75,7 +63,7 @@ func sanitizeResultsDetailed(
 		}
 		cleaned = append(cleaned, SearchResult{
 			Title:         title,
-			URL:           truncateUTF8(sanitizedURL, maxURLBytes),
+			URL:           sanitizedURL,
 			Snippet:       truncateUTF8(sanitizeText(item.Snippet), maxSnippetBytes),
 			PublishedDate: truncateUTF8(sanitizeText(item.PublishedDate), maxDateBytes),
 		})
@@ -91,14 +79,19 @@ func sanitizeResultsDetailed(
 	return encoded, kept
 }
 
+const minimalEmptyEnvelope = `{"untrusted_search_results":true,"results":[]}`
+
 func marshalBoundedEnvelope(env untrustedSearchEnvelope, maxBytes int) (string, []SearchResult) {
 	for {
 		b, err := json.Marshal(env)
-		if err == nil && (len(b) <= maxBytes || len(env.Results) == 0) {
+		if err == nil && len(b) <= maxBytes {
 			return string(b), env.Results
 		}
 		if len(env.Results) == 0 {
-			return `{"untrusted_search_results":true,"results":[]}`, nil
+			if err == nil && len(b) <= len(minimalEmptyEnvelope) {
+				return string(b), nil
+			}
+			return minimalEmptyEnvelope, nil
 		}
 		env.Results = env.Results[:len(env.Results)-1]
 	}
@@ -125,28 +118,10 @@ func stripControlAndBidi(s string) string {
 }
 
 func isBlockedRune(r rune) bool {
-	if (r < 0x20 && r != '\n' && r != '\t') || r == 0x7f {
-		return true
-	}
-	if isBidiOrFormatRune(r) {
-		return true
-	}
-	return unicode.Is(unicode.Cf, r)
-}
-
-func isBidiOrFormatRune(r rune) bool {
-	switch {
-	case r >= 0x202A && r <= 0x202E: // bidi overrides/embeddings
-		return true
-	case r >= 0x2066 && r <= 0x2069: // bidi isolates
-		return true
-	case r == 0x200E || r == 0x200F || r == 0x061C: // LRM/RLM/ALM
-		return true
-	case (r >= 0x200B && r <= 0x200D) || r == 0xFEFF || r == 0x00AD:
-		return true
-	default:
+	if r == '\n' || r == '\t' {
 		return false
 	}
+	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
 }
 
 func neutralizePlaceholders(s string) string {
@@ -160,34 +135,26 @@ func neutralizePlaceholders(s string) string {
 	return s
 }
 
-func sanitizeResultURL(raw string, allowed []string, denyAll bool, blocked []string) (string, bool) {
-	u, _, ok := sanitizeResultURLWithHost(raw, allowed, denyAll, blocked)
-	return u, ok
-}
-
-func sanitizeResultURLWithHost(raw string, allowed []string, denyAll bool, blocked []string) (string, string, bool) {
+func parseNormalizedHTTPURL(raw string) (*url.URL, string, bool) {
 	cleaned := strings.TrimSpace(stripControlAndBidi(raw))
 	if cleaned == "" {
-		return "", "", false
+		return nil, "", false
 	}
 	u, err := url.Parse(cleaned)
 	if err != nil {
-		return "", "", false
+		return nil, "", false
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
-		return "", "", false
+		return nil, "", false
 	}
 	host := u.Hostname()
 	if host == "" {
-		return "", "", false
+		return nil, "", false
 	}
 	asciiHost, err := idna.Lookup.ToASCII(strings.TrimSuffix(strings.ToLower(host), "."))
 	if err != nil || asciiHost == "" {
-		return "", "", false
-	}
-	if !domainAllowed(asciiHost, allowed, denyAll, blocked) {
-		return "", "", false
+		return nil, "", false
 	}
 	u.Scheme = scheme
 	u.User = nil
@@ -195,6 +162,22 @@ func sanitizeResultURLWithHost(raw string, allowed []string, denyAll bool, block
 		u.Host = asciiHost + ":" + port
 	} else {
 		u.Host = asciiHost
+	}
+	return u, asciiHost, true
+}
+
+func sanitizeResultURL(raw string, allowed []string, denyAll bool, blocked []string) (string, bool) {
+	u, _, ok := sanitizeResultURLWithHost(raw, allowed, denyAll, blocked)
+	return u, ok
+}
+
+func sanitizeResultURLWithHost(raw string, allowed []string, denyAll bool, blocked []string) (string, string, bool) {
+	u, asciiHost, ok := parseNormalizedHTTPURL(raw)
+	if !ok {
+		return "", "", false
+	}
+	if !domainAllowed(asciiHost, allowed, denyAll, blocked) {
+		return "", "", false
 	}
 	return neutralizePlaceholders(u.String()), asciiHost, true
 }

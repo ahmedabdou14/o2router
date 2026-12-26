@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ahmedabdou14/o2router/internal/egress"
 	"github.com/ahmedabdou14/o2router/plugin"
 )
 
@@ -113,22 +114,61 @@ func (c *backendCooldowns) orderEligible(backends []registeredBackend) []registe
 	return ready
 }
 
+func (c *backendCooldowns) activeCooldowns() map[string]time.Time {
+	if c == nil {
+		return nil
+	}
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out map[string]time.Time
+	for name, deadline := range c.until {
+		if !now.Before(deadline) {
+			delete(c.until, name)
+			continue
+		}
+		if out == nil {
+			out = make(map[string]time.Time, len(c.until))
+		}
+		out[name] = deadline
+	}
+	return out
+}
+
 func parseRetryAfter(header string, status int, now time.Time) time.Duration {
 	if raw := strings.TrimSpace(header); raw != "" {
-		if secs, err := strconv.Atoi(raw); err == nil {
-			if secs <= 0 {
-				return 0
-			}
-			return min(time.Duration(secs)*time.Second, maxCooldownDuration)
-		}
-		if ts, err := http.ParseTime(raw); err == nil {
-			return clampRetryAfterDuration(ts.Sub(now))
+		if d, ok := parseRetryAfterHeader(raw, now); ok {
+			return d
 		}
 	}
 	if status == http.StatusTooManyRequests {
 		return defaultCooldown429
 	}
 	return 0
+}
+
+func parseRetryAfterHeader(raw string, now time.Time) (time.Duration, bool) {
+	secs, err := strconv.Atoi(raw)
+	if err == nil {
+		if secs <= 0 {
+			return 0, true
+		}
+		maxSecs := int(maxCooldownDuration / time.Second)
+		if secs > maxSecs {
+			return maxCooldownDuration, true
+		}
+		return time.Duration(secs) * time.Second, true
+	}
+	if errors.Is(err, strconv.ErrRange) {
+		if strings.HasPrefix(raw, "-") {
+			return 0, true
+		}
+		return maxCooldownDuration, true
+	}
+	if ts, err := http.ParseTime(raw); err == nil {
+		return clampRetryAfterDuration(ts.Sub(now)), true
+	}
+	return 0, false
 }
 
 func clampRetryAfterDuration(d time.Duration) time.Duration {
@@ -147,10 +187,8 @@ func appendSiteFilterQuery(query string, allowed []string) string {
 	}
 	parts := make([]string, 0, len(allowed))
 	for _, raw := range allowed {
-		d := strings.TrimSpace(strings.ToLower(raw))
-		d = strings.TrimPrefix(d, "*.")
-		d = strings.TrimPrefix(d, ".")
-		if d == "" || strings.ContainsAny(d, " \t\r\n/\\") {
+		d := normalizeDomain(raw)
+		if d == "" {
 			continue
 		}
 		parts = append(parts, "site:"+d)
@@ -206,6 +244,15 @@ type factoryOptions struct {
 	backends   map[string]Backend
 	backendMWs map[string][]Middleware
 	chainMWs   []Middleware
+	now        func() time.Time
+}
+
+// WithClock overrides the clock used for cooldowns, Retry-After parsing, and
+// date-range computation. Defaults to time.Now.
+func WithClock(now func() time.Time) Option {
+	return func(o *factoryOptions) {
+		o.now = now
+	}
 }
 
 // WithBackend registers a Go SDK Backend for a configured type: sdk provider.
@@ -248,44 +295,45 @@ type registeredBackend struct {
 	backend Backend
 }
 
-type chainBackend struct {
+type chainDispatchKey struct{}
+
+type chainDispatch struct {
 	backends  []registeredBackend
+	checkLive func(backendName string, req SearchRequest) (SearchRequest, bool, error)
+	onAttempt func(provider string, latency time.Duration, err error)
+}
+
+type chainDispatcher struct {
 	cooldowns *backendCooldowns
+	now       func() time.Time
 }
 
-func (c *chainBackend) Name() string {
-	if len(c.backends) == 0 {
-		return ""
+func (c *chainDispatcher) Name() string { return "chain" }
+
+func (c *chainDispatcher) Search(ctx context.Context, req SearchRequest) (SearchResponse, error) {
+	d, _ := ctx.Value(chainDispatchKey{}).(*chainDispatch)
+	if d == nil || len(d.backends) == 0 {
+		return SearchResponse{}, errors.New("websearch: no search backend available")
 	}
-	return c.backends[0].name
-}
-
-func (c *chainBackend) Search(ctx context.Context, req SearchRequest) (SearchResponse, error) {
-	candidates := c.backends
+	nowFn := c.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	candidates := d.backends
 	if c.cooldowns != nil {
-		candidates = c.cooldowns.orderEligible(c.backends)
+		candidates = c.cooldowns.orderEligible(d.backends)
 	}
 	var lastErr error
 	for _, entry := range candidates {
-		if err := ctx.Err(); err != nil {
-			return SearchResponse{}, err
+		resp, skipped, stop, err := c.runCandidate(ctx, d, entry, req, nowFn)
+		if skipped {
+			continue
 		}
-		resp, err := entry.backend.Search(ctx, req)
 		if err == nil {
-			if c.cooldowns != nil {
-				c.cooldowns.clear(entry.name)
-			}
-			if resp.Provider == "" {
-				resp.Provider = entry.name
-			}
 			return resp, nil
 		}
-		var ra *retryAfterError
-		if c.cooldowns != nil && errors.As(err, &ra) && ra.retryAfter > 0 {
-			c.cooldowns.record(entry.name, ra.retryAfter)
-		}
 		lastErr = err
-		if !errors.Is(err, ErrFallback) || errors.Is(err, context.Canceled) {
+		if stop {
 			return SearchResponse{}, err
 		}
 	}
@@ -293,6 +341,46 @@ func (c *chainBackend) Search(ctx context.Context, req SearchRequest) (SearchRes
 		return SearchResponse{}, errors.New("websearch: no search backend available")
 	}
 	return SearchResponse{}, lastErr
+}
+
+func (c *chainDispatcher) runCandidate(
+	ctx context.Context,
+	d *chainDispatch,
+	entry registeredBackend,
+	req SearchRequest,
+	nowFn func() time.Time,
+) (resp SearchResponse, skipped, stop bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return SearchResponse{}, false, true, err
+	}
+	attemptReq := req
+	if d.checkLive != nil {
+		narrowed, eligible, err := d.checkLive(entry.name, req)
+		if err != nil {
+			return SearchResponse{}, false, true, err
+		}
+		if !eligible {
+			return SearchResponse{}, true, false, nil
+		}
+		attemptReq = narrowed
+	}
+	start := nowFn()
+	resp, err = entry.backend.Search(ctx, attemptReq)
+	if d.onAttempt != nil {
+		d.onAttempt(entry.name, nowFn().Sub(start), err)
+	}
+	if err == nil {
+		if c.cooldowns != nil {
+			c.cooldowns.clear(entry.name)
+		}
+		resp.Provider = entry.name
+		return resp, false, false, nil
+	}
+	var ra *retryAfterError
+	if c.cooldowns != nil && errors.As(err, &ra) && ra.retryAfter > 0 {
+		c.cooldowns.record(entry.name, ra.retryAfter)
+	}
+	return SearchResponse{}, false, !errors.Is(err, ErrFallback) || errors.Is(err, context.Canceled), err
 }
 
 func applyMiddlewares(b Backend, mws []Middleware) Backend {
@@ -304,10 +392,20 @@ func applyMiddlewares(b Backend, mws []Middleware) Backend {
 	return b
 }
 
-func buildRegisteredBackends(cfg map[string]ProviderConfig, deps plugin.Deps, opts factoryOptions) (map[string]registeredBackend, error) {
+func buildRegisteredBackends(cfg map[string]ProviderConfig, deps plugin.Deps, opts factoryOptions, nowFn func() time.Time) (map[string]registeredBackend, error) {
+	for _, name := range sortedMapKeys(opts.backends) {
+		if _, ok := cfg[name]; !ok {
+			return nil, fmt.Errorf("websearch.WithBackend(%q) references unknown search provider", name)
+		}
+	}
+	for _, name := range sortedMapKeys(opts.backendMWs) {
+		if _, ok := cfg[name]; !ok {
+			return nil, fmt.Errorf("websearch.WrapBackend(%q) references unknown search provider", name)
+		}
+	}
 	out := make(map[string]registeredBackend, len(cfg))
 	for name, pc := range cfg {
-		entry, err := buildOneBackend(name, pc, deps, opts)
+		entry, err := buildOneBackend(name, pc, deps, opts, nowFn)
 		if err != nil {
 			return nil, fmt.Errorf("search_providers[%q]: %w", name, err)
 		}
@@ -316,7 +414,19 @@ func buildRegisteredBackends(cfg map[string]ProviderConfig, deps plugin.Deps, op
 	return out, nil
 }
 
-func buildOneBackend(name string, pc ProviderConfig, deps plugin.Deps, opts factoryOptions) (registeredBackend, error) {
+func sortedMapKeys[V any](m map[string]V) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+func buildOneBackend(name string, pc ProviderConfig, deps plugin.Deps, opts factoryOptions, nowFn func() time.Time) (registeredBackend, error) {
 	typ := strings.ToLower(strings.TrimSpace(pc.Type))
 	if typ == "sdk" {
 		b := opts.backends[name]
@@ -336,7 +446,7 @@ func buildOneBackend(name string, pc ProviderConfig, deps plugin.Deps, opts fact
 	if err != nil {
 		return registeredBackend{}, err
 	}
-	b, err := newBuiltinHTTPBackend(name, typ, pc, client)
+	b, err := newBuiltinHTTPBackend(name, typ, pc, client, nowFn)
 	if err != nil {
 		return registeredBackend{}, err
 	}
@@ -347,6 +457,18 @@ func buildOneBackend(name string, pc ProviderConfig, deps plugin.Deps, opts fact
 		vpcSafe: pc.VPCSafe,
 		backend: b,
 	}, nil
+}
+
+func resolveAndCheckBackendURL(raw, defaultURL string, pc ProviderConfig) (string, error) {
+	target := strings.TrimSpace(raw)
+	if target == "" {
+		target = defaultURL
+	}
+	allowHTTP := pc.AllowHTTP || pc.RequirePrivate || pc.VPCSafe
+	if err := egress.CheckEndpointURL(target, allowHTTP); err != nil {
+		return "", err
+	}
+	return target, nil
 }
 
 func newBackendHTTPClient(pc ProviderConfig, deps plugin.Deps) (*http.Client, error) {
@@ -366,28 +488,34 @@ func newBackendHTTPClient(pc ProviderConfig, deps plugin.Deps) (*http.Client, er
 	return d.NewHTTPClient()
 }
 
-func newBuiltinHTTPBackend(name, typ string, pc ProviderConfig, client *http.Client) (Backend, error) {
+func newBuiltinHTTPBackend(name, typ string, pc ProviderConfig, client *http.Client, nowFn func() time.Time) (Backend, error) {
 	switch typ {
 	case "searxng":
-		return newSearXNGBackend(name, pc, client)
+		return newSearXNGBackend(name, pc, client, nowFn)
 	case "brave":
-		return newBraveBackend(name, pc, client)
+		return newBraveBackend(name, pc, client, nowFn)
 	case "tavily":
-		return newTavilyBackend(name, pc, client)
+		return newTavilyBackend(name, pc, client, nowFn)
 	case "exa":
-		return newExaBackend(name, pc, client)
+		return newExaBackend(name, pc, client, nowFn)
 	case "custom":
-		return newCustomBackend(name, pc, client)
+		return newCustomBackend(name, pc, client, nowFn)
 	default:
 		return nil, fmt.Errorf("unsupported search provider type %q", pc.Type)
 	}
 }
 
-const maxSearchResponseBytes = 4 << 20
+const (
+	maxSearchResponseBytes = 4 << 20
+	maxErrorBodyDrainBytes = 4 << 10
+)
 
-func doSearchHTTP(ctx context.Context, client *http.Client, req *http.Request) ([]byte, error) {
+func doSearchHTTP(ctx context.Context, client *http.Client, req *http.Request, nowFn func() time.Time) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if nowFn == nil {
+		nowFn = time.Now
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -396,18 +524,13 @@ func doSearchHTTP(ctx context.Context, client *http.Client, req *http.Request) (
 		}
 		return nil, fmt.Errorf("search http request failed: %w", errors.Join(ErrFallback, err))
 	}
-	defer func() { _ = resp.Body.Close() }()
-
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxSearchResponseBytes))
-	if readErr != nil {
-		if errors.Is(readErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
-			return nil, context.Canceled
-		}
-		return nil, fmt.Errorf("read search response: %w", errors.Join(ErrFallback, readErr))
-	}
+	defer func() {
+		_, _ = io.CopyN(io.Discard, resp.Body, maxErrorBodyDrainBytes)
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError {
-		if retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), resp.StatusCode, time.Now()); retryAfter > 0 {
+		if retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), resp.StatusCode, nowFn()); retryAfter > 0 {
 			return nil, &retryAfterError{status: resp.StatusCode, retryAfter: retryAfter}
 		}
 		return nil, fmt.Errorf("search backend HTTP %d: %w", resp.StatusCode, ErrFallback)
@@ -415,7 +538,22 @@ func doSearchHTTP(ctx context.Context, client *http.Client, req *http.Request) (
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return nil, fmt.Errorf("search backend HTTP %d", resp.StatusCode)
 	}
+
+	body, readErr := egress.ReadAllLimit(resp.Body, maxSearchResponseBytes)
+	if readErr != nil {
+		if errors.Is(readErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return nil, context.Canceled
+		}
+		return nil, fmt.Errorf("read search response: %w", errors.Join(ErrFallback, readErr))
+	}
 	return body, nil
+}
+
+func decodeSearchJSON(body []byte, dst any) error {
+	if err := json.Unmarshal(body, dst); err != nil {
+		return fmt.Errorf("decode search response: %w", errors.Join(ErrFallback, err))
+	}
+	return nil
 }
 
 func newJSONPostRequest(ctx context.Context, targetURL string, payload any, headers map[string]string) (*http.Request, error) {

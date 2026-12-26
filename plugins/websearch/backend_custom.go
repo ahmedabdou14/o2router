@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/tidwall/gjson"
 )
@@ -27,12 +28,16 @@ type customBackend struct {
 	datePath    string
 	headers     map[string]string
 	client      *http.Client
+	now         func() time.Time
 }
 
-func newCustomBackend(name string, pc ProviderConfig, client *http.Client) (Backend, error) {
-	base := strings.TrimSpace(pc.URL)
-	if base == "" {
+func newCustomBackend(name string, pc ProviderConfig, client *http.Client, nowFn func() time.Time) (Backend, error) {
+	if strings.TrimSpace(pc.URL) == "" {
 		return nil, errors.New("custom provider requires url")
+	}
+	base, err := resolveAndCheckBackendURL(pc.URL, "", pc)
+	if err != nil {
+		return nil, err
 	}
 	method := strings.ToUpper(strings.TrimSpace(pc.Method))
 	if method == "" {
@@ -64,6 +69,7 @@ func newCustomBackend(name string, pc ProviderConfig, client *http.Client) (Back
 		datePath:    pc.DatePath,
 		headers:     maps.Clone(pc.Headers),
 		client:      client,
+		now:         nowFn,
 	}, nil
 }
 
@@ -74,9 +80,12 @@ func (b *customBackend) Search(ctx context.Context, req SearchRequest) (SearchRe
 	if err != nil {
 		return SearchResponse{}, err
 	}
-	body, err := doSearchHTTP(ctx, b.client, httpReq)
+	body, err := doSearchHTTP(ctx, b.client, httpReq, b.now)
 	if err != nil {
 		return SearchResponse{}, err
+	}
+	if !gjson.ValidBytes(body) {
+		return SearchResponse{}, fmt.Errorf("decode custom search response: %w", errors.Join(ErrFallback, errors.New("invalid JSON")))
 	}
 	arr := gjson.GetBytes(body, b.resultsPath)
 	if !arr.IsArray() {

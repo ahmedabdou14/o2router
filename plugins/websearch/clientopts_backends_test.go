@@ -171,7 +171,7 @@ func TestOpenRouterWebSearchAndClientOptionForwarding(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parseSearchToolArgs: %v", err)
 		}
-		scExec := p.executeBoundedSearch(ctx, mcpReq, d, "bifrostInternal-"+CanonicalToolName, CanonicalToolName, d.pinnedPolicy, searchReq, []registeredBackend{p.backends["sdk1"]})
+		scExec := p.executeBoundedSearch(ctx, mcpReq, d, "bifrostInternal-"+CanonicalToolName, CanonicalToolName, searchReq)
 		if scExec == nil || scExec.Response == nil {
 			t.Fatalf("executeBoundedSearch failed: %+v", scExec)
 		}
@@ -265,7 +265,7 @@ func TestBackendParityParameters(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		b, err := newTavilyBackend("tavily", ProviderConfig{URL: srv.URL, APIKey: "k"}, srv.Client())
+		b, err := newTavilyBackend("tavily", ProviderConfig{URL: srv.URL, APIKey: "k"}, srv.Client(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -274,6 +274,9 @@ func TestBackendParityParameters(t *testing.T) {
 		}
 		if _, err := b.Search(t.Context(), SearchRequest{Query: "q", Country: "ZZ"}); err != nil {
 			t.Fatal(err)
+		}
+		if _, hasKey := payloads[0]["api_key"]; hasKey {
+			t.Fatalf("tavily must authenticate via Authorization header only, not body api_key: %v", payloads[0])
 		}
 		if payloads[0]["country"] != "united states" {
 			t.Fatalf("tavily country for us = %v, want 'united states'", payloads[0]["country"])
@@ -297,8 +300,8 @@ func TestBackendParityParameters(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		bb, _ := newBraveBackend("brave", ProviderConfig{URL: srv.URL + "/brave", APIKey: "k"}, srv.Client())
-		sb, _ := newSearXNGBackend("searxng", ProviderConfig{URL: srv.URL}, srv.Client())
+		bb, _ := newBraveBackend("brave", ProviderConfig{URL: srv.URL + "/brave", APIKey: "k"}, srv.Client(), nil)
+		sb, _ := newSearXNGBackend("searxng", ProviderConfig{URL: srv.URL}, srv.Client(), nil)
 
 		req := SearchRequest{Query: "golang", AllowedDomains: []string{"go.dev", "*.pkg.go.dev"}}
 		if _, err := bb.Search(t.Context(), req); err != nil {
@@ -349,7 +352,7 @@ func TestBackendParityParameters(t *testing.T) {
 			AllowedDomains: []string{"a.com", "b.com"},
 			BlockedDomains: []string{"c.com"},
 		}
-		getB, _ := newCustomBackend("cget", ProviderConfig{URL: srv.URL, Method: "GET"}, srv.Client())
+		getB, _ := newCustomBackend("cget", ProviderConfig{URL: srv.URL, Method: "GET"}, srv.Client(), nil)
 		if _, err := getB.Search(t.Context(), req); err != nil {
 			t.Fatal(err)
 		}
@@ -358,7 +361,7 @@ func TestBackendParityParameters(t *testing.T) {
 			t.Fatalf("custom GET params mismatch: %+v", getQuery)
 		}
 
-		postB, _ := newCustomBackend("cpost", ProviderConfig{URL: srv.URL, Method: "POST"}, srv.Client())
+		postB, _ := newCustomBackend("cpost", ProviderConfig{URL: srv.URL, Method: "POST"}, srv.Client(), nil)
 		if _, err := postB.Search(t.Context(), req); err != nil {
 			t.Fatal(err)
 		}
@@ -395,19 +398,20 @@ func TestBackendRetryAfterCooldownFailover(t *testing.T) {
 	}))
 	defer secondarySrv.Close()
 
-	pB, _ := newCustomBackend("primary", ProviderConfig{URL: primarySrv.URL}, primarySrv.Client())
-	sB, _ := newCustomBackend("secondary", ProviderConfig{URL: secondarySrv.URL}, secondarySrv.Client())
+	nowFn := func() time.Time { return now }
+	pB, _ := newCustomBackend("primary", ProviderConfig{URL: primarySrv.URL}, primarySrv.Client(), nowFn)
+	sB, _ := newCustomBackend("secondary", ProviderConfig{URL: secondarySrv.URL}, secondarySrv.Client(), nowFn)
 
-	chain := &chainBackend{
+	chain := &chainDispatcher{cooldowns: cooldowns, now: nowFn}
+	dispatchCtx := context.WithValue(t.Context(), chainDispatchKey{}, &chainDispatch{
 		backends: []registeredBackend{
 			{name: "primary", backend: pB},
 			{name: "secondary", backend: sB},
 		},
-		cooldowns: cooldowns,
-	}
+	})
 
 	// Call 1: primary returns 429 + Retry-After: 30 -> fails over to secondary.
-	resp1, err := chain.Search(t.Context(), SearchRequest{Query: "q1"})
+	resp1, err := chain.Search(dispatchCtx, SearchRequest{Query: "q1"})
 	if err != nil || resp1.Provider != "secondary" {
 		t.Fatalf("call 1: resp=%+v err=%v", resp1, err)
 	}
@@ -417,7 +421,7 @@ func TestBackendRetryAfterCooldownFailover(t *testing.T) {
 
 	// Call 2 (10s later, inside 30s cooldown): skips primary completely!
 	now = now.Add(10 * time.Second)
-	resp2, err := chain.Search(t.Context(), SearchRequest{Query: "q2"})
+	resp2, err := chain.Search(dispatchCtx, SearchRequest{Query: "q2"})
 	if err != nil || resp2.Provider != "secondary" {
 		t.Fatalf("call 2: resp=%+v err=%v", resp2, err)
 	}
@@ -428,7 +432,7 @@ func TestBackendRetryAfterCooldownFailover(t *testing.T) {
 	// Call 3 (after 30s cooldown expires): primary resumes and succeeds.
 	primaryRateLimited.Store(false)
 	now = now.Add(25 * time.Second)
-	resp3, err := chain.Search(t.Context(), SearchRequest{Query: "q3"})
+	resp3, err := chain.Search(dispatchCtx, SearchRequest{Query: "q3"})
 	if err != nil || resp3.Provider != "primary" {
 		t.Fatalf("call 3: resp=%+v err=%v", resp3, err)
 	}
@@ -439,7 +443,7 @@ func TestBackendRetryAfterCooldownFailover(t *testing.T) {
 	// If every backend is in cooldown, original order is preserved rather than returning empty.
 	cooldowns.record("primary", 20*time.Second)
 	cooldowns.record("secondary", 20*time.Second)
-	resp4, err := chain.Search(t.Context(), SearchRequest{Query: "q4"})
+	resp4, err := chain.Search(dispatchCtx, SearchRequest{Query: "q4"})
 	if err != nil || resp4.Provider != "primary" {
 		t.Fatalf("all-cooled fallback: resp=%+v err=%v", resp4, err)
 	}

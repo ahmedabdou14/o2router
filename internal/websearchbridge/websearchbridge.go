@@ -52,5 +52,5 @@ type Host interface {
 	AllowsGatewayExecutionAnyPolicy(ctx *schemas.BifrostContext) bool
 	ConsumeDiscovery(ctx *schemas.BifrostContext) []string
 	InspectCacheGuard(ctx *schemas.BifrostContext, req *schemas.BifrostRequest)
-	VerifyPostBuiltin(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) *schemas.LLMPluginShortCircuit
+	VerifyPostBuiltin(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit)
 }

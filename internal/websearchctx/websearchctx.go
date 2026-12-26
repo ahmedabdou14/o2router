@@ -59,7 +59,31 @@ type (
 	jwtSensitivityKey   struct{}
 	shadowSuppressedKey struct{}
 	trackerKey          struct{}
+	retryRestoreKey     struct{}
 )
+
+type retryRestore struct {
+	fn func()
+}
+
+// SetRetryRestore registers a callback invoked before each same-attempt
+// provider retry so mutating provider converters cannot drop policy-enforced
+// ExtraParams across retries. Pass nil to clear any prior callback on ctx.
+func SetRetryRestore(ctx Setter, fn func()) {
+	if ctx != nil {
+		ctx.SetValue(retryRestoreKey{}, retryRestore{fn: fn})
+	}
+}
+
+// RestoreForRetry invokes the active retry-restore callback on ctx, if any.
+func RestoreForRetry(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if r, ok := ctx.Value(retryRestoreKey{}).(retryRestore); ok && r.fn != nil {
+		r.fn()
+	}
+}
 
 // ExecutionTracker records whether and how many times a gateway-managed web
 // search executed during the current request attempt. One fresh pointer is

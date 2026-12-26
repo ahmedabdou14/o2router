@@ -1492,6 +1492,9 @@
                     ],
                     "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
                   },
+                  "allow_http": {
+                    "type": "boolean"
+                  },
                   "allow_private": {
                     "type": "boolean"
                   },

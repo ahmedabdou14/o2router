@@ -2,6 +2,8 @@ package websearch
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -35,37 +37,42 @@ func detectWireProtocol(path string) wireProtocol {
 // clientSearchOptions captures caller-provided web search preferences before
 // stripSearchSurfaces removes native search fields for gateway execution.
 type clientSearchOptions struct {
-	allowedDomains []string
-	allowedDenyAll bool
-	blockedDomains []string
-	maxUses        *int
-	contextSize    string // "low" | "medium" | "high"
-	country        string // ISO-3166-1 alpha-2
-	timeRange      string // "day" | "week" | "month" | "year"
-	includeSources bool
-	wire           wireProtocol
+	allowedDomains         []string
+	allowedDenyAll         bool
+	blockedDomains         []string
+	maxUses                *int
+	contextSize            string // "low" | "medium" | "high"
+	country                string // ISO-3166-1 alpha-2
+	timeRange              string // "day" | "week" | "month" | "year"
+	includeSources         bool
+	externalWebAccessFalse bool
+	wire                   wireProtocol
 }
 
 const includeWebSearchSourcesKey = "web_search_call.action.sources"
 
-func extractClientSearchOptions(req *schemas.BifrostRequest, wire wireProtocol) clientSearchOptions {
+func extractClientSearchOptions(req *schemas.BifrostRequest, wire wireProtocol, nowFn func() time.Time) (clientSearchOptions, error) {
 	opts := clientSearchOptions{wire: wire}
 	if wire == wireAnthropic || wire == wireGemini {
 		opts.includeSources = true
 	}
 	if req == nil {
-		return opts
+		return opts, nil
 	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	var err error
 	switch {
 	case req.ChatRequest != nil && req.ChatRequest.Params != nil:
-		opts.extractChat(req.ChatRequest.Params)
+		err = opts.extractChat(req.ChatRequest.Params, nowFn)
 	case req.ResponsesRequest != nil && req.ResponsesRequest.Params != nil:
-		opts.extractResponses(req.ResponsesRequest.Params)
+		err = opts.extractResponses(req.ResponsesRequest.Params, nowFn)
 	}
-	return opts
+	return opts, err
 }
 
-func (o *clientSearchOptions) extractChat(params *schemas.ChatParameters) {
+func (o *clientSearchOptions) extractChat(params *schemas.ChatParameters, nowFn func() time.Time) error {
 	ws := params.WebSearchOptions
 	if ws == nil {
 		ws = parseExtraChatWebSearchOptions(params.ExtraParams)
@@ -76,8 +83,10 @@ func (o *clientSearchOptions) extractChat(params *schemas.ChatParameters) {
 			o.applyCountry(ws.UserLocation.Approximate.Country)
 		}
 		if ws.Filters != nil {
-			o.applyDomainFilters(ws.Filters.AllowedDomains, ws.Filters.BlockedDomains)
-			o.applyInterval(ws.Filters.TimeRangeFilter)
+			if err := o.applyDomainFilters(ws.Filters.AllowedDomains, ws.Filters.BlockedDomains); err != nil {
+				return err
+			}
+			o.applyInterval(ws.Filters.TimeRangeFilter, nowFn)
 		}
 	}
 	for i := range params.Tools {
@@ -85,52 +94,70 @@ func (o *clientSearchOptions) extractChat(params *schemas.ChatParameters) {
 		if !isWebSearchToolType(strings.ToLower(strings.TrimSpace(string(t.Type)))) {
 			continue
 		}
-		o.applyDomainFilters(t.AllowedDomains, t.BlockedDomains)
+		if err := o.applyDomainFilters(t.AllowedDomains, t.BlockedDomains); err != nil {
+			return err
+		}
 		o.applyMaxUses(t.MaxUses)
 	}
-	o.extractExtraParams(params.ExtraParams)
+	return o.extractExtraParams(params.ExtraParams)
 }
 
-func (o *clientSearchOptions) extractResponses(params *schemas.ResponsesParameters) {
+func (o *clientSearchOptions) extractResponses(params *schemas.ResponsesParameters, nowFn func() time.Time) error {
 	if slices.Contains(params.Include, includeWebSearchSourcesKey) {
 		o.includeSources = true
 	}
-	o.extractResponsesTools(params.Tools)
-	o.extractExtraParams(params.ExtraParams)
+	if err := o.extractResponsesTools(params.Tools, nowFn); err != nil {
+		return err
+	}
+	return o.extractExtraParams(params.ExtraParams)
 }
 
-func (o *clientSearchOptions) extractResponsesTools(tools []schemas.ResponsesTool) {
+func (o *clientSearchOptions) extractResponsesTools(tools []schemas.ResponsesTool, nowFn func() time.Time) error {
 	for i := range tools {
 		t := &tools[i]
 		if t.Type == schemas.ResponsesToolTypeNamespace && t.ResponsesToolNamespace != nil {
-			o.extractResponsesTools(t.Tools)
+			if err := o.extractResponsesTools(t.Tools, nowFn); err != nil {
+				return err
+			}
 			continue
 		}
-		if t.ResponsesToolWebSearch != nil {
-			ws := t.ResponsesToolWebSearch
-			o.applyContextSize(ws.SearchContextSize)
-			if ws.UserLocation != nil {
-				o.applyCountry(ws.UserLocation.Country)
-			}
-			if ws.Filters != nil {
-				o.applyDomainFilters(ws.Filters.AllowedDomains, ws.Filters.BlockedDomains)
-				o.applyInterval(ws.Filters.TimeRangeFilter)
-			}
-			o.applyMaxUses(ws.MaxUses)
+		if err := o.extractResponsesWebSearchTool(t.ResponsesToolWebSearch, nowFn); err != nil {
+			return err
 		}
-		if t.ResponsesToolWebSearchPreview != nil {
-			ws := t.ResponsesToolWebSearchPreview
+		if ws := t.ResponsesToolWebSearchPreview; ws != nil {
 			o.applyContextSize(ws.SearchContextSize)
 			if ws.UserLocation != nil {
 				o.applyCountry(ws.UserLocation.Country)
 			}
 		}
 	}
+	return nil
 }
 
-func (o *clientSearchOptions) extractExtraParams(extra map[string]any) {
+func (o *clientSearchOptions) extractResponsesWebSearchTool(ws *schemas.ResponsesToolWebSearch, nowFn func() time.Time) error {
+	if ws == nil {
+		return nil
+	}
+	if ws.ExternalWebAccess != nil && !*ws.ExternalWebAccess {
+		o.externalWebAccessFalse = true
+	}
+	o.applyContextSize(ws.SearchContextSize)
+	if ws.UserLocation != nil {
+		o.applyCountry(ws.UserLocation.Country)
+	}
+	if ws.Filters != nil {
+		if err := o.applyDomainFilters(ws.Filters.AllowedDomains, ws.Filters.BlockedDomains); err != nil {
+			return err
+		}
+		o.applyInterval(ws.Filters.TimeRangeFilter, nowFn)
+	}
+	o.applyMaxUses(ws.MaxUses)
+	return nil
+}
+
+func (o *clientSearchOptions) extractExtraParams(extra map[string]any) error {
 	if len(extra) == 0 {
-		return
+		return nil
 	}
 	for k, v := range extra {
 		switch strings.ToLower(strings.TrimSpace(k)) {
@@ -139,30 +166,39 @@ func (o *clientSearchOptions) extractExtraParams(extra map[string]any) {
 				o.applyTimeRange(s)
 			}
 		case "search_domain_filter":
-			o.applyPerplexityDomainFilter(v)
+			if err := o.applyPerplexityDomainFilter(v); err != nil {
+				return err
+			}
 		}
 	}
+	return nil
 }
 
-func (o *clientSearchOptions) applyPerplexityDomainFilter(raw any) {
+func (o *clientSearchOptions) applyPerplexityDomainFilter(raw any) error {
+	if raw == nil {
+		return nil
+	}
 	var entries []string
 	switch v := raw.(type) {
 	case []string:
 		entries = v
 	case []any:
+		entries = make([]string, 0, len(v))
 		for _, item := range v {
-			if s, ok := item.(string); ok {
-				entries = append(entries, s)
+			s, ok := item.(string)
+			if !ok {
+				return errors.New("search_domain_filter entries must be strings")
 			}
+			entries = append(entries, s)
 		}
 	default:
-		return
+		return errors.New("search_domain_filter must be a list of domain strings")
 	}
 	var allowed, blocked []string
 	for _, entry := range entries {
 		trimmed := strings.TrimSpace(entry)
 		if trimmed == "" {
-			continue
+			return errors.New("search_domain_filter cannot contain empty entries")
 		}
 		if dom, neg := strings.CutPrefix(trimmed, "-"); neg {
 			blocked = append(blocked, dom)
@@ -170,7 +206,7 @@ func (o *clientSearchOptions) applyPerplexityDomainFilter(raw any) {
 			allowed = append(allowed, trimmed)
 		}
 	}
-	o.applyDomainFilters(allowed, blocked)
+	return o.applyDomainFilters(allowed, blocked)
 }
 
 func parseExtraChatWebSearchOptions(extra map[string]any) *schemas.ChatWebSearchOptions {
@@ -191,13 +227,22 @@ func parseExtraChatWebSearchOptions(extra map[string]any) *schemas.ChatWebSearch
 	return nil
 }
 
-func (o *clientSearchOptions) applyDomainFilters(allowed, blocked []string) {
-	if norm := normalizeDomainList(allowed); len(norm) > 0 {
+func (o *clientSearchOptions) applyDomainFilters(allowed, blocked []string) error {
+	if len(allowed) > 0 {
+		norm, err := validateAndNormalizeDomainList(allowed)
+		if err != nil {
+			return fmt.Errorf("allowed_domains: %w", err)
+		}
 		o.allowedDomains, o.allowedDenyAll = intersectDomainLists(o.allowedDomains, o.allowedDenyAll, norm)
 	}
-	if norm := normalizeDomainList(blocked); len(norm) > 0 {
+	if len(blocked) > 0 {
+		norm, err := validateAndNormalizeDomainList(blocked)
+		if err != nil {
+			return fmt.Errorf("blocked_domains: %w", err)
+		}
 		o.blockedDomains = unionDomainLists(o.blockedDomains, norm)
 	}
+	return nil
 }
 
 func (o *clientSearchOptions) applyMaxUses(v *int) {
@@ -220,12 +265,22 @@ func (o *clientSearchOptions) applyContextSize(v *string) {
 	}
 }
 
+func normalizeCountryCode(raw string) (string, error) {
+	c := strings.ToUpper(strings.TrimSpace(raw))
+	if c == "" {
+		return "", nil
+	}
+	if len(c) == 2 && c[0] >= 'A' && c[0] <= 'Z' && c[1] >= 'A' && c[1] <= 'Z' {
+		return c, nil
+	}
+	return "", fmt.Errorf("invalid country code %q: must be a 2-letter ISO-3166-1 alpha-2 code", raw)
+}
+
 func (o *clientSearchOptions) applyCountry(v *string) {
 	if v == nil {
 		return
 	}
-	c := strings.ToUpper(strings.TrimSpace(*v))
-	if len(c) == 2 && c[0] >= 'A' && c[0] <= 'Z' && c[1] >= 'A' && c[1] <= 'Z' {
+	if c, err := normalizeCountryCode(*v); err == nil && c != "" {
 		o.country = c
 	}
 }
@@ -236,13 +291,13 @@ func (o *clientSearchOptions) applyTimeRange(raw string) {
 	}
 }
 
-func (o *clientSearchOptions) applyInterval(iv *schemas.Interval) {
+func (o *clientSearchOptions) applyInterval(iv *schemas.Interval, nowFn func() time.Time) {
 	if iv == nil || iv.StartTime.IsZero() {
 		return
 	}
 	end := iv.EndTime
 	if end.IsZero() {
-		end = time.Now().UTC()
+		end = nowFn().UTC()
 	}
 	d := end.Sub(iv.StartTime)
 	if d <= 0 {
@@ -276,12 +331,14 @@ func contextSizeMaxResults(size string, policyMax int) int {
 	}
 }
 
-// mergeClientFiltersIntoPolicy intersects caller allowed_domains and unions
-// caller blocked_domains with eff, reporting denyAll if the intersection is empty.
+// mergeClientFiltersIntoPolicy intersects caller allowed_domains, unions caller
+// blocked_domains with eff, and prunes shadowed or redundant entries. It reports
+// denyAll=true if no domain can survive the combined policy.
 func mergeClientFiltersIntoPolicy(eff EffectivePolicy, opts clientSearchOptions) (EffectivePolicy, bool) {
 	if opts.allowedDenyAll {
 		eff.AllowedDomains = nil
 		eff.AllowedDomainsDenyAll = true
+		eff.BlockedDomains = nil
 		return eff, true
 	}
 	if len(opts.allowedDomains) > 0 {
@@ -289,11 +346,15 @@ func mergeClientFiltersIntoPolicy(eff EffectivePolicy, opts clientSearchOptions)
 		eff.AllowedDomains, empty = intersectDomainLists(eff.AllowedDomains, eff.AllowedDomainsDenyAll, opts.allowedDomains)
 		if empty {
 			eff.AllowedDomainsDenyAll = true
+			eff.BlockedDomains = nil
 			return eff, true
 		}
 	}
 	if len(opts.blockedDomains) > 0 {
 		eff.BlockedDomains = unionDomainLists(eff.BlockedDomains, opts.blockedDomains)
 	}
-	return eff, false
+	eff.AllowedDomains, eff.AllowedDomainsDenyAll, eff.BlockedDomains = pruneDomainFilters(
+		eff.AllowedDomains, eff.AllowedDomainsDenyAll, eff.BlockedDomains,
+	)
+	return eff, eff.AllowedDomainsDenyAll
 }

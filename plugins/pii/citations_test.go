@@ -546,3 +546,560 @@ func TestMaskRestoreRemapsCitationOffsets(t *testing.T) {
 		}
 	})
 }
+
+func TestOutputRedactDropsOverlappingCitations(t *testing.T) {
+	t.Parallel()
+
+	p, err := pii.New(pii.Config{
+		Enabled: true,
+		Mode:    pii.ModeMaskRestore,
+		Output: pii.OutputConfig{
+			Mode:     pii.OutputRedact,
+			Entities: []pii.Entity{pii.EntityEmail},
+		},
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("chat_unary_drops_overlapping_preserves_other_and_non_url", func(t *testing.T) {
+		t.Parallel()
+		orig := "Café 🚀 email [alice@example.com](https://docs.example.com/pii) and [Docs](https://docs.example.com/ok)."
+		piiCite := "[alice@example.com](https://docs.example.com/pii)"
+		okCite := "[Docs](https://docs.example.com/ok)"
+		s1 := strings.Index(orig, piiCite)
+		s2 := strings.Index(orig, okCite)
+
+		resp := &schemas.BifrostResponse{
+			ChatResponse: &schemas.BifrostChatResponse{
+				Choices: []schemas.BifrostResponseChoice{{
+					Index: 0,
+					ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{
+						Message: &schemas.ChatMessage{
+							Role:    schemas.ChatMessageRoleAssistant,
+							Content: &schemas.ChatMessageContent{ContentStr: new(orig)},
+							ChatAssistantMessage: &schemas.ChatAssistantMessage{
+								Annotations: []schemas.ChatAssistantMessageAnnotation{
+									{
+										Type: "url_citation",
+										URLCitation: schemas.ChatAssistantMessageAnnotationCitation{
+											StartIndex: s1,
+											EndIndex:   s1 + len(piiCite),
+											Title:      "Contact",
+											URL:        new("https://docs.example.com/pii"),
+										},
+									},
+									{
+										Type: "file_citation",
+									},
+									{
+										Type: "url_citation",
+										URLCitation: schemas.ChatAssistantMessageAnnotationCitation{
+											StartIndex: s2,
+											EndIndex:   s2 + len(okCite),
+											Title:      "Docs",
+											URL:        new("https://docs.example.com/ok"),
+										},
+									},
+								},
+							},
+						},
+					},
+				}},
+			},
+		}
+
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		if _, sc, err := p.PreLLMHook(ctx, &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionRequest,
+			ChatRequest: &schemas.BifrostChatRequest{
+				Input: []schemas.ChatMessage{{
+					Role:    schemas.ChatMessageRoleUser,
+					Content: &schemas.ChatMessageContent{ContentStr: new("Hello")},
+				}},
+			},
+		}); err != nil || sc != nil {
+			t.Fatalf("PreLLMHook err=%v sc=%+v", err, sc)
+		}
+		out, berr, err := p.PostLLMHook(ctx, resp, nil)
+		if err != nil || berr != nil {
+			t.Fatalf("PostLLMHook err=%v berr=%+v", err, berr)
+		}
+		gotText := *out.ChatResponse.Choices[0].Message.Content.ContentStr
+		anns := out.ChatResponse.Choices[0].Message.Annotations
+		if len(anns) != 2 {
+			t.Fatalf("expected overlapping url_citation dropped leaving 2 annotations, got %+v", anns)
+		}
+		if anns[0].Type != "file_citation" {
+			t.Fatalf("expected non-url annotation preserved, got %+v", anns[0])
+		}
+		if anns[1].Type != "url_citation" || gotText[anns[1].URLCitation.StartIndex:anns[1].URLCitation.EndIndex] != okCite {
+			t.Fatalf("downstream citation mismatch: got %q want %q", gotText[anns[1].URLCitation.StartIndex:anns[1].URLCitation.EndIndex], okCite)
+		}
+		// Original slice must not be mutated.
+		if len(resp.ChatResponse.Choices[0].Message.Annotations) != 3 {
+			t.Fatal("input response annotations were mutated in place")
+		}
+	})
+
+	t.Run("responses_unary_drops_overlapping_preserves_other_and_non_url", func(t *testing.T) {
+		t.Parallel()
+		orig := "See [bob@corp.test](https://docs.example.com/pii) and [Spec](https://go.dev/ref/spec)."
+		piiCite := "[bob@corp.test](https://docs.example.com/pii)"
+		okCite := "[Spec](https://go.dev/ref/spec)"
+		s1 := strings.Index(orig, piiCite)
+		s2 := strings.Index(orig, okCite)
+
+		resp := &schemas.BifrostResponse{
+			ResponsesResponse: &schemas.BifrostResponsesResponse{
+				Output: []schemas.ResponsesMessage{{
+					Type: new(schemas.ResponsesMessageTypeMessage),
+					Content: &schemas.ResponsesMessageContent{
+						ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+							Type: schemas.ResponsesOutputMessageContentTypeText,
+							Text: new(orig),
+							ResponsesOutputMessageContentText: &schemas.ResponsesOutputMessageContentText{
+								Annotations: []schemas.ResponsesOutputMessageContentTextAnnotation{
+									{
+										Type:       "url_citation",
+										URL:        new("https://docs.example.com/pii"),
+										Title:      new("PII"),
+										StartIndex: new(s1),
+										EndIndex:   new(s1 + len(piiCite)),
+									},
+									{
+										Type: "file_citation",
+									},
+									{
+										Type:       "url_citation",
+										URL:        new("https://go.dev/ref/spec"),
+										Title:      new("Spec"),
+										StartIndex: new(s2),
+										EndIndex:   new(s2 + len(okCite)),
+									},
+								},
+							},
+						}},
+					},
+				}},
+			},
+		}
+
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		if _, sc, err := p.PreLLMHook(ctx, &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Input: []schemas.ResponsesMessage{{
+					Role:    new(schemas.ResponsesInputMessageRoleUser),
+					Content: &schemas.ResponsesMessageContent{ContentStr: new("Hello")},
+				}},
+			},
+		}); err != nil || sc != nil {
+			t.Fatalf("PreLLMHook err=%v sc=%+v", err, sc)
+		}
+		out, berr, err := p.PostLLMHook(ctx, resp, nil)
+		if err != nil || berr != nil {
+			t.Fatalf("PostLLMHook err=%v berr=%+v", err, berr)
+		}
+		blk := out.ResponsesResponse.Output[0].Content.ContentBlocks[0]
+		if len(blk.Annotations) != 2 || blk.Annotations[0].Type != "file_citation" {
+			t.Fatalf("expected overlapping url_citation dropped and file_citation preserved, got %+v", blk.Annotations)
+		}
+		a := blk.Annotations[1]
+		if (*blk.Text)[*a.StartIndex:*a.EndIndex] != okCite {
+			t.Fatalf("downstream responses citation = %q, want %q", (*blk.Text)[*a.StartIndex:*a.EndIndex], okCite)
+		}
+	})
+}
+
+func TestStreamOutputRedactAndRestoreComposesCitationOffsets(t *testing.T) {
+	t.Parallel()
+
+	p, err := pii.New(pii.Config{
+		Enabled:  true,
+		Mode:     pii.ModeMaskRestore,
+		Entities: []pii.Entity{pii.EntityEmail},
+		Output: pii.OutputConfig{
+			Mode:     pii.OutputRedact,
+			Entities: []pii.Entity{pii.EntityEmail},
+		},
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("chat_stream_split_email_multibyte_and_overlapping_citation", func(t *testing.T) {
+		t.Parallel()
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		if _, sc, err := p.PreLLMHook(ctx, &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionStreamRequest,
+			ChatRequest: &schemas.BifrostChatRequest{
+				Input: []schemas.ChatMessage{{
+					Role:    schemas.ChatMessageRoleUser,
+					Content: &schemas.ChatMessageContent{ContentStr: new("Hello")},
+				}},
+			},
+		}); err != nil || sc != nil {
+			t.Fatalf("PreLLMHook err=%v sc=%+v", err, sc)
+		}
+
+		fullOrig := "Café 🚀 email [alice@example.com](https://docs.example.com/pii) see [Docs](https://docs.example.com/a)."
+		piiCite := "[alice@example.com](https://docs.example.com/pii)"
+		okCite := "[Docs](https://docs.example.com/a)"
+		s1 := strings.Index(fullOrig, piiCite)
+		s2 := strings.Index(fullOrig, okCite)
+
+		chunks := []*schemas.BifrostResponse{
+			{ChatResponse: &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{
+				Index: 0, ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{Delta: &schemas.ChatStreamResponseChoiceDelta{Content: new("Café 🚀 email [ali")}},
+			}}}},
+			{ChatResponse: &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{
+				Index: 0, ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{Delta: &schemas.ChatStreamResponseChoiceDelta{Content: new("ce@example.com](https://docs.example.com/pii) ")}},
+			}}}},
+			{ChatResponse: &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{
+				Index:        0,
+				FinishReason: new("stop"),
+				ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{Delta: &schemas.ChatStreamResponseChoiceDelta{
+					Content: new("see [Docs](https://docs.example.com/a)."),
+					Annotations: []schemas.ChatAssistantMessageAnnotation{
+						{
+							Type: "url_citation",
+							URLCitation: schemas.ChatAssistantMessageAnnotationCitation{
+								StartIndex: s1,
+								EndIndex:   s1 + len(piiCite),
+								Title:      "Overlap",
+								URL:        new("https://docs.example.com/pii"),
+							},
+						},
+						{
+							Type: "url_citation",
+							URLCitation: schemas.ChatAssistantMessageAnnotationCitation{
+								StartIndex: s2,
+								EndIndex:   s2 + len(okCite),
+								Title:      "Docs",
+								URL:        new("https://docs.example.com/a"),
+							},
+						},
+					},
+				}},
+			}}}},
+		}
+
+		var delivered strings.Builder
+		var finalAnns []schemas.ChatAssistantMessageAnnotation
+		for i, ch := range chunks {
+			if i == len(chunks)-1 {
+				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+			}
+			out, berr, err := p.PostLLMHook(ctx, ch, nil)
+			if err != nil || berr != nil {
+				t.Fatalf("chunk %d err=%v berr=%+v", i, err, berr)
+			}
+			dl := out.ChatResponse.Choices[0].Delta
+			if dl.Content != nil {
+				delivered.WriteString(*dl.Content)
+			}
+			if len(dl.Annotations) > 0 {
+				finalAnns = dl.Annotations
+			}
+		}
+
+		got := delivered.String()
+		if strings.Contains(got, "alice@example.com") {
+			t.Fatalf("expected split email redacted, got %q", got)
+		}
+		if len(finalAnns) != 1 || got[finalAnns[0].URLCitation.StartIndex:finalAnns[0].URLCitation.EndIndex] != okCite {
+			b, _ := json.Marshal(finalAnns)
+			t.Fatalf("stream redaction citation mismatch: text=%q anns=%s", got, string(b))
+		}
+	})
+
+	t.Run("chat_stream_combined_split_placeholder_and_split_email_redact", func(t *testing.T) {
+		t.Parallel()
+		for _, midStreamAnnotation := range []bool{false, true} {
+			name := "on_finish"
+			if midStreamAnnotation {
+				name = "mid_stream_while_held"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				if _, sc, err := p.PreLLMHook(ctx, &schemas.BifrostRequest{
+					RequestType: schemas.ChatCompletionStreamRequest,
+					ChatRequest: &schemas.BifrostChatRequest{
+						Input: []schemas.ChatMessage{{
+							Role:    schemas.ChatMessageRoleUser,
+							Content: &schemas.ChatMessageContent{ContentStr: new("Lookup a@b.co")},
+						}},
+					},
+				}); err != nil || sc != nil {
+					t.Fatalf("PreLLMHook err=%v sc=%+v", err, sc)
+				}
+
+				fullModel := "Café 🚀 for <EMAIL_ADDRESS_1>, contact bob@corp.test per [Guide](https://docs.example.com/g)."
+				cite := "[Guide](https://docs.example.com/g)"
+				st := strings.Index(fullModel, cite)
+				ann := schemas.ChatAssistantMessageAnnotation{
+					Type: "url_citation",
+					URLCitation: schemas.ChatAssistantMessageAnnotationCitation{
+						StartIndex: st,
+						EndIndex:   st + len(cite),
+						Title:      "Guide",
+						URL:        new("https://docs.example.com/g"),
+					},
+				}
+
+				var chunks []*schemas.BifrostResponse
+				if midStreamAnnotation {
+					chunks = []*schemas.BifrostResponse{
+						{ChatResponse: &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{
+							Index: 0, ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{Delta: &schemas.ChatStreamResponseChoiceDelta{Content: new("Café 🚀 for <EMAIL_ADDR")}},
+						}}}},
+						{ChatResponse: &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{
+							Index: 0, ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{Delta: &schemas.ChatStreamResponseChoiceDelta{Content: new("ESS_1>, contact bob@co")}},
+						}}}},
+						{ChatResponse: &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{
+							Index: 0, ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{Delta: &schemas.ChatStreamResponseChoiceDelta{
+								Content:     new("rp.test per [Guide](https://docs.example.com/g)."),
+								Annotations: []schemas.ChatAssistantMessageAnnotation{ann},
+							}},
+						}}}},
+						{ChatResponse: &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{
+							Index:                    0,
+							FinishReason:             new("stop"),
+							ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{Delta: &schemas.ChatStreamResponseChoiceDelta{}},
+						}}}},
+					}
+				} else {
+					chunks = []*schemas.BifrostResponse{
+						{ChatResponse: &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{
+							Index: 0, ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{Delta: &schemas.ChatStreamResponseChoiceDelta{Content: new("Café 🚀 for <EMAIL_ADDR")}},
+						}}}},
+						{ChatResponse: &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{
+							Index: 0, ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{Delta: &schemas.ChatStreamResponseChoiceDelta{Content: new("ESS_1>, contact bob@co")}},
+						}}}},
+						{ChatResponse: &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{
+							Index:        0,
+							FinishReason: new("stop"),
+							ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{Delta: &schemas.ChatStreamResponseChoiceDelta{
+								Content:     new("rp.test per [Guide](https://docs.example.com/g)."),
+								Annotations: []schemas.ChatAssistantMessageAnnotation{ann},
+							}},
+						}}}},
+					}
+				}
+
+				var delivered strings.Builder
+				var gotAnns []schemas.ChatAssistantMessageAnnotation
+				for i, ch := range chunks {
+					if i == len(chunks)-1 {
+						ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+					}
+					out, berr, err := p.PostLLMHook(ctx, ch, nil)
+					if err != nil || berr != nil {
+						t.Fatalf("chunk %d err=%v berr=%+v", i, err, berr)
+					}
+					dl := out.ChatResponse.Choices[0].Delta
+					if dl.Content != nil {
+						delivered.WriteString(*dl.Content)
+					}
+					if len(dl.Annotations) > 0 {
+						gotAnns = append(gotAnns, dl.Annotations...)
+					}
+				}
+
+				got := delivered.String()
+				want := "Café 🚀 for a@b.co, contact [REDACTED_EMAIL_ADDRESS] per [Guide](https://docs.example.com/g)."
+				if got != want {
+					t.Fatalf("delivered = %q, want %q", got, want)
+				}
+				if len(gotAnns) != 1 || got[gotAnns[0].URLCitation.StartIndex:gotAnns[0].URLCitation.EndIndex] != cite {
+					b, _ := json.Marshal(gotAnns)
+					t.Fatalf("composed stream annotation mismatch: text=%q anns=%s", got, string(b))
+				}
+			})
+		}
+	})
+
+	t.Run("chat_stream_progressive_multi_flush_accumulates_edits", func(t *testing.T) {
+		t.Parallel()
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		if _, sc, err := p.PreLLMHook(ctx, &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionStreamRequest,
+			ChatRequest: &schemas.BifrostChatRequest{
+				Input: []schemas.ChatMessage{{
+					Role:    schemas.ChatMessageRoleUser,
+					Content: &schemas.ChatMessageContent{ContentStr: new("User a@b.co")},
+				}},
+			},
+		}); err != nil || sc != nil {
+			t.Fatalf("PreLLMHook err=%v sc=%+v", err, sc)
+		}
+
+		// >300 bytes between edits forces an early outputWindow release flush before final finish.
+		filler := strings.Repeat(" padding words", 25) + " "
+		part1 := "First leak1@corp.test for <EMAIL_ADDRESS_1>" + filler
+		part2 := "second leak2@corp.test see [Ref](https://docs.example.com/ref)."
+		fullModel := part1 + part2
+		cite := "[Ref](https://docs.example.com/ref)"
+		st := strings.Index(fullModel, cite)
+
+		chunks := []*schemas.BifrostResponse{
+			{ChatResponse: &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{
+				Index: 0, ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{Delta: &schemas.ChatStreamResponseChoiceDelta{Content: new(part1)}},
+			}}}},
+			{ChatResponse: &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{
+				Index:        0,
+				FinishReason: new("stop"),
+				ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{Delta: &schemas.ChatStreamResponseChoiceDelta{
+					Content: new(part2),
+					Annotations: []schemas.ChatAssistantMessageAnnotation{{
+						Type: "url_citation",
+						URLCitation: schemas.ChatAssistantMessageAnnotationCitation{
+							StartIndex: st,
+							EndIndex:   st + len(cite),
+							Title:      "Ref",
+							URL:        new("https://docs.example.com/ref"),
+						},
+					}},
+				}},
+			}}}},
+		}
+
+		var delivered strings.Builder
+		var gotAnns []schemas.ChatAssistantMessageAnnotation
+		for i, ch := range chunks {
+			if i == len(chunks)-1 {
+				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+			}
+			out, berr, err := p.PostLLMHook(ctx, ch, nil)
+			if err != nil || berr != nil {
+				t.Fatalf("chunk %d err=%v berr=%+v", i, err, berr)
+			}
+			dl := out.ChatResponse.Choices[0].Delta
+			if dl.Content != nil {
+				delivered.WriteString(*dl.Content)
+			}
+			gotAnns = append(gotAnns, dl.Annotations...)
+		}
+
+		got := delivered.String()
+		if strings.Contains(got, "leak1@corp.test") || strings.Contains(got, "leak2@corp.test") || !strings.Contains(got, "a@b.co") {
+			t.Fatalf("unexpected multi-flush delivered text: %q", got)
+		}
+		if len(gotAnns) != 1 || got[gotAnns[0].URLCitation.StartIndex:gotAnns[0].URLCitation.EndIndex] != cite {
+			b, _ := json.Marshal(gotAnns)
+			t.Fatalf("multi-flush citation mismatch: text=%q anns=%s", got, string(b))
+		}
+	})
+
+	t.Run("responses_stream_restore_remaps_annotation_added_with_and_without_item_id", func(t *testing.T) {
+		t.Parallel()
+		restoreOnly, err := pii.New(pii.Config{
+			Enabled:  true,
+			Mode:     pii.ModeMaskRestore,
+			Entities: []pii.Entity{pii.EntityEmail},
+		}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		if _, sc, err := restoreOnly.PreLLMHook(ctx, &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesStreamRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Input: []schemas.ResponsesMessage{{
+					Role:    new(schemas.ResponsesInputMessageRoleUser),
+					Content: &schemas.ResponsesMessageContent{ContentStr: new("Lookup a@b.co")},
+				}},
+			},
+		}); err != nil || sc != nil {
+			t.Fatalf("PreLLMHook err=%v sc=%+v", err, sc)
+		}
+
+		fullMasked := "Café 🚀 <EMAIL_ADDRESS_1> see [Docs](https://docs.example.com/r)."
+		cite := "[Docs](https://docs.example.com/r)"
+		st := strings.Index(fullMasked, cite)
+
+		events := []*schemas.BifrostResponsesStreamResponse{
+			{
+				Type:         schemas.ResponsesStreamResponseTypeOutputTextDelta,
+				ItemID:       new("msg_1"),
+				OutputIndex:  new(0),
+				ContentIndex: new(0),
+				Delta:        new("Café 🚀 <EMAIL_ADDR"),
+			},
+			{
+				Type:         schemas.ResponsesStreamResponseTypeOutputTextDelta,
+				ItemID:       new("msg_1"),
+				OutputIndex:  new(0),
+				ContentIndex: new(0),
+				Delta:        new("ESS_1> see [Docs](https://docs.example.com/r)."),
+			},
+			{
+				Type:         schemas.ResponsesStreamResponseTypeOutputTextDone,
+				ItemID:       new("msg_1"),
+				OutputIndex:  new(0),
+				ContentIndex: new(0),
+				Text:         new(fullMasked),
+			},
+			{
+				Type:         schemas.ResponsesStreamResponseTypeOutputTextAnnotationAdded,
+				ItemID:       new("msg_1"),
+				OutputIndex:  new(0),
+				ContentIndex: new(0),
+				Annotation: &schemas.ResponsesOutputMessageContentTextAnnotation{
+					Type:       "url_citation",
+					URL:        new("https://docs.example.com/r"),
+					Title:      new("Docs"),
+					StartIndex: new(st),
+					EndIndex:   new(st + len(cite)),
+				},
+			},
+			{
+				Type:         schemas.ResponsesStreamResponseTypeOutputTextAnnotationAdded,
+				OutputIndex:  new(0),
+				ContentIndex: new(0),
+				Annotation: &schemas.ResponsesOutputMessageContentTextAnnotation{
+					Type:       "url_citation",
+					URL:        new("https://docs.example.com/r"),
+					Title:      new("Docs"),
+					StartIndex: new(st),
+					EndIndex:   new(st + len(cite)),
+				},
+			},
+		}
+
+		var delivered strings.Builder
+		var anns []*schemas.ResponsesOutputMessageContentTextAnnotation
+		for i, ev := range events {
+			if i == len(events)-1 {
+				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+			}
+			out, berr, err := restoreOnly.PostLLMHook(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: ev}, nil)
+			if err != nil || berr != nil {
+				t.Fatalf("event %d err=%v berr=%+v", i, err, berr)
+			}
+			gotEv := out.ResponsesStreamResponse
+			if gotEv.Type == schemas.ResponsesStreamResponseTypeOutputTextDelta && gotEv.Delta != nil {
+				delivered.WriteString(*gotEv.Delta)
+			}
+			if gotEv.Type == schemas.ResponsesStreamResponseTypeOutputTextAnnotationAdded && gotEv.Annotation != nil {
+				anns = append(anns, gotEv.Annotation)
+			}
+		}
+
+		got := delivered.String()
+		want := "Café 🚀 a@b.co see [Docs](https://docs.example.com/r)."
+		if got != want {
+			t.Fatalf("delivered = %q, want %q", got, want)
+		}
+		if len(anns) != 2 {
+			t.Fatalf("expected 2 remapped annotation.added events, got %d", len(anns))
+		}
+		for i, a := range anns {
+			if got[*a.StartIndex:*a.EndIndex] != cite {
+				t.Fatalf("annotation[%d] [%d:%d] = %q, want %q", i, *a.StartIndex, *a.EndIndex, got[*a.StartIndex:*a.EndIndex], cite)
+			}
+		}
+	})
+}

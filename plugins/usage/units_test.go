@@ -190,6 +190,32 @@ func TestWebSearchCallMetering(t *testing.T) {
 			t.Fatalf("mcp_tool_call event inherited WebSearchCalls=%d, want 0", ev.WebSearchCalls)
 		}
 	})
+
+	t.Run("failed_request_with_billed_usage_records_web_search_calls", func(t *testing.T) {
+		t.Parallel()
+		p, sink := newCapturePlugin(t)
+		ctx := requestCtx(t.Context())
+		_, _, _ = p.PreLLMHook(ctx, &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest})
+		billedErr := &schemas.BifrostError{
+			StatusCode: new(502),
+			Error:      &schemas.ErrorField{Message: "upstream failure"},
+			ExtraFields: schemas.BifrostErrorExtraFields{
+				RequestType: schemas.ChatCompletionRequest,
+				BilledUsage: &schemas.BifrostLLMUsage{
+					PromptTokens: 15,
+					ToolUsage:    &schemas.ToolUsage{WebSearch: &schemas.WebSearchToolUsage{NumRequests: 2}},
+				},
+			},
+		}
+		_, _, _ = p.PostLLMHook(ctx, nil, billedErr)
+		ev := onlyEvent(t, p, sink)
+		if ev.Outcome != usage.OutcomeFailed {
+			t.Fatalf("Outcome = %q, want %q", ev.Outcome, usage.OutcomeFailed)
+		}
+		if ev.WebSearchCalls != 2 {
+			t.Fatalf("WebSearchCalls = %d, want 2", ev.WebSearchCalls)
+		}
+	})
 }
 
 func TestEmptyCloudEventMaskSurvivesConfigRoundTrip(t *testing.T) {
