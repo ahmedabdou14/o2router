@@ -1041,6 +1041,33 @@ func TestBootAliasesIncludesIdentityForMixedUnaliasedKeys(t *testing.T) {
 			Models: schemas.WhiteList{"gpt-4o"},
 		},
 	})
+	// Key with empty whitelist (deny-all in Bifrost) or disabled flag must not add an unaliased identity.
+	ws.internProviderKey(&registry.ProviderKey{
+		Provider: schemas.Azure,
+		Key: schemas.Key{
+			ID: "k-empty",
+		},
+	})
+	ws.internProviderKey(&registry.ProviderKey{
+		Provider: schemas.Azure,
+		Key: schemas.Key{
+			ID:      "k-disabled",
+			Enabled: new(false),
+			Models:  schemas.WhiteList{"my-deploy"},
+		},
+	})
+	// Blacklisted aliased key must also be excluded from BootAliases.
+	ws.internProviderKey(&registry.ProviderKey{
+		Provider: schemas.Azure,
+		Key: schemas.Key{
+			ID:                "k-blacklisted",
+			Models:            schemas.WhiteList{"*"},
+			BlacklistedModels: schemas.BlackList{"my-deploy"},
+			Aliases: schemas.KeyAliases{
+				"my-deploy": {ModelID: "gpt-4o"},
+			},
+		},
+	})
 	got := ws.bridge.BootAliases(schemas.Azure, "my-deploy")
 	if len(got) != 1 || got[0].ModelID != "opaque-claude" || got[0].ModelFamily != schemas.ModelFamilyAnthropic {
 		t.Fatalf("single aliased key BootAliases = %+v, want only opaque-claude", got)
@@ -1071,5 +1098,21 @@ func TestBootAliasesIncludesIdentityForMixedUnaliasedKeys(t *testing.T) {
 	}
 	if !hasClaude || !hasIdentity {
 		t.Fatalf("expected both opaque-claude and unaliased my-deploy, got %+v", gotMixed)
+	}
+
+	// ModelCaps must ignore stale BifrostContextKeyResolvedAlias left from a failed primary attempt.
+	staleCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	staleCtx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{
+		Key:    "old-primary",
+		Config: &schemas.AliasConfig{ModelID: "meta.llama3-70b-instruct-v1:0"},
+	})
+	freshCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	gotStale := ws.bridge.ModelCaps(staleCtx, schemas.Bedrock, "anthropic.claude-sonnet-4-5-20250929-v1:0")
+	gotFresh := ws.bridge.ModelCaps(freshCtx, schemas.Bedrock, "anthropic.claude-sonnet-4-5-20250929-v1:0")
+	for _, def := range []bool{false, true} {
+		if gotStale.SupportsForcedToolChoice(def) != gotFresh.SupportsForcedToolChoice(def) ||
+			gotStale.ToolChoiceStructSupported(def) != gotFresh.ToolChoiceStructSupported(def) {
+			t.Fatalf("ModelCaps with stale alias differed from fresh for default=%v", def)
+		}
 	}
 }

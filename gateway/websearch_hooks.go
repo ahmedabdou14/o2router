@@ -60,7 +60,6 @@ func clearReusedStreamContextKeys(ctx *schemas.BifrostContext) {
 	ctx.ClearValue(schemas.BifrostContextKeyStructuredOutputToolName)
 	ctx.ClearValue(schemas.BifrostContextKeyStructuredOutputGrammarRetry)
 	ctx.ClearValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback)
-	ctx.ClearValue(schemas.BifrostContextKeyInjectedToolsExecuted)
 }
 
 func (p *webSearchSettleGuardPlugin) PreLLMHook(

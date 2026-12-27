@@ -2071,3 +2071,277 @@ func TestRound4HardeningRegressionMatrix(t *testing.T) {
 		}
 	})
 }
+
+func TestRound5HardeningRegressionMatrix(t *testing.T) {
+	t.Parallel()
+
+	t.Run("stale_primary_resolved_alias_does_not_bypass_azure_fallback_policy", func(t *testing.T) {
+		t.Parallel()
+
+		// 1. Stale non-Anthropic alias from failed primary must NOT prevent pinning
+		// web_search_20250305 or rejecting offline search on an opaque Azure Claude boot alias.
+		pPin, err := New(Config{
+			Enabled: true,
+			Mode:    ModeNativeOnly,
+		}, loopbackDeps())
+		if err != nil {
+			t.Fatal(err)
+		}
+		pPin.SetBridge(&stubBridge{
+			aliases: []websearchbridge.BootAlias{{
+				ModelID:   "dep-opaque-claude",
+				ModelName: "claude-sonnet-4-6",
+			}},
+		})
+
+		ctx1 := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx1.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{
+			Key:    "grok-primary",
+			Config: &schemas.AliasConfig{ModelID: "grok-4"},
+		})
+		reqPin := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.Azure,
+				Model:    "sonnet-prod",
+				Params: &schemas.ResponsesParameters{
+					Tools: []schemas.ResponsesTool{{
+						Type: schemas.ResponsesToolTypeWebSearch,
+						ResponsesToolWebSearch: &schemas.ResponsesToolWebSearch{
+							Version: new("web_search_20260209"),
+						},
+					}},
+				},
+			},
+		}
+		outPin, scPin, err := pPin.PreLLMHook(ctx1, reqPin)
+		if err != nil || scPin != nil {
+			t.Fatalf("opaque Claude fallback with stale xAI alias unexpected error: err=%v sc=%+v", err, scPin)
+		}
+		gotVer := outPin.ResponsesRequest.Params.Tools[0].ResponsesToolWebSearch.Version
+		if gotVer == nil || *gotVer != anthropicSafeWebSearchType {
+			t.Fatalf("opaque Claude fallback version = %v, want %q", gotVer, anthropicSafeWebSearchType)
+		}
+
+		// 2. Stale Anthropic alias from failed primary must NOT make unaliased azure/gpt-5
+		// appear capable of blocked_domains or max_uses under native_only.
+		pBlocked, err := New(Config{
+			Enabled:        true,
+			Mode:           ModeNativeOnly,
+			BlockedDomains: []string{"evil.example"},
+		}, loopbackDeps())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx2 := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx2.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{
+			Key:    "claude-primary",
+			Config: &schemas.AliasConfig{ModelID: "claude-sonnet-4-6"},
+		})
+		reqGPT := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.Azure,
+				Model:    "gpt-5",
+				Params: &schemas.ResponsesParameters{
+					Tools: []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeWebSearch}},
+				},
+			},
+		}
+		_, scGPT, err := pBlocked.PreLLMHook(ctx2, reqGPT)
+		if err != nil || scGPT == nil || scGPT.Error == nil || scGPT.Error.StatusCode == nil || *scGPT.Error.StatusCode != http.StatusForbidden {
+			t.Fatalf("azure/gpt-5 fallback with stale Claude alias under blocked_domains: want 403, got err=%v sc=%+v", err, scGPT)
+		}
+	})
+
+	t.Run("global_allow_x_search_and_web_fetch_overridden_by_restrictive_tenant_and_live_tighten", func(t *testing.T) {
+		t.Parallel()
+
+		p, err := New(Config{
+			Enabled:       true,
+			Mode:          ModeNativeWithFallback,
+			AllowXSearch:  new(true),
+			AllowWebFetch: new(true),
+			Rules: []RuleConfig{
+				{Scope: "team", ID: "team-airgap", AirgapMode: true},
+				{Scope: "team", ID: "team-vpc", VPCOnly: true},
+				{Scope: "team", ID: "team-deny", Mode: ModeDeny},
+				{Scope: "team", ID: "team-gw", Mode: ModeGatewayOnly},
+			},
+		}, loopbackDeps())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cp := p.policyForContext(nil)
+		for _, tc := range []struct {
+			team      string
+			wantX     bool
+			wantFetch bool
+		}{
+			{team: "team-open", wantX: true, wantFetch: true},
+			{team: "team-airgap", wantX: false, wantFetch: false},
+			{team: "team-vpc", wantX: false, wantFetch: false},
+			{team: "team-deny", wantX: false, wantFetch: false},
+			{team: "team-gw", wantX: false, wantFetch: true},
+		} {
+			eff := cp.Evaluate(stubIdentity{teams: []schemas.EntityRef{{ID: tc.team}}}, "xai")
+			if got := eff.AllowXSearchEffective(); got != tc.wantX {
+				t.Fatalf("team=%s AllowXSearchEffective()=%v, want %v", tc.team, got, tc.wantX)
+			}
+			if got := eff.AllowWebFetchEffective(); got != tc.wantFetch {
+				t.Fatalf("team=%s AllowWebFetchEffective()=%v, want %v", tc.team, got, tc.wantFetch)
+			}
+		}
+
+		// End-to-end PreLLMHook denial of x_search and web_fetch for air-gapped tenant.
+		for _, toolType := range []schemas.ResponsesToolType{
+			schemas.ResponsesToolTypeXSearch,
+			schemas.ResponsesToolTypeWebFetch,
+		} {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			//nolint:staticcheck // unit test sets fallback governance team key directly
+			ctx.SetValue(schemas.BifrostContextKeyGovernanceTeamID, "team-airgap")
+			req := &schemas.BifrostRequest{
+				RequestType: schemas.ResponsesRequest,
+				ResponsesRequest: &schemas.BifrostResponsesRequest{
+					Provider: schemas.XAI,
+					Model:    "grok-4",
+					Params: &schemas.ResponsesParameters{
+						Tools: []schemas.ResponsesTool{{Type: toolType}},
+					},
+				},
+			}
+			_, sc, err := p.PreLLMHook(ctx, req)
+			if err != nil || sc == nil || sc.Error == nil || sc.Error.StatusCode == nil || *sc.Error.StatusCode != http.StatusForbidden {
+				t.Fatalf("airgap tenant with global allow + tool %s: want 403, got err=%v sc=%+v", toolType, err, sc)
+			}
+		}
+
+		// Tighten narrows AllowWebFetch, AllowXSearch, and AllowCodeExecSearch monotonically.
+		pinned := EffectivePolicy{
+			Mode:                ModeNativeWithFallback,
+			AllowWebFetch:       new(true),
+			AllowXSearch:        new(true),
+			AllowCodeExecSearch: true,
+		}
+		live := EffectivePolicy{
+			Mode:                ModeNativeWithFallback,
+			AllowWebFetch:       new(false),
+			AllowXSearch:        new(false),
+			AllowCodeExecSearch: false,
+		}
+		tightened := Tighten(pinned, live)
+		if tightened.AllowWebFetchEffective() || tightened.AllowXSearchEffective() || tightened.AllowCodeExecSearch {
+			t.Fatalf("Tighten failed to narrow hosted allowances: %+v", tightened)
+		}
+	})
+
+	t.Run("post_builtin_native_injection_reconciles_extra_gateway_decision_offline_and_online", func(t *testing.T) {
+		t.Parallel()
+
+		p, err := New(Config{
+			Enabled:      true,
+			Mode:         ModeNativeWithFallback,
+			DefaultChain: []string{"sdk1"},
+			SearchProviders: map[string]ProviderConfig{
+				"sdk1": {Type: "sdk", VPCSafe: true},
+			},
+			Tools: []ToolConfig{{Name: "internal_kb_search", Description: "Search internal KB"}},
+		}, loopbackDeps(), WithBackend("sdk1", funcBackend{name: "sdk1"}))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Case 1: Prompt injects offline native web_search (external_web_access=false).
+		// Extra gateway tools must be revoked before discovery and MCP execution.
+		ctxOffline := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		reqOffline := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.OpenAI,
+				Model:    "gpt-4o-mini",
+			},
+		}
+		outOffline, sc, err := p.PreLLMHook(ctxOffline, reqOffline)
+		if err != nil || sc != nil {
+			t.Fatalf("PreLLMHook offline setup failed: err=%v sc=%+v", err, sc)
+		}
+		outOffline.ResponsesRequest.Params = &schemas.ResponsesParameters{
+			Tools: []schemas.ResponsesTool{{
+				Type: schemas.ResponsesToolTypeWebSearch,
+				ResponsesToolWebSearch: &schemas.ResponsesToolWebSearch{
+					ExternalWebAccess: new(false),
+				},
+			}},
+		}
+		if _, postSC := p.VerifyPostBuiltin(ctxOffline, outOffline); postSC != nil {
+			t.Fatalf("VerifyPostBuiltin offline native search unexpectedly denied: %+v", postSC)
+		}
+		if discovered := p.ConsumeDiscovery(ctxOffline); len(discovered) != 0 {
+			t.Fatalf("expected extra gateway tools revoked on offline prompt-injected native search, got %+v", discovered)
+		}
+		if decisionFromContext(ctxOffline) != nil {
+			t.Fatal("expected attemptDecision cleared on offline prompt-injected native search")
+		}
+
+		// Case 2: Prompt injects online native web_search with allowed_domains.
+		// Decision must flip useNative=true so legitimate native citations survive PostLLMHook.
+		ctxOnline := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		reqOnline := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.OpenAI,
+				Model:    "gpt-4o-mini",
+			},
+		}
+		outOnline, sc, err := p.PreLLMHook(ctxOnline, reqOnline)
+		if err != nil || sc != nil {
+			t.Fatalf("PreLLMHook online setup failed: err=%v sc=%+v", err, sc)
+		}
+		outOnline.ResponsesRequest.Params = &schemas.ResponsesParameters{
+			Tools: []schemas.ResponsesTool{{
+				Type: schemas.ResponsesToolTypeWebSearch,
+				ResponsesToolWebSearch: &schemas.ResponsesToolWebSearch{
+					Filters: &schemas.ResponsesToolWebSearchFilters{
+						AllowedDomains: []string{"docs.example.com"},
+					},
+				},
+			}},
+		}
+		if _, postSC := p.VerifyPostBuiltin(ctxOnline, outOnline); postSC != nil {
+			t.Fatalf("VerifyPostBuiltin online native search unexpectedly denied: %+v", postSC)
+		}
+		dOnline := decisionFromContext(ctxOnline)
+		if dOnline == nil || !dOnline.active.Load() || !dOnline.useNative {
+			t.Fatalf("expected active decision updated with useNative=true, got %+v", dOnline)
+		}
+		resp := &schemas.BifrostResponse{
+			ResponsesResponse: &schemas.BifrostResponsesResponse{
+				Output: []schemas.ResponsesMessage{{
+					Type: new(schemas.ResponsesMessageTypeMessage),
+					Content: &schemas.ResponsesMessageContent{
+						ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+							Type: schemas.ResponsesOutputMessageContentTypeText,
+							Text: new("See docs"),
+							ResponsesOutputMessageContentText: &schemas.ResponsesOutputMessageContentText{
+								Annotations: []schemas.ResponsesOutputMessageContentTextAnnotation{
+									{Type: "url_citation", URL: new("https://docs.example.com/a"), Title: new("Docs")},
+									{Type: "url_citation", URL: new("https://evil.example/b"), Title: new("Evil")},
+								},
+							},
+						}},
+					},
+				}},
+			},
+		}
+		finalResp, _, err := p.PostLLMHook(ctxOnline, resp, nil)
+		if err != nil {
+			t.Fatalf("PostLLMHook: %v", err)
+		}
+		anns := finalResp.ResponsesResponse.Output[0].Content.ContentBlocks[0].Annotations
+		if len(anns) != 1 || anns[0].URL == nil || *anns[0].URL != "https://docs.example.com/a" {
+			t.Fatalf("expected allowed native citation preserved and disallowed stripped, got %+v", anns)
+		}
+	})
+}

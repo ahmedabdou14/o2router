@@ -1732,11 +1732,11 @@ func ShouldDeferStreamStartupError(ctx *schemas.BifrostContext, committed bool, 
 		websearchctx.Executed(ctx) {
 		return false
 	}
-	if executed, _ := ctx.Value(schemas.BifrostContextKeyInjectedToolsExecuted).(bool); executed {
-		return false
-	}
 	lc := LifecycleFromContext(ctx)
 	if lc == nil {
+		return false
+	}
+	if lc.ExecutedInjectedToolsThisAttempt(ctx) {
 		return false
 	}
 	lc.mu.Lock()
@@ -1774,10 +1774,7 @@ func (lc *Lifecycle) shouldDeferStartupErrorLocked(ctx *schemas.BifrostContext, 
 	if !bifrost.IsStreamRequestType(snap.Err.ExtraFields.RequestType) {
 		return false
 	}
-	if executed, _ := ctx.Value(schemas.BifrostContextKeyInjectedToolsExecuted).(bool); executed {
-		return false
-	}
-	return true
+	return !lc.ExecutedInjectedToolsThisAttempt(ctx)
 }
 
 func (lc *Lifecycle) shouldDeferStartupSuccessLocked(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) bool {
@@ -2034,8 +2031,7 @@ func (lc *Lifecycle) isDeferErrCandidate(ctx *schemas.BifrostContext, effSnap Ac
 	if effSnap.Err.IsBifrostError || effSnap.ErrCancelled || Cancelled(effSnap.Err) || ctx.Err() != nil {
 		return false
 	}
-	executed, _ := ctx.Value(schemas.BifrostContextKeyInjectedToolsExecuted).(bool)
-	return !executed && !websearchctx.Executed(ctx)
+	return !lc.ExecutedInjectedToolsThisAttempt(ctx) && !websearchctx.Executed(ctx)
 }
 
 func (lc *Lifecycle) isDeferRespCandidate(ctx *schemas.BifrostContext, effSnap AccountingSnapshot) bool {

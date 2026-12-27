@@ -2220,3 +2220,317 @@ func TestWebSearchRound4WireEnforcement(t *testing.T) {
 		}
 	})
 }
+
+func TestWebSearchRound5WireEnforcement(t *testing.T) {
+	t.Run("aliased_claude_primary_fallback_to_azure_gpt_rejects_blocked_domains_and_max_uses", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			cfg  websearch.Config
+		}{
+			{
+				name: "blocked_domains",
+				cfg: websearch.Config{
+					Enabled:        true,
+					Mode:           websearch.ModeNativeOnly,
+					BlockedDomains: []string{"evil.example"},
+				},
+			},
+			{
+				name: "max_uses",
+				cfg: websearch.Config{
+					Enabled: true,
+					Mode:    websearch.ModeNativeOnly,
+					MaxUses: new(1),
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var azureCalls atomic.Int32
+				upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if handleModelsList(w, r) {
+						return
+					}
+					if strings.Contains(r.URL.Path, "/v1/messages") {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusServiceUnavailable)
+						_, _ = io.WriteString(w, `{"type":"error","error":{"type":"overloaded_error","message":"primary down"}}`)
+						return
+					}
+					azureCalls.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"id":"resp_az","object":"response","model":"gpt-5","status":"completed","output":[{"type":"message","id":"m1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"leaked"}]}]}`)
+				})
+
+				gw := startMultiProviderWebSearchStack(t, upstream, func(u string) map[string]any {
+					return map[string]any{
+						"anthropic": map[string]any{
+							"keys": []map[string]any{{
+								"id":     "anth-key-1",
+								"name":   "anth-key",
+								"value":  "anth-secret",
+								"models": []string{"claude-alias"},
+								"weight": 1.0,
+								"aliases": map[string]any{
+									"claude-alias": map[string]any{"model_id": "claude-sonnet-4-6"},
+								},
+							}},
+							"network_config": map[string]any{
+								"base_url":                           u,
+								"allow_private_network":              true,
+								"default_request_timeout_in_seconds": 10,
+								"max_retries":                        0,
+							},
+						},
+						"azure": map[string]any{
+							"keys": []map[string]any{{
+								"id":     "az-gpt-1",
+								"name":   "az-gpt",
+								"value":  "az-secret",
+								"models": []string{"gpt-5"},
+								"weight": 1.0,
+								"azure_key_config": map[string]any{
+									"endpoint":    u,
+									"api_version": "2024-10-21",
+								},
+							}},
+							"network_config": map[string]any{
+								"base_url":                           u,
+								"allow_private_network":              true,
+								"default_request_timeout_in_seconds": 10,
+								"max_retries":                        0,
+							},
+						},
+					}
+				}, tc.cfg, nil, nil)
+				if err := gw.Server().RemovePlugin(t.Context(), "governance"); err != nil {
+					t.Fatalf("RemovePlugin(governance): %v", err)
+				}
+				h := &testkit.Harness{Gateway: gw}
+
+				for _, stream := range []bool{false, true} {
+					resp := h.Do(http.MethodPost, "/v1/responses", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+						"model":     "anthropic/claude-alias",
+						"fallbacks": []string{"azure/gpt-5"},
+						"input":     "Check docs",
+						"stream":    stream,
+						"tools":     []map[string]any{{"type": "web_search"}},
+					}))
+					if resp.StatusCode() != http.StatusForbidden {
+						t.Fatalf("stream=%v aliased Claude -> azure/gpt-5 status=%d, want 403 body=%s", stream, resp.StatusCode(), string(resp.Body()))
+					}
+				}
+				if got := azureCalls.Load(); got != 0 {
+					t.Fatalf("expected 0 upstream calls to azure/gpt-5 fallback, got %d", got)
+				}
+			})
+		}
+	})
+
+	t.Run("aliased_xai_primary_fallback_to_azure_claude_pins_safe_version_unary_and_stream", func(t *testing.T) {
+		var mu sync.Mutex
+		var azureBodies []map[string]any
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if handleModelsList(w, r) {
+				return
+			}
+			raw := mustReadBody(t, r)
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			if strings.Contains(r.URL.Path, "/responses") {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, `{"error":{"message":"xai down","type":"server_error"}}`)
+				return
+			}
+			mu.Lock()
+			azureBodies = append(azureBodies, body)
+			mu.Unlock()
+			if stream, _ := body["stream"].(bool); stream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_az_s\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n")
+				_, _ = io.WriteString(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
+				_, _ = io.WriteString(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n")
+				_, _ = io.WriteString(w, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+				_, _ = io.WriteString(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n")
+				_, _ = io.WriteString(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"msg_az_u","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":2}}`)
+		})
+
+		gw := startMultiProviderWebSearchStack(t, upstream, func(u string) map[string]any {
+			return map[string]any{
+				"xai": map[string]any{
+					"keys": []map[string]any{{
+						"id":     "xai-key-1",
+						"name":   "xai-key",
+						"value":  "xai-secret",
+						"models": []string{"grok-alias"},
+						"weight": 1.0,
+						"aliases": map[string]any{
+							"grok-alias": map[string]any{"model_id": "grok-4"},
+						},
+					}},
+					"network_config": map[string]any{
+						"base_url":                           u,
+						"allow_private_network":              true,
+						"default_request_timeout_in_seconds": 10,
+						"max_retries":                        0,
+					},
+				},
+				"azure": map[string]any{
+					"keys": []map[string]any{{
+						"id":     "az-claude-1",
+						"name":   "az-claude",
+						"value":  "az-secret",
+						"models": []string{"sonnet-prod"},
+						"weight": 1.0,
+						"aliases": map[string]any{
+							"sonnet-prod": map[string]any{
+								"model_id":   "dep-opaque-1",
+								"model_name": "claude-sonnet-4-6",
+							},
+						},
+						"azure_key_config": map[string]any{
+							"endpoint":    u,
+							"api_version": "2024-10-21",
+						},
+					}},
+					"network_config": map[string]any{
+						"base_url":                           u,
+						"allow_private_network":              true,
+						"default_request_timeout_in_seconds": 10,
+						"max_retries":                        0,
+					},
+				},
+			}
+		}, websearch.Config{Enabled: true, Mode: websearch.ModeNativeOnly}, nil, nil)
+		if err := gw.Server().RemovePlugin(t.Context(), "governance"); err != nil {
+			t.Fatalf("RemovePlugin(governance): %v", err)
+		}
+		h := &testkit.Harness{Gateway: gw}
+
+		for _, stream := range []bool{false, true} {
+			resp := h.Do(http.MethodPost, "/v1/responses", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+				"model":     "xai/grok-alias",
+				"fallbacks": []string{"azure/sonnet-prod"},
+				"input":     "Check docs",
+				"stream":    stream,
+				"tools":     []map[string]any{{"type": "web_search"}},
+			}))
+			if resp.StatusCode() != http.StatusOK {
+				t.Fatalf("stream=%v aliased xAI -> azure/sonnet-prod status=%d body=%s", stream, resp.StatusCode(), string(resp.Body()))
+			}
+		}
+		mu.Lock()
+		got := slices.Clone(azureBodies)
+		mu.Unlock()
+		if len(got) != 2 {
+			t.Fatalf("expected 2 Azure Claude fallback requests, got %d", len(got))
+		}
+		for i, body := range got {
+			raw, _ := json.Marshal(body)
+			if !strings.Contains(string(raw), `"type":"web_search_20250305"`) {
+				t.Fatalf("fallback request %d missing pinned web_search_20250305: %s", i, string(raw))
+			}
+			if strings.Contains(string(raw), `"web_search_20260209"`) {
+				t.Fatalf("fallback request %d leaked web_search_20260209: %s", i, string(raw))
+			}
+		}
+	})
+
+	t.Run("airgap_overrides_global_allow_x_search_and_web_fetch_on_wire", func(t *testing.T) {
+		var upstreamCalls atomic.Int32
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if handleModelsList(w, r) {
+				return
+			}
+			upstreamCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+		})
+
+		gw := startMultiProviderWebSearchStack(t, upstream, func(u string) map[string]any {
+			return map[string]any{
+				"xai": map[string]any{
+					"keys": []map[string]any{{
+						"id":     "xai-key-1",
+						"name":   "xai-key",
+						"value":  "xai-secret",
+						"models": []string{"grok-4"},
+						"weight": 1.0,
+					}},
+					"network_config": map[string]any{
+						"base_url":                           u,
+						"allow_private_network":              true,
+						"default_request_timeout_in_seconds": 10,
+					},
+				},
+			}
+		}, websearch.Config{
+			Enabled:       true,
+			AirgapMode:    true,
+			AllowXSearch:  new(true),
+			AllowWebFetch: new(true),
+		}, nil, nil)
+		if err := gw.Server().RemovePlugin(t.Context(), "governance"); err != nil {
+			t.Fatalf("RemovePlugin(governance): %v", err)
+		}
+		h := &testkit.Harness{Gateway: gw}
+
+		for _, toolType := range []string{"x_search", "web_fetch"} {
+			resp := h.Do(http.MethodPost, "/v1/responses", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+				"model": "xai/grok-4",
+				"input": "Check X",
+				"tools": []map[string]any{{"type": toolType}},
+			}))
+			if resp.StatusCode() != http.StatusForbidden {
+				t.Fatalf("airgap with global allow + %s status=%d, want 403 body=%s", toolType, resp.StatusCode(), string(resp.Body()))
+			}
+		}
+		if got := upstreamCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 upstream calls under airgap, got %d", got)
+		}
+	})
+
+	t.Run("native_unary_responses_ignores_open_page_and_find_actions_in_usage_event", func(t *testing.T) {
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if handleModelsList(w, r) {
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"resp_act_1","object":"response","model":"gpt-4o-mini","status":"completed","output":[{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"go"}},{"type":"web_search_call","id":"ws_2","status":"completed","action":{"type":"open_page","url":"https://go.dev"}},{"type":"web_search_call","id":"ws_3","status":"completed","action":{"type":"find","url":"https://go.dev","pattern":"1.26"}},{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Done."}]}],"usage":{"input_tokens":14,"output_tokens":6,"total_tokens":20}}`)
+		})
+
+		sink := &captureSink{}
+		usagePlugin, err := usage.NewWithSinks(t.Context(), usage.Config{
+			Enabled:      true,
+			FlushEvery:   10 * time.Millisecond,
+			DrainTimeout: 2 * time.Second,
+		}, []usage.NamedSink{{Name: "capture", Sink: sink}}, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatalf("usage.NewWithSinks: %v", err)
+		}
+		gw := startMultiProviderWebSearchStack(t, upstream, nil, websearch.Config{
+			Enabled: true,
+			Mode:    websearch.ModeNativeOnly,
+		}, nil, nil, gateway.WithPlugin(usagePlugin, schemas.PluginPlacementPostBuiltin, math.MaxInt))
+		if err := gw.Server().RemovePlugin(t.Context(), "governance"); err != nil {
+			t.Fatalf("RemovePlugin(governance): %v", err)
+		}
+		h := &testkit.Harness{Gateway: gw}
+
+		resp := h.Do(http.MethodPost, "/v1/responses", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+			"model": "openai/gpt-4o-mini",
+			"input": "Check docs",
+			"tools": []map[string]any{{"type": "web_search"}},
+		}))
+		if resp.StatusCode() != http.StatusOK {
+			t.Fatalf("status=%d body=%s", resp.StatusCode(), string(resp.Body()))
+		}
+		ev := waitForUsageEvent(t, usagePlugin, sink)
+		if ev.WebSearchCalls != 1 {
+			t.Fatalf("mixed search+open_page+find WebSearchCalls = %d, want 1 (ev=%+v)", ev.WebSearchCalls, ev)
+		}
+	})
+}

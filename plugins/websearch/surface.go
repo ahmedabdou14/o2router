@@ -1684,6 +1684,18 @@ func isAnthropicBootAlias(requestModel string, a websearchbridge.BootAlias) bool
 	return strings.EqualFold(string(bootAliasFamily(requestModel, a)), string(schemas.ModelFamilyAnthropic))
 }
 
+func isLlamaModelOrAlias(model string, aliases []websearchbridge.BootAlias) bool {
+	if schemas.IsLlamaModelFamily(nil, model) {
+		return true
+	}
+	for _, a := range aliases {
+		if strings.EqualFold(string(bootAliasFamily(model, a)), string(schemas.ModelFamilyLlama)) {
+			return true
+		}
+	}
+	return false
+}
+
 func aliasEffectiveModel(requestModel string, a websearchbridge.BootAlias) string {
 	if a.ModelName != "" {
 		return a.ModelName
@@ -1697,32 +1709,31 @@ func aliasEffectiveModel(requestModel string, a websearchbridge.BootAlias) strin
 // effectiveSearchWireProvider maps providers whose outbound wire format
 // switches to Anthropic Messages when targeting Claude models (Azure Foundry
 // Claude and Vertex AI Claude), including boot-pinned provider key aliases.
-func effectiveSearchWireProvider(ctx *schemas.BifrostContext, baseProvider schemas.ModelProvider, model string, aliases []websearchbridge.BootAlias) schemas.ModelProvider {
+// Pre-worker hooks must ignore BifrostContextKeyResolvedAlias because Bifrost
+// preserves the previous attempt's alias across fallbacks until the worker runs.
+func effectiveSearchWireProvider(baseProvider schemas.ModelProvider, model string, aliases []websearchbridge.BootAlias) schemas.ModelProvider {
 	if baseProvider != schemas.Azure && baseProvider != schemas.Vertex {
 		return baseProvider
 	}
-	if schemas.IsAnthropicModelFamily(ctx, model) {
+	if schemas.IsAnthropicModelFamily(nil, model) {
 		return schemas.Anthropic
 	}
-	if schemas.GetResolvedAlias(ctx) == nil {
-		for _, a := range aliases {
-			if isAnthropicBootAlias(model, a) {
-				return schemas.Anthropic
-			}
+	for _, a := range aliases {
+		if isAnthropicBootAlias(model, a) {
+			return schemas.Anthropic
 		}
 	}
 	return baseProvider
 }
 
 func resolveNativeCapabilities(
-	ctx *schemas.BifrostContext,
 	baseProvider schemas.ModelProvider,
 	isResponses bool,
 	model string,
 	aliases []websearchbridge.BootAlias,
 	hasPreviewTool bool,
 ) nativeSearchCaps {
-	wire := effectiveSearchWireProvider(ctx, baseProvider, model, aliases)
+	wire := effectiveSearchWireProvider(baseProvider, model, aliases)
 	return resolveNativeCapabilitiesForWire(wire, isResponses, model, hasPreviewTool)
 }
 
@@ -1854,7 +1865,6 @@ func isNova2BedrockTarget(baseProvider schemas.ModelProvider, model string, alia
 }
 
 func validateForcedChoice(
-	ctx *schemas.BifrostContext,
 	baseProvider schemas.ModelProvider,
 	req *schemas.BifrostRequest,
 	model string,
@@ -1867,7 +1877,7 @@ func validateForcedChoice(
 		return true, ""
 	}
 	isResponses := req.ResponsesRequest != nil
-	switch effectiveSearchWireProvider(ctx, baseProvider, model, aliases) {
+	switch effectiveSearchWireProvider(baseProvider, model, aliases) {
 	case schemas.OpenAI, schemas.Azure:
 		if !forcedToolChoice(caps, schemas.DefaultSupportsForcedToolChoice(model)) {
 			return false, "Forced tool choice is not supported for this OpenAI/Azure model."
@@ -1877,7 +1887,7 @@ func validateForcedChoice(
 			return false, "Forced tool choice is not supported with Anthropic thinking enabled on this model."
 		}
 	case schemas.Bedrock:
-		if rep.forcedSpecificFunc && !toolChoiceStruct(caps, !schemas.IsLlamaModelFamily(ctx, model)) {
+		if rep.forcedSpecificFunc && !toolChoiceStruct(caps, !isLlamaModelOrAlias(model, aliases)) {
 			return false, "Specific-tool forced choice is not supported for this Bedrock model."
 		}
 		if !forcedToolChoice(caps, true) {

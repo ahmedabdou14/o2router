@@ -37,6 +37,7 @@ import (
 	"github.com/ahmedabdou14/o2router/internal/egress"
 	"github.com/ahmedabdou14/o2router/internal/keypolicy"
 	"github.com/ahmedabdou14/o2router/internal/livepolicy"
+	"github.com/ahmedabdou14/o2router/internal/settle"
 	"github.com/ahmedabdou14/o2router/internal/websearchctx"
 	"github.com/ahmedabdou14/o2router/plugin"
 )
@@ -930,7 +931,11 @@ func (p *Plugin) maybeDispatchShadow(ctx *schemas.BifrostContext, st *routeState
 	if websearchctx.ShadowSuppressed(ctx) {
 		return
 	}
-	if executed, _ := ctx.Value(schemas.BifrostContextKeyInjectedToolsExecuted).(bool); executed {
+	if lc := settle.LifecycleFromContext(ctx); lc != nil {
+		if lc.ExecutedInjectedToolsThisAttempt(ctx) {
+			return
+		}
+	} else if executed, _ := ctx.Value(schemas.BifrostContextKeyInjectedToolsExecuted).(bool); executed {
 		return
 	}
 	if st.shadowDispatched.CompareAndSwap(false, true) {

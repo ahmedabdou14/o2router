@@ -602,5 +602,105 @@ func TestLifecycleCharacterizationTable(t *testing.T) {
 		if got := settle.WebSearchCalls(outputWithUsage, nil); got != 2 {
 			t.Fatalf("deduplicated ToolUsage+Output WebSearchCalls = %d, want 2", got)
 		}
+
+		// Non-search actions (open_page, find) must not inflate billable WebSearchCalls,
+		// and explicit provider counters take precedence over output items.
+		makeActionItem := func(actionType string) schemas.ResponsesMessage {
+			return schemas.ResponsesMessage{
+				Type:   new(schemas.ResponsesMessageTypeWebSearchCall),
+				Status: new(schemas.ResponsesResponseStatusCompleted),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					Action: &schemas.ResponsesToolMessageActionStruct{
+						ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{Type: actionType},
+					},
+				},
+			}
+		}
+		mixedOutput := &schemas.BifrostResponse{
+			ResponsesResponse: &schemas.BifrostResponsesResponse{
+				Model: "gpt-5",
+				Output: []schemas.ResponsesMessage{
+					makeActionItem("search"),
+					makeActionItem("open_page"),
+					makeActionItem("find"),
+				},
+				Usage: &schemas.ResponsesResponseUsage{InputTokens: 12, OutputTokens: 6},
+			},
+		}
+		if got := settle.WebSearchCalls(mixedOutput, nil); got != 1 {
+			t.Fatalf("mixed search+open_page+find output WebSearchCalls = %d, want 1", got)
+		}
+
+		mixedWithExplicit := &schemas.BifrostResponse{
+			ResponsesResponse: &schemas.BifrostResponsesResponse{
+				Model:     "gpt-5",
+				ToolUsage: &schemas.ToolUsage{WebSearch: &schemas.WebSearchToolUsage{NumRequests: 1}},
+				Output: []schemas.ResponsesMessage{
+					makeActionItem("search"),
+					makeActionItem("search"),
+					makeActionItem("open_page"),
+				},
+				Usage: &schemas.ResponsesResponseUsage{InputTokens: 12, OutputTokens: 6},
+			},
+		}
+		if got := settle.WebSearchCalls(mixedWithExplicit, nil); got != 1 {
+			t.Fatalf("explicit provider counter precedence WebSearchCalls = %d, want 1", got)
+		}
+
+		// Streaming Reported reconciles web_search_call.completed against non-search
+		// output_item.done actions while preserving interrupted-stream billing.
+		var rep settle.Reported
+		for range 3 {
+			rep.Observe(root, &schemas.BifrostResponse{
+				ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+					Type: schemas.ResponsesStreamResponseTypeWebSearchCallCompleted,
+				},
+			}, false)
+		}
+		for _, act := range []string{"search", "open_page", "find"} {
+			item := makeActionItem(act)
+			rep.Observe(root, &schemas.BifrostResponse{
+				ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+					Type: schemas.ResponsesStreamResponseTypeOutputItemDone,
+					Item: &item,
+				},
+			}, false)
+		}
+		if got := rep.LastWebSearchCalls(); got != 1 {
+			t.Fatalf("stream Reported mixed search+open_page+find = %d, want 1", got)
+		}
+
+		var interruptedRep settle.Reported
+		interruptedRep.Observe(root, &schemas.BifrostResponse{
+			ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+				Type: schemas.ResponsesStreamResponseTypeWebSearchCallCompleted,
+			},
+		}, false)
+		if got := interruptedRep.LastWebSearchCalls(); got != 1 {
+			t.Fatalf("interrupted stream Reported web_search_call.completed = %d, want 1", got)
+		}
 	})
+}
+
+func TestShouldDeferStreamStartupErrorIgnoresPriorInjectedToolsFlag(t *testing.T) {
+	t.Parallel()
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	// Simulate a reused Go context carrying the reserved Bifrost flag from a prior request.
+	ctx.SetValue(schemas.BifrostContextKeyInjectedToolsExecuted, true)
+	lc := settle.ResetRequestLifecycle(ctx, nil)
+	lc.BeginAttempt(ctx, &schemas.BifrostRequest{RequestType: schemas.ResponsesStreamRequest})
+	lc.EnterWorker()
+	defer lc.LeaveWorker(ctx, nil)
+
+	billedErr := &schemas.BifrostError{
+		StatusCode: new(502),
+		ExtraFields: schemas.BifrostErrorExtraFields{
+			RequestType: schemas.ResponsesStreamRequest,
+			BilledUsage: &schemas.BifrostLLMUsage{PromptTokens: 10},
+		},
+	}
+	if !settle.ShouldDeferStreamStartupError(ctx, false, billedErr) {
+		t.Fatal("expected ShouldDeferStreamStartupError to ignore stale prior BifrostContextKeyInjectedToolsExecuted on reused context")
+	}
 }

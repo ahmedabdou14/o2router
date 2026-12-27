@@ -43,6 +43,7 @@ const (
 )
 
 type bootKeyInfo struct {
+	enabled     *bool
 	aliases     schemas.KeyAliases
 	models      schemas.WhiteList
 	blacklisted schemas.BlackList
@@ -235,11 +236,11 @@ func (ws *webSearchRuntime) internProviderKey(rec *registry.ProviderKey) **struc
 	if !ws.bootDone.Load() {
 		cloned := cloneKeyAliases(rec.Key.Aliases)
 		ws.bootKeyAliases[k] = cloned
-		ws.recordProviderKeyLocked(rec.Provider, rec.Key.ID, cloned, rec.Key.Models, rec.Key.BlacklistedModels)
+		ws.recordProviderKeyLocked(rec.Provider, rec.Key, cloned)
 	} else {
 		pinned := cloneKeyAliases(ws.bootKeyAliases[k])
 		rec.Key.Aliases = pinned
-		ws.recordProviderKeyLocked(rec.Provider, rec.Key.ID, pinned, rec.Key.Models, rec.Key.BlacklistedModels)
+		ws.recordProviderKeyLocked(rec.Provider, rec.Key, pinned)
 	}
 	ws.mu.Unlock()
 	return nil
@@ -247,20 +248,23 @@ func (ws *webSearchRuntime) internProviderKey(rec *registry.ProviderKey) **struc
 
 func (ws *webSearchRuntime) recordProviderKeyLocked(
 	provider schemas.ModelProvider,
-	keyID string,
+	key schemas.Key,
 	aliases schemas.KeyAliases,
-	models schemas.WhiteList,
-	blacklisted schemas.BlackList,
 ) {
 	byKey := ws.bootProviderKeys[provider]
 	if byKey == nil {
 		byKey = make(map[string]bootKeyInfo)
 		ws.bootProviderKeys[provider] = byKey
 	}
-	byKey[keyID] = bootKeyInfo{
+	var enabled *bool
+	if key.Enabled != nil {
+		enabled = new(*key.Enabled)
+	}
+	byKey[key.ID] = bootKeyInfo{
+		enabled:     enabled,
 		aliases:     aliases,
-		models:      slices.Clone(models),
-		blacklisted: slices.Clone(blacklisted),
+		models:      slices.Clone(key.Models),
+		blacklisted: slices.Clone(key.BlacklistedModels),
 	}
 }
 
@@ -533,7 +537,7 @@ func (b *webSearchBridge) BootAliases(p schemas.ModelProvider, model string) []w
 	if b == nil || b.ws == nil || p == "" || model == "" {
 		return nil
 	}
-	keys := b.ws.snapshotProviderKeys(p)
+	keys := b.ws.eligibleProviderKeys(p, model)
 	if len(keys) == 0 {
 		return nil
 	}
@@ -543,9 +547,7 @@ func (b *webSearchBridge) BootAliases(p schemas.ModelProvider, model string) []w
 	for _, ki := range keys {
 		ac := ki.aliases.ResolveConfig(model)
 		if ac == nil {
-			if ki.canServeModel(model) {
-				hasUnaliased = true
-			}
+			hasUnaliased = true
 			continue
 		}
 		if ba, ok := bootAliasFromConfig(ac); ok {
@@ -564,19 +566,45 @@ func (b *webSearchBridge) BootAliases(p schemas.ModelProvider, model string) []w
 	return out
 }
 
-func (ws *webSearchRuntime) snapshotProviderKeys(p schemas.ModelProvider) []bootKeyInfo {
+func (ws *webSearchRuntime) eligibleProviderKeys(p schemas.ModelProvider, model string) []bootKeyInfo {
+	if ws.srv != nil && ws.srv.Config != nil && ws.srv.Config.LiveStore != nil {
+		list, ok := ws.srv.Config.LiveStore.Views.ProviderKeyLists.Get(string(p))
+		if !ok || list == nil {
+			return nil
+		}
+		ws.mu.Lock()
+		defer ws.mu.Unlock()
+		keys := make([]bootKeyInfo, 0, len(*list))
+		for _, k := range *list {
+			ki := bootKeyInfo{
+				enabled:     k.Enabled,
+				aliases:     ws.bootKeyAliases[bootAliasKey(p, k.ID)],
+				models:      k.Models,
+				blacklisted: k.BlacklistedModels,
+			}
+			if ki.canServeModel(model) {
+				keys = append(keys, ki)
+			}
+		}
+		return keys
+	}
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
 	byKey := ws.bootProviderKeys[p]
 	keys := make([]bootKeyInfo, 0, len(byKey))
 	for _, ki := range byKey {
-		keys = append(keys, ki)
+		if ki.canServeModel(model) {
+			keys = append(keys, ki)
+		}
 	}
 	return keys
 }
 
 func (ki bootKeyInfo) canServeModel(model string) bool {
-	return (ki.models.IsEmpty() || ki.models.IsAllowed(model)) && !ki.blacklisted.IsBlocked(model)
+	if ki.enabled != nil && !*ki.enabled {
+		return false
+	}
+	return ki.models.IsAllowed(model) && !ki.blacklisted.IsBlocked(model)
 }
 
 func bootAliasFromConfig(ac *schemas.AliasConfig) (websearchbridge.BootAlias, bool) {
@@ -597,7 +625,9 @@ func bootAliasFromConfig(ac *schemas.AliasConfig) (websearchbridge.BootAlias, bo
 
 func (b *webSearchBridge) ModelCaps(ctx *schemas.BifrostContext, p schemas.ModelProvider, model string) websearchbridge.ModelCapabilities {
 	base := b.BaseProvider(ctx, p)
-	canonical := schemas.ResolveCanonicalModel(ctx, model)
+	// Ignore ctx so a preserved fallback alias from a failed primary attempt
+	// cannot alter model capabilities for the fallback target.
+	canonical := schemas.ResolveCanonicalModel(nil, model)
 	caps := schemas.ResolveModelCaps(base, canonical)
 	return websearchbridge.ModelCapabilities{
 		SupportsForcedToolChoice:  caps.SupportsForcedToolChoice,

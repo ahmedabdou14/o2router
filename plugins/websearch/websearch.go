@@ -1205,7 +1205,7 @@ func (p *Plugin) handleAllowedBranch(
 	}
 	plan.eff = mergedEff
 
-	useNative, useGateway, sc := p.chooseExecutionMode(ctx, req, plan, overrideChain)
+	useNative, useGateway, sc := p.chooseExecutionMode(req, plan, overrideChain)
 	if sc != nil {
 		return req, sc, nil
 	}
@@ -1231,7 +1231,7 @@ func (p *Plugin) validateAllowedSurfaceConstraints(
 		return p.denyShortCircuit(http.StatusForbidden, "policy_websearch_denied",
 			"Embedded raw web search tool cannot be stripped for gateway execution.")
 	}
-	if useNative && plan.rep.hasUnrewritableRawSearch && needsNativeFilter(ctx, plan.baseProvider, plan.model, plan.aliases, plan.eff) {
+	if useNative && plan.rep.hasUnrewritableRawSearch && needsNativeFilter(plan.baseProvider, plan.model, plan.aliases, plan.eff) {
 		return p.denyShortCircuit(http.StatusForbidden, "policy_websearch_denied",
 			"Embedded raw web search tool cannot be rewritten to enforce websearch policy filters.")
 	}
@@ -1244,7 +1244,7 @@ func (p *Plugin) validateAllowedSurfaceConstraints(
 		return p.denyShortCircuit(http.StatusBadRequest, "policy_websearch_ambiguous_tool_choice",
 			"Ambiguous tool_choice \"web_search\" when both hosted web_search and client function \"web_search\" are declared.")
 	}
-	if ok, reason := validateForcedChoice(ctx, plan.baseProvider, req, plan.model, plan.aliases, plan.rep, p.modelCaps(ctx, plan.provider, plan.model), useGateway); !ok {
+	if ok, reason := validateForcedChoice(plan.baseProvider, req, plan.model, plan.aliases, plan.rep, p.modelCaps(ctx, plan.provider, plan.model), useGateway); !ok {
 		return p.denyShortCircuit(http.StatusBadRequest, "policy_websearch_forced_choice_unsupported", reason)
 	}
 	return nil
@@ -1280,7 +1280,6 @@ func (p *Plugin) applyClientOverrides(eff EffectivePolicy, edge websearchctx.Edg
 }
 
 func (p *Plugin) chooseExecutionMode(
-	ctx *schemas.BifrostContext,
 	req *schemas.BifrostRequest,
 	plan attemptPlan,
 	overrideChain []string,
@@ -1293,7 +1292,7 @@ func (p *Plugin) chooseExecutionMode(
 			return false, false, p.denyShortCircuit(http.StatusForbidden, "policy_websearch_denied",
 				"external_web_access=false cannot be satisfied by gateway search.")
 		}
-		return p.chooseNonVPCMode(ctx, req.ResponsesRequest != nil, plan, false)
+		return p.chooseNonVPCMode(req.ResponsesRequest != nil, plan, false)
 	}
 	eligibleGateway := p.hasEligibleGatewayBackend(plan.eff, overrideChain)
 	if plan.eff.VPCOnly {
@@ -1303,16 +1302,15 @@ func (p *Plugin) chooseExecutionMode(
 		}
 		return false, true, nil
 	}
-	return p.chooseNonVPCMode(ctx, req.ResponsesRequest != nil, plan, eligibleGateway)
+	return p.chooseNonVPCMode(req.ResponsesRequest != nil, plan, eligibleGateway)
 }
 
 func (p *Plugin) chooseNonVPCMode(
-	ctx *schemas.BifrostContext,
 	isResponses bool,
 	plan attemptPlan,
 	eligibleGateway bool,
 ) (useNative, useGateway bool, sc *schemas.LLMPluginShortCircuit) {
-	caps := resolveNativeCapabilities(ctx, plan.baseProvider, isResponses, plan.model, plan.aliases, plan.rep.hasPreviewWebSearchTool)
+	caps := resolveNativeCapabilities(plan.baseProvider, isResponses, plan.model, plan.aliases, plan.rep.hasPreviewWebSearchTool)
 	aliasesOK := aliasesPreserveNative(plan.baseProvider, isResponses, plan.model, plan.aliases, plan.eff, plan.rep.hasPreviewWebSearchTool, plan.clientOpts.externalWebAccessFalse)
 	filtersOK := nativeSupportsEffectiveFilters(caps, plan.eff, plan.clientOpts.externalWebAccessFalse)
 
@@ -1375,7 +1373,6 @@ func aliasesPreserveNative(
 }
 
 func needsNativeFilter(
-	ctx *schemas.BifrostContext,
 	baseProvider schemas.ModelProvider,
 	model string,
 	aliases []websearchbridge.BootAlias,
@@ -1383,7 +1380,7 @@ func needsNativeFilter(
 ) bool {
 	return len(eff.AllowedDomains) > 0 || len(eff.BlockedDomains) > 0 ||
 		eff.ExplicitMaxUses != nil ||
-		(effectiveSearchWireProvider(ctx, baseProvider, model, aliases) == schemas.Anthropic && !eff.AllowCodeExecSearch)
+		(effectiveSearchWireProvider(baseProvider, model, aliases) == schemas.Anthropic && !eff.AllowCodeExecSearch)
 }
 
 func resolveToolChainFor(effChain []string, spec SyntheticToolSpec, overrideChain []string) []string {
@@ -1986,13 +1983,15 @@ func (p *Plugin) verifyPostBuiltinNative(
 			"Intersecting request domain filters with policy produced an empty set.")
 	}
 	isResponses := req.ResponsesRequest != nil
-	caps := resolveNativeCapabilities(ctx, baseProvider, isResponses, model, aliases, rep.hasPreviewWebSearchTool)
+	caps := resolveNativeCapabilities(baseProvider, isResponses, model, aliases, rep.hasPreviewWebSearchTool)
 	if !nativeSupportsEffectiveFilters(caps, mergedEff, clientOpts.externalWebAccessFalse) ||
 		!aliasesPreserveNative(baseProvider, isResponses, model, aliases, mergedEff, rep.hasPreviewWebSearchTool, clientOpts.externalWebAccessFalse) {
 		return req, p.denyShortCircuit(http.StatusForbidden, "policy_websearch_filter_unsupported",
 			"Target provider cannot enforce all configured websearch policy filters natively.")
 	}
-	if !needsNativeFilter(ctx, baseProvider, model, aliases, mergedEff) {
+	if !needsNativeFilter(baseProvider, model, aliases, mergedEff) {
+		p.reconcilePostBuiltinNativeDecision(ctx, mergedEff, clientOpts)
+		setNativeDomainFilter(ctx, mergedEff)
 		if extra := requestExtraParams(req); extra != nil {
 			websearchctx.RebindProtectedExtraParams(ctx, extra)
 		}
@@ -2012,8 +2011,9 @@ func (p *Plugin) verifyPostBuiltinNative(
 		return req, p.denyShortCircuit(http.StatusForbidden, "policy_websearch_denied",
 			"Intersecting request domain filters with policy produced an empty set.")
 	}
+	p.reconcilePostBuiltinNativeDecision(ctx, mergedEff, clientOpts)
+	setNativeDomainFilter(ctx, mergedEff)
 	if modified {
-		setNativeDomainFilter(ctx, mergedEff)
 		clearRawPassthrough(ctx, cloned, true)
 		return cloned, nil
 	}
@@ -2021,6 +2021,40 @@ func (p *Plugin) verifyPostBuiltinNative(
 		websearchctx.RebindProtectedExtraParams(ctx, extra)
 	}
 	return req, nil
+}
+
+func (p *Plugin) reconcilePostBuiltinNativeDecision(
+	ctx *schemas.BifrostContext,
+	mergedEff EffectivePolicy,
+	clientOpts clientSearchOptions,
+) {
+	d := decisionFromContext(ctx)
+	if d == nil || !d.active.Load() {
+		return
+	}
+	if clientOpts.externalWebAccessFalse {
+		deactivateDecision(ctx)
+		return
+	}
+	updated := &attemptDecision{
+		fallbackIdx:       d.fallbackIdx,
+		rootCanceled:      d.rootCanceled,
+		syntheticRowCount: d.syntheticRowCount,
+		authorizedTools:   d.authorizedTools,
+		authorizedNames:   d.authorizedNames,
+		pinnedPolicy:      mergedEff,
+		clientOpts:        clientOpts,
+		actualProvider:    d.actualProvider,
+		baseProvider:      d.baseProvider,
+		useGateway:        d.useGateway,
+		useNative:         true,
+		jwtSensitivity:    d.jwtSensitivity,
+		edgeInput:         d.edgeInput,
+		overrideChain:     d.overrideChain,
+	}
+	updated.active.Store(true)
+	d.deactivate()
+	ctx.SetValue(attemptDecisionKey{}, updated)
 }
 
 func (p *Plugin) denyShortCircuit(status int, code, msg string) *schemas.LLMPluginShortCircuit {

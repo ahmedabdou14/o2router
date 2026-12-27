@@ -417,7 +417,25 @@ func llmUsageWebSearchCalls(u *schemas.BifrostLLMUsage) int {
 	return n
 }
 
-func responsesWebSearchCalls(rr *schemas.BifrostResponsesResponse) int {
+func explicitResponseWebSearchCalls(r *schemas.BifrostResponse) int {
+	if r == nil {
+		return 0
+	}
+	switch {
+	case r.ChatResponse != nil:
+		return llmUsageWebSearchCalls(r.ChatResponse.Usage)
+	case r.ResponsesResponse != nil:
+		return explicitResponsesWebSearchCalls(r.ResponsesResponse)
+	case r.ResponsesStreamResponse != nil:
+		return explicitResponsesWebSearchCalls(r.ResponsesStreamResponse.Response)
+	case r.PassthroughResponse != nil && r.PassthroughResponse.PassthroughUsage != nil:
+		return llmUsageWebSearchCalls(r.PassthroughResponse.PassthroughUsage.LLMUsage)
+	default:
+		return 0
+	}
+}
+
+func explicitResponsesWebSearchCalls(rr *schemas.BifrostResponsesResponse) int {
 	if rr == nil {
 		return 0
 	}
@@ -438,15 +456,42 @@ func responsesWebSearchCalls(rr *schemas.BifrostResponsesResponse) int {
 			n = max(n, *rr.Usage.OutputTokensDetails.NumSearchQueries)
 		}
 	}
+	return n
+}
+
+func responsesWebSearchCalls(rr *schemas.BifrostResponsesResponse) int {
+	if rr == nil {
+		return 0
+	}
+	if n := explicitResponsesWebSearchCalls(rr); n > 0 {
+		return n
+	}
 	completedItems := 0
 	for i := range rr.Output {
-		item := &rr.Output[i]
-		if item.Type == nil || *item.Type != schemas.ResponsesMessageTypeWebSearchCall {
-			continue
-		}
-		if item.Status != nil && strings.EqualFold(*item.Status, schemas.ResponsesResponseStatusCompleted) {
+		if completed, nonSearch := classifyCompletedWebSearchItem(&rr.Output[i]); completed && !nonSearch {
 			completedItems++
 		}
 	}
-	return max(n, completedItems)
+	return completedItems
+}
+
+// classifyCompletedWebSearchItem reports whether item is a completed
+// web_search_call output item, and whether its action is explicitly non-search
+// (such as "open_page" or "find").
+func classifyCompletedWebSearchItem(item *schemas.ResponsesMessage) (completed, nonSearch bool) {
+	if item == nil || item.Type == nil || *item.Type != schemas.ResponsesMessageTypeWebSearchCall {
+		return false, false
+	}
+	if item.Status == nil || !strings.EqualFold(*item.Status, schemas.ResponsesResponseStatusCompleted) {
+		return false, false
+	}
+	if item.ResponsesToolMessage != nil &&
+		item.Action != nil &&
+		item.Action.ResponsesWebSearchToolCallAction != nil {
+		actionType := strings.TrimSpace(item.Action.ResponsesWebSearchToolCallAction.Type)
+		if actionType != "" && !strings.EqualFold(actionType, "search") {
+			return true, true
+		}
+	}
+	return true, false
 }

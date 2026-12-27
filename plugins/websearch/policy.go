@@ -345,6 +345,9 @@ func isPolicyRestrictiveFields(
 
 // AllowWebFetchEffective returns whether hosted web_fetch is allowed.
 func (e EffectivePolicy) AllowWebFetchEffective() bool {
+	if e.AirgapMode || e.VPCOnly || e.SearchDenied() {
+		return false
+	}
 	if e.AllowWebFetch != nil {
 		return *e.AllowWebFetch
 	}
@@ -353,6 +356,9 @@ func (e EffectivePolicy) AllowWebFetchEffective() bool {
 
 // AllowXSearchEffective returns whether hosted x_search is allowed.
 func (e EffectivePolicy) AllowXSearchEffective() bool {
+	if e.AirgapMode || e.VPCOnly || e.SearchDenied() || e.Mode == ModeGatewayOnly {
+		return false
+	}
 	if e.AllowXSearch != nil {
 		return *e.AllowXSearch
 	}
@@ -662,6 +668,9 @@ func Tighten(pinned, live EffectivePolicy) EffectivePolicy {
 			out.Denied = true
 		}
 	}
+	out.AllowWebFetch = combineOptionalBoolStrict(pinned.AllowWebFetch, live.AllowWebFetch)
+	out.AllowXSearch = combineOptionalBoolStrict(pinned.AllowXSearch, live.AllowXSearch)
+	out.AllowCodeExecSearch = pinned.AllowCodeExecSearch && live.AllowCodeExecSearch
 	tightenSensitivityAndLimits(&out, pinned, live)
 	tightenDomainsAndChain(&out, pinned, live)
 	return out
