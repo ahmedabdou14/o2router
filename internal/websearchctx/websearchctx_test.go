@@ -42,11 +42,9 @@ func TestProtectedExtraParamsLifecycle(t *testing.T) {
 
 	// Simulate Perplexity converter deleting ExtraParams in place, then retry restoring them.
 	delete(orig, "disable_search")
-	restoredCB := false
-	websearchctx.SetRetryRestore(ctx, func() { restoredCB = true })
 	websearchctx.RestoreForRetry(ctx)
-	if orig["disable_search"] != true || !restoredCB {
-		t.Fatalf("RestoreForRetry did not restore orig=%v cb=%v", orig, restoredCB)
+	if orig["disable_search"] != true {
+		t.Fatalf("RestoreForRetry did not restore orig=%v", orig)
 	}
 
 	// Rebind after a downstream plugin clones ExtraParams.
@@ -63,9 +61,9 @@ func TestProtectedExtraParamsLifecycle(t *testing.T) {
 	if websearchctx.IsProtectedExtraParam(ctx, "disable_search", true) {
 		t.Fatal("deleted key still protected")
 	}
-	websearchctx.SetRetryRestore(ctx, nil)
+	websearchctx.ClearProtectedExtraParams(ctx)
 	if websearchctx.IsProtectedExtraParam(ctx, "search_domain_filter", []string{"docs.example.com"}) {
-		t.Fatal("clearing retry restore must clear protected extra params")
+		t.Fatal("clearing protected extra params must clear stored entries")
 	}
 }
 
@@ -74,24 +72,24 @@ func TestTrackerSensitivityAndShadow(t *testing.T) {
 
 	ctx := newMapCtx()
 	tr := websearchctx.ResetTracker(ctx)
-	if websearchctx.Executed(ctx) || websearchctx.Count(ctx) != 0 || websearchctx.ClaimUnbilled(ctx) != 0 {
+	if websearchctx.Executed(ctx) || websearchctx.ClaimUnbilled(ctx) != 0 {
 		t.Fatal("fresh tracker must report zero")
 	}
 	tr.MarkExecuted()
 	tr.MarkExecuted()
-	if !websearchctx.Executed(ctx) || websearchctx.Count(ctx) != 2 {
-		t.Fatalf("executed=%v count=%d, want true, 2", websearchctx.Executed(ctx), websearchctx.Count(ctx))
+	if !websearchctx.Executed(ctx) {
+		t.Fatal("expected Executed=true")
 	}
 	if claimed := websearchctx.ClaimUnbilled(ctx); claimed != 2 {
 		t.Fatalf("ClaimUnbilled = %d, want 2", claimed)
 	}
-	// ClaimUnbilled clears unbilled delta without clearing Executed/Count.
-	if !websearchctx.Executed(ctx) || websearchctx.Count(ctx) != 2 || websearchctx.ClaimUnbilled(ctx) != 0 {
-		t.Fatalf("post-claim executed=%v count=%d unbilled=%d", websearchctx.Executed(ctx), websearchctx.Count(ctx), websearchctx.ClaimUnbilled(ctx))
+	// ClaimUnbilled clears unbilled delta without clearing Executed.
+	if !websearchctx.Executed(ctx) || websearchctx.ClaimUnbilled(ctx) != 0 {
+		t.Fatalf("post-claim executed=%v unbilled=%d", websearchctx.Executed(ctx), websearchctx.ClaimUnbilled(ctx))
 	}
 	tr.MarkExecuted()
-	if claimed := websearchctx.ClaimUnbilled(ctx); claimed != 1 || websearchctx.Count(ctx) != 3 {
-		t.Fatalf("second turn claim=%d count=%d, want 1, 3", claimed, websearchctx.Count(ctx))
+	if claimed := websearchctx.ClaimUnbilled(ctx); claimed != 1 || !websearchctx.Executed(ctx) {
+		t.Fatalf("second turn claim=%d executed=%v, want 1, true", claimed, websearchctx.Executed(ctx))
 	}
 
 	websearchctx.SetJWTSensitivity(ctx, "confidential")

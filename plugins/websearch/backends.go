@@ -236,12 +236,12 @@ func NewBackendRegistry(cfg map[string]ProviderConfig, deps plugin.Deps, opts ..
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	for _, name := range sortedMapKeys(fopts.backends) {
+	for _, name := range slices.Sorted(maps.Keys(fopts.backends)) {
 		if _, ok := cfg[name]; !ok {
 			return nil, fmt.Errorf("websearch.WithBackend(%q) references unknown search provider", name)
 		}
 	}
-	for _, name := range sortedMapKeys(fopts.backendMWs) {
+	for _, name := range slices.Sorted(maps.Keys(fopts.backendMWs)) {
 		if _, ok := cfg[name]; !ok {
 			return nil, fmt.Errorf("websearch.WrapBackend(%q) references unknown search provider", name)
 		}
@@ -261,7 +261,7 @@ func NewBackendRegistry(cfg map[string]ProviderConfig, deps plugin.Deps, opts ..
 				return nil, fmt.Errorf("search_providers[%q]: %w", name, cerr)
 			}
 			if b, err = newBuiltinHTTPBackend(name, typ, pc, client, nowFn); err != nil {
-				return nil, fmt.Errorf("search_providers[%q]: %w", name, cerr)
+				return nil, fmt.Errorf("search_providers[%q]: %w", name, err)
 			}
 		}
 		backends[name] = registeredBackend{name: name, typ: typ, vpcSafe: pc.VPCSafe, backend: applyMiddlewares(b, fopts.backendMWs[name])}
@@ -335,7 +335,7 @@ func (r *BackendRegistry) Execute(
 // StatusEntries returns secret-free provider status maps for /api/o2router/status.
 func (r *BackendRegistry) StatusEntries() []map[string]any {
 	cooldowns := r.cooldowns.activeCooldowns()
-	names := sortedMapKeys(r.backends)
+	names := slices.Sorted(maps.Keys(r.backends))
 	out := make([]map[string]any, 0, len(names))
 	for _, name := range names {
 		b := r.backends[name]
@@ -416,18 +416,6 @@ func applyMiddlewares(b Backend, mws []Middleware) Backend {
 		}
 	}
 	return b
-}
-
-func sortedMapKeys[V any](m map[string]V) []string {
-	if len(m) == 0 {
-		return nil
-	}
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	return keys
 }
 
 func newBackendHTTPClient(pc ProviderConfig, deps plugin.Deps) (*http.Client, error) {

@@ -65,7 +65,6 @@ var (
 type Policy struct {
 	allowPrivate   bool
 	requirePrivate bool
-	allowLoopback  bool
 	hosts          []hostMatcher
 	allow          []netip.Prefix
 	deny           []netip.Prefix
@@ -93,7 +92,6 @@ func NewPolicy(opts Options) (*Policy, error) {
 	p := &Policy{
 		allowPrivate:   opts.AllowPrivate,
 		requirePrivate: opts.RequirePrivate,
-		allowLoopback:  opts.AllowLoopback,
 		resolver:       opts.Resolver,
 		lookupLimit:    dial,
 	}
@@ -235,7 +233,7 @@ func (p *Policy) checkOne(addr netip.Addr) error {
 		if hardBlocked(addr) {
 			return fmt.Errorf("%w: %s", ErrBlocked, addr)
 		}
-		if addr.IsPrivate() || (p.allowLoopback && addr.IsLoopback()) {
+		if addr.IsPrivate() {
 			return nil
 		}
 		return fmt.Errorf("%w: %s", ErrBlocked, addr)
@@ -247,9 +245,6 @@ func (p *Policy) checkOne(addr netip.Addr) error {
 	}
 	if hardBlocked(addr) {
 		return fmt.Errorf("%w: %s", ErrBlocked, addr)
-	}
-	if p.allowLoopback && addr.IsLoopback() {
-		return nil
 	}
 	if !p.allowPrivate && softBlocked(addr) {
 		return fmt.Errorf("%w: %s", ErrBlocked, addr)
