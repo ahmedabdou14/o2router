@@ -3,6 +3,7 @@ package websearch
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -371,4 +372,84 @@ func TestMCPAuthorizationBudgetLiveReloadAndAbandonment(t *testing.T) {
 			t.Fatalf("live reload deny did not block checkLiveExecution: status=%q msg=%q", status, deniedMsg)
 		}
 	})
+}
+
+func TestAnthropicNativeWebSearchPrunesDisjointClientBlocklist(t *testing.T) {
+	t.Parallel()
+	p, err := New(Config{
+		Enabled:        true,
+		Mode:           ModeNativeOnly,
+		AllowedDomains: []string{"docs.example.com"},
+	}, loopbackDeps())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Responses web_search with disjoint client blocklist drops the irrelevant blocklist.
+	reqResp := &schemas.BifrostRequest{
+		RequestType: schemas.ResponsesRequest,
+		ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Provider: schemas.Anthropic,
+			Model:    "claude-sonnet-4-5-20250929",
+			Params: &schemas.ResponsesParameters{
+				Tools: []schemas.ResponsesTool{{
+					Type: schemas.ResponsesToolTypeWebSearch,
+					ResponsesToolWebSearch: &schemas.ResponsesToolWebSearch{
+						Filters: &schemas.ResponsesToolWebSearchFilters{BlockedDomains: []string{"other.com"}},
+					},
+				}},
+			},
+		},
+	}
+	out, sc, err := p.PreLLMHook(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), reqResp)
+	if err != nil || sc != nil {
+		t.Fatalf("PreLLMHook Responses: err=%v sc=%+v", err, sc)
+	}
+	f := out.ResponsesRequest.Params.Tools[0].ResponsesToolWebSearch.Filters
+	if !slices.Equal(f.AllowedDomains, []string{"docs.example.com"}) || len(f.BlockedDomains) != 0 {
+		t.Fatalf("Responses filters = allowed=%v blocked=%v, want allowed=[docs.example.com] blocked=[]", f.AllowedDomains, f.BlockedDomains)
+	}
+
+	// Chat web_search with disjoint client blocklist also prunes BlockedDomains.
+	reqChat := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{
+			Provider: schemas.Anthropic,
+			Model:    "claude-sonnet-4-5-20250929",
+			Params: &schemas.ChatParameters{
+				Tools: []schemas.ChatTool{{
+					Type:           schemas.ChatToolType(anthropicSafeWebSearchType),
+					BlockedDomains: []string{"other.com"},
+				}},
+			},
+		},
+	}
+	outChat, scChat, err := p.PreLLMHook(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), reqChat)
+	if err != nil || scChat != nil {
+		t.Fatalf("PreLLMHook Chat: err=%v sc=%+v", err, scChat)
+	}
+	ct := outChat.ChatRequest.Params.Tools[0]
+	if !slices.Equal(ct.AllowedDomains, []string{"docs.example.com"}) || len(ct.BlockedDomains) != 0 {
+		t.Fatalf("Chat tool filters = allowed=%v blocked=%v, want allowed=[docs.example.com] blocked=[]", ct.AllowedDomains, ct.BlockedDomains)
+	}
+
+	// Overlapping subdomain blocklist cannot be expressed natively alongside allowlist on Anthropic.
+	reqOverlap := &schemas.BifrostRequest{
+		RequestType: schemas.ResponsesRequest,
+		ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Provider: schemas.Anthropic,
+			Model:    "claude-sonnet-4-5-20250929",
+			Params: &schemas.ResponsesParameters{
+				Tools: []schemas.ResponsesTool{{
+					Type: schemas.ResponsesToolTypeWebSearch,
+					ResponsesToolWebSearch: &schemas.ResponsesToolWebSearch{
+						Filters: &schemas.ResponsesToolWebSearchFilters{BlockedDomains: []string{"sub.docs.example.com"}},
+					},
+				}},
+			},
+		},
+	}
+	if _, scOverlap, err := p.PreLLMHook(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), reqOverlap); err != nil || scOverlap == nil || scOverlap.Error == nil || scOverlap.Error.StatusCode == nil || *scOverlap.Error.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for Anthropic overlapping allow+block, got sc=%+v err=%v", scOverlap, err)
+	}
 }
