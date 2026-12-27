@@ -415,11 +415,13 @@ func (p *Plugin) executeBoundedSearch(ctx *schemas.BifrostContext, req *schemas.
 }
 
 func (p *Plugin) finishSearchResult(ctx *schemas.BifrostContext, req *schemas.BifrostMCPRequest, decision *attemptDecision, rawTool, modelTool string, searchReq SearchRequest, used int, res backendCallResult, latency time.Duration, attemptRecorded bool) *schemas.MCPPluginShortCircuit {
+	callID := mcpToolCallID(req)
 	provider := ""
 	if p.registry.HasProvider(res.resp.Provider) {
 		provider = res.resp.Provider
 	}
 	fail := func(status, msg string, recordBackend bool) *schemas.MCPPluginShortCircuit {
+		decision.recordSearchCall(callID, searchReq.Query, "failed", nil)
 		if recordBackend {
 			p.recordBackendCall(modelTool, provider, status)
 		}
@@ -445,6 +447,7 @@ func (p *Plugin) finishSearchResult(ctx *schemas.BifrostContext, req *schemas.Bi
 		return fail(failStatus, failMsg, true)
 	}
 	encoded, kept := SanitizeResults(res.resp, finalReq.AllowedDomains, false, finalReq.BlockedDomains, finalReq.MaxResults, p.cfg.MaxOutputBytes)
+	decision.recordSearchCall(callID, searchReq.Query, "completed", kept)
 	if state, _ := ctx.Value(requestStateKey{}).(*requestState); state != nil {
 		state.setOutcome(outcomeModeGateway, provider, modelTool)
 	}
@@ -463,12 +466,23 @@ func cancelledErrorText(err error) string {
 	return "search cancelled"
 }
 
+func mcpToolCallID(req *schemas.BifrostMCPRequest) string {
+	if req == nil {
+		return ""
+	}
+	if req.ChatAssistantMessageToolCall != nil && req.ID != nil {
+		return *req.ID
+	}
+	if req.ResponsesToolMessage != nil && req.CallID != nil {
+		return *req.CallID
+	}
+	return ""
+}
+
 func buildMCPToolResult(req *schemas.BifrostMCPRequest, rawTool, text string, isErr bool) *schemas.MCPPluginShortCircuit {
 	var callID *string
-	if req != nil && req.ChatAssistantMessageToolCall != nil && req.ID != nil {
-		callID = new(*req.ID)
-	} else if req != nil && req.ResponsesToolMessage != nil && req.CallID != nil {
-		callID = new(*req.CallID)
+	if id := mcpToolCallID(req); id != "" {
+		callID = new(id)
 	}
 	var isErrPtr *bool
 	if isErr {

@@ -20,6 +20,7 @@ require (
 	github.com/maximhq/bifrost/framework v1.17.1-0.20261211132143-0908e823d40e
 	github.com/maximhq/bifrost/plugins/governance v1.12.8-0.20261211132143-0908e823d40e
 	github.com/maximhq/bifrost/plugins/routing v1.4.5-0.20261211132143-0908e823d40e
+	github.com/maximhq/bifrost/plugins/semanticcache v1.7.13-0.20261211132143-0908e823d40e
 	github.com/maximhq/bifrost/transports/v2 v2.9.2-0.20261211132143-0908e823d40e
 	github.com/microcosm-cc/bluemonday v1.0.27
 	github.com/oauth2-proxy/mockoidc v0.0.0-20261103160011-e06ed0b7cb7f
@@ -46,6 +47,7 @@ require (
 	golang.org/x/sys v0.51.0
 	golang.org/x/text v0.44.0
 	google.golang.org/protobuf v1.36.12
+	mvdan.cc/xurls/v2 v2.7.0
 )
 
 require (
@@ -175,7 +177,6 @@ require (
 	github.com/maximhq/bifrost/plugins/modelcatalogresolver v1.1.23-0.20261211132143-0908e823d40e // indirect
 	github.com/maximhq/bifrost/plugins/otel v1.7.2-0.20261211132143-0908e823d40e // indirect
 	github.com/maximhq/bifrost/plugins/prompts v1.1.23-0.20261211132143-0908e823d40e // indirect
-	github.com/maximhq/bifrost/plugins/semanticcache v1.7.13-0.20261211132143-0908e823d40e // indirect
 	github.com/maximhq/bifrost/plugins/telemetry v1.9.13-0.20261211132143-0908e823d40e // indirect
 	github.com/maximhq/maxim-go v0.2.1 // indirect
 	github.com/molecule-man/go-brrr v1.3.1 // indirect

@@ -22,7 +22,7 @@ Only the public SDK entry point [o2router.go](o2router.go) lives at the reposito
 - `plugin/`: the plugin contract (`Factory`, `Deps`, `Drainer`, `StatusRegistry`, `Deps.DecodeSection`). Plugins import this, never `gateway`.
 - `edge/`: `fasthttp` edge hardening middleware, the per-listener route table that classifies every Bifrost route, and the `/livez` probe.
 - `cluster/`: opt-in multi-replica event bus and readiness checks. See [ADR-0013](docs/adr/0013-pluggable-cluster-sync-and-horizontal-scaling.md).
-- `plugins/<name>/`: independent, opt-in Bifrost plugins (`scrub`, `jwtauth`, `apikeys`, `routing`, `pii`, `limits`, `cachesalt`, `mcpguard`, `usage`).
+- `plugins/<name>/`: independent, opt-in Bifrost plugins (`scrub`, `jwtauth`, `apikeys`, `routing`, `pii`, `websearch`, `compaction`, `limits`, `cachesalt`, `mcpguard`, `usage`).
 - `dashboard/`: the standalone dashboard server (no Bifrost dependency, built without cgo) that reads `o2router-ui.yaml` and proxies `/api` and `/ws` to the gateway admin listener.
   - `dashboard/auth/`: OIDC + PKCE and trusted-header sign-in, roles, CSRF guard, and the upstream credential bridge.
   - `dashboard/branding/`: default O2 Router SVG marks, runtime `branding:` whitelabeling (including host-header multi-brand presets), and `air_gap_ui` HTML/RSS zero-egress controls.
@@ -34,6 +34,8 @@ Only the public SDK entry point [o2router.go](o2router.go) lives at the reposito
 - `internal/netutil/` and `internal/routetree/`: Bifrost-free loopback-host and client-CIDR helpers, and the radix route table (the tree behind Bifrost's own router) that `edge/` and `internal/adminrbac/` match raw paths with.
 - `internal/valkey/`: the Bifrost-free go-redis client setup every Valkey user shares, for a standalone server or Valkey Cluster.
 - `internal/keypolicy/`: routing-only API key policy (dedicated models, default fallbacks) handed from `plugins/apikeys` to routing through a typed context key.
+- `internal/websearchctx/`: Bifrost-free execution tracking, retry-restore, shadow-suppression, and verified JWT sensitivity context helpers shared across `plugins/websearch`, `plugins/jwtauth`, `plugins/routing`, `plugins/cachesalt`, `plugins/usage`, and `gateway/`.
+- `internal/websearchbridge/`: narrow interface connecting `plugins/websearch` to `gateway/` Bifrost seams without violating plugin import boundaries.
 - `internal/archtest/`: transitive import-graph guard for the package boundaries below (see [ADR-0006](docs/adr/0006-single-go-module-pluginsdk-and-repo-layout.md)).
 - `cmd/o2router/`: headless gateway CLI entrypoint; it embeds no UI.
 - `cmd/o2router-ui/`: dashboard server entrypoint that embeds the UI bundle from `cmd/o2router-ui/ui/`.
@@ -64,6 +66,9 @@ Never violate these invariants:
    - `plugins/apikeys`: `PluginPlacementPreBuiltin`, `-950` (authenticates `sk-inl-` keys after `jwtauth`, and installs the key's Grant before built-in governance reads it).
    - `plugins/routing`: `PluginPlacementPreBuiltin`, `-300` (rewrites targets and fallback chains before downstream plugins).
    - `plugins/pii`: `PluginPlacementPreBuiltin`, `-200` (strictly before Bifrost's built-in logging and semantic cache so raw PII is masked before logging or caching).
+   - `plugins/websearch`: `PluginPlacementPreBuiltin`, `-190` (enforces fail-closed search policy, isolates semantic cache, normalizes or strips search surfaces, and executes authorized gateway search backends in `PreMCPHook`, [ADR-0037](docs/adr/0037-first-class-web-search.md)).
+   - `o2router.websearch_cache_guard` (in `gateway/`, only when `websearch` is enabled): `PluginPlacementBuiltin`, `6` (after `prompts` at `2` and before `semantic_cache` at `7`, ensuring cache bypass when prompts or search policy isolate the attempt).
+   - `o2router.websearch_post_builtin` (in `gateway/`, only when `websearch` is enabled): `PluginPlacementPostBuiltin`, `-520` (clears reused stream context keys and TTFT when gateway search is enabled, re-verifies post-builtin search policy, and pins reviewed provider keys).
    - `plugins/compaction`: `PluginPlacementPostBuiltin`, `-510` (checks the governed summary target and configured fallback budget before usage or limit admission).
    - `plugins/limits`: `PluginPlacementPostBuiltin`, `-500` (after Bifrost governance resolves virtual key, team, and customer identity; before `usage`).
    - `plugins/cachesalt`: `PluginPlacementPostBuiltin`, `-450` (stamps per-tenant `cache_salt`, guards `ExtraParams`, and enforces strict ZDR `/v1/async/*` blocking after governance).

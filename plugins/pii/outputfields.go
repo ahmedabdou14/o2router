@@ -181,7 +181,7 @@ var (
 	// sets: enumerations, and opaque blobs a pattern could only match by chance.
 	metadataKeys = keySet(`object type role status model modelVersion
 		finish_reason finishReason stop_reason stopReason system_fingerprint service_tier obfuscation
-		signature thought_signature thoughtSignature encrypted_content b64_json partial_image_b64`)
+		signature thought_signature thoughtSignature encrypted_content encrypted_index b64_json partial_image_b64`)
 	// echoKeys name the request settings a Responses object repeats to the caller
 	// who sent them.
 	echoKeys = keySet(`instructions tools tool_choice metadata prompt prompt_cache_key prompt_cache_retention
@@ -335,7 +335,7 @@ func (p *Plugin) inspectFields(ctx context.Context, a *outputAttempt, r *outputR
 	if err != nil {
 		return nil, err
 	}
-	if len(clean) > 0 && p.output.mode == OutputRedact {
+	if !clean.empty() && p.output.mode == OutputRedact {
 		out, err := redactFields(resp, clean)
 		if err != nil {
 			return nil, err
@@ -367,6 +367,7 @@ func redactFields(resp *schemas.BifrostResponse, clean cleanedTexts) (*schemas.B
 	if !ok {
 		return nil, errOutputUnsupported
 	}
+	out = remapResponseCitations(resp, out, clean.edits)
 	body, err := encodeOutput(out)
 	if err != nil {
 		return nil, err

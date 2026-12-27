@@ -25,6 +25,7 @@ import (
 	"github.com/ahmedabdou14/o2router/plugins/routing"
 	"github.com/ahmedabdou14/o2router/plugins/scrub"
 	"github.com/ahmedabdou14/o2router/plugins/usage"
+	"github.com/ahmedabdou14/o2router/plugins/websearch"
 )
 
 func TestRecipeFormatsBuildTheSamePlugin(t *testing.T) {
@@ -33,12 +34,14 @@ func TestRecipeFormatsBuildTheSamePlugin(t *testing.T) {
 	t.Setenv("O2ROUTER_EXAMPLE_VK_RESEARCH", "example-research")
 	t.Setenv("O2ROUTER_CACHE_SALT_SECRET", strings.Repeat("x", 32))
 	t.Setenv("O2ROUTER_BILLING_TOKEN", "example-only")
+	t.Setenv("O2ROUTER_BRAVE_SEARCH_KEY", "example-brave-key")
 	for _, r := range []recipeCase{
 		recipe(scrub.Factory(), ScrubSettings),
 		recipe(jwtauth.Factory(), JWTAuthSettings),
 		recipe(apikeys.Factory(), APIKeysSettings),
 		recipe(routing.Factory(), RoutingSettings),
 		recipe(pii.Factory(), PIISettings),
+		recipe(websearch.Factory(), WebSearchSettings),
 		recipe(compaction.Factory(), CompactionSettings),
 		recipe(limits.Factory(), LimitsSettings),
 		recipe(cachesalt.Factory(), CacheSaltSettings),

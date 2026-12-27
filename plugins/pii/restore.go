@@ -13,6 +13,10 @@ import (
 // in place of placeholders. On streaming chunks, held suffixes are buffered until
 // resolved or flushed on the final chunk.
 func (m *Masking) Restore(resp *schemas.BifrostResponse, final bool) *schemas.BifrostResponse {
+	return m.restoreWithPending(resp, final, nil)
+}
+
+func (m *Masking) restoreWithPending(resp *schemas.BifrostResponse, final bool, pending map[carryKey]string) *schemas.BifrostResponse {
 	if resp == nil {
 		return resp
 	}
@@ -21,23 +25,23 @@ func (m *Masking) Restore(resp *schemas.BifrostResponse, final bool) *schemas.Bi
 	if m.plain == nil || len(m.mapping.order) == 0 {
 		return resp
 	}
-	if m.canReuseChatStream(resp.ChatResponse, final) {
+	if len(pending) == 0 && m.canReuseChatStream(resp.ChatResponse, final) {
 		return resp
 	}
 	out := *resp
 	switch {
 	case resp.ChatResponse != nil:
 		c := *resp.ChatResponse
-		c.Choices = m.choices(c.Choices, final)
+		c.Choices = m.choices(c.Choices, final, pending)
 		out.ChatResponse = &c
 	case resp.TextCompletionResponse != nil:
 		t := *resp.TextCompletionResponse
-		t.Choices = m.choices(t.Choices, final)
+		t.Choices = m.choices(t.Choices, final, nil)
 		out.TextCompletionResponse = &t
 	case resp.ResponsesResponse != nil:
 		out.ResponsesResponse = m.responsesResponse(resp.ResponsesResponse)
 	case resp.ResponsesStreamResponse != nil:
-		out.ResponsesStreamResponse = m.responsesEvent(resp.ResponsesStreamResponse)
+		out.ResponsesStreamResponse = m.responsesEvent(resp.ResponsesStreamResponse, pending)
 	case resp.RerankResponse != nil:
 		r := *resp.RerankResponse
 		r.Results = append([]schemas.RerankResult(nil), r.Results...)
@@ -64,13 +68,27 @@ func (m *Masking) canReuseChatStream(r *schemas.BifrostChatResponse, final bool)
 			return false
 		}
 	}
+	for i := range r.Choices {
+		s := r.Choices[i].ChatStreamResponseChoice
+		if s != nil && s.Delta != nil && s.Delta.Content != nil && *s.Delta.Content != "" {
+			k := carryKey{field: "choice" + strconv.Itoa(r.Choices[i].Index) + "." + fieldContent}
+			n := len(*s.Delta.Content)
+			if m.streamOrigLen == nil {
+				m.streamOrigLen = map[carryKey]int{}
+				m.streamNewLen = map[carryKey]int{}
+			}
+			m.streamOrigLen[k] += n
+			m.streamNewLen[k] += n
+		}
+	}
 	return true
 }
 
 func unchangedChatStreamChoice(c *schemas.BifrostResponseChoice) bool {
 	s := c.ChatStreamResponseChoice
 	if finished(c) || c.TextCompletionResponseChoice != nil || c.ChatNonStreamResponseChoice != nil ||
-		s == nil || s.Delta == nil || s.Delta.ReasoningDetails != nil || s.Delta.ToolCalls != nil {
+		s == nil || s.Delta == nil || s.Delta.ReasoningDetails != nil || s.Delta.ToolCalls != nil ||
+		len(s.Delta.Annotations) > 0 {
 		return false
 	}
 	for _, field := range chatTextFields(s.Delta) {
@@ -95,6 +113,61 @@ type carryKey struct {
 	tool  uint16
 }
 
+func (m *Masking) restoreMap(inJSON bool) map[string]string {
+	if inJSON {
+		return m.inJSONMap
+	}
+	return m.plainMap
+}
+
+func tracksStreamEdits(key carryKey) bool {
+	return key.tool == 0 && (strings.HasSuffix(key.field, "."+fieldContent) || strings.HasSuffix(key.field, ".output_text"))
+}
+
+func (m *Masking) replaceAndRecordStream(key carryKey, seg string, inJSON bool) string {
+	if m.streamOrigLen == nil {
+		m.streamOrigLen = map[carryKey]int{}
+		m.streamNewLen = map[carryKey]int{}
+	}
+	origBase, newBase := m.streamOrigLen[key], m.streamNewLen[key]
+	replaced, edits := replaceWithEdits(seg, m.restoreMap(inJSON))
+	m.streamOrigLen[key] = origBase + len(seg)
+	m.streamNewLen[key] = newBase + len(replaced)
+	if len(edits) > 0 {
+		if m.streamEdits == nil {
+			m.streamEdits = map[carryKey][]textEdit{}
+		}
+		for _, e := range edits {
+			m.streamEdits[key] = append(m.streamEdits[key], textEdit{
+				origStart: origBase + e.origStart, origEnd: origBase + e.origEnd,
+				newStart: newBase + e.newStart, newEnd: newBase + e.newEnd,
+			})
+		}
+	}
+	return replaced
+}
+
+func (m *Masking) effectiveRestoreEdits(key carryKey, pending string, inJSON bool) ([]textEdit, int) {
+	edits, origBase, newBase := m.streamEdits[key], m.streamOrigLen[key], m.streamNewLen[key]
+	carried := m.carried[key]
+	if pending == "" && carried == "" {
+		return edits, newBase
+	}
+	replaced, segEdits := replaceWithEdits(carried+pending, m.restoreMap(inJSON))
+	if len(segEdits) == 0 {
+		return edits, newBase + len(replaced)
+	}
+	combined := make([]textEdit, 0, len(edits)+len(segEdits))
+	combined = append(combined, edits...)
+	for _, e := range segEdits {
+		combined = append(combined, textEdit{
+			origStart: origBase + e.origStart, origEnd: origBase + e.origEnd,
+			newStart: newBase + e.newStart, newEnd: newBase + e.newEnd,
+		})
+	}
+	return combined, newBase + len(replaced)
+}
+
 func (m *Masking) delta(key carryKey, s *string, inJSON bool) *string {
 	if s == nil {
 		return nil
@@ -106,11 +179,16 @@ func (m *Masking) delta(key carryKey, s *string, inJSON bool) *string {
 	} else {
 		delete(m.carried, key)
 	}
+	prefix := text[:len(text)-held]
+	if tracksStreamEdits(key) {
+		out := m.replaceAndRecordStream(key, prefix, inJSON)
+		return &out
+	}
 	r := m.plain
 	if inJSON {
 		r = m.inJSON
 	}
-	return new(r.Replace(text[:len(text)-held]))
+	return new(r.Replace(prefix))
 }
 
 func (m *Masking) flush(key carryKey, inJSON bool) string {
@@ -119,6 +197,9 @@ func (m *Masking) flush(key carryKey, inJSON bool) string {
 		return ""
 	}
 	delete(m.carried, key)
+	if tracksStreamEdits(key) {
+		return m.replaceAndRecordStream(key, text, inJSON)
+	}
 	if inJSON {
 		return m.inJSON.Replace(text)
 	}
@@ -131,7 +212,7 @@ func finished(c *schemas.BifrostResponseChoice) bool {
 	return c.FinishReason != nil && *c.FinishReason != ""
 }
 
-func (m *Masking) choices(choices []schemas.BifrostResponseChoice, final bool) []schemas.BifrostResponseChoice {
+func (m *Masking) choices(choices []schemas.BifrostResponseChoice, final bool, pending map[carryKey]string) []schemas.BifrostResponseChoice {
 	out := append([]schemas.BifrostResponseChoice(nil), choices...)
 	for i := range out {
 		c := &out[i]
@@ -151,7 +232,7 @@ func (m *Masking) choices(choices []schemas.BifrostResponseChoice, final bool) [
 		}
 		if s := c.ChatStreamResponseChoice; s != nil && s.Delta != nil {
 			restored := *s
-			restored.Delta = m.chatDelta(key, s.Delta, final || finished(c))
+			restored.Delta = m.chatDelta(key, s.Delta, final || finished(c), pending)
 			c.ChatStreamResponseChoice = &restored
 		}
 	}
@@ -170,19 +251,11 @@ func appendHeld(s *string, held string) *string {
 
 func (m *Masking) message(msg *schemas.ChatMessage) *schemas.ChatMessage {
 	out := *msg
+	hasAnnotations := msg.ChatAssistantMessage != nil && len(msg.Annotations) > 0
+	var msgEdits []textEdit
+	newLen := 0
 	if msg.Content != nil {
-		content := *msg.Content
-		replacer := m.plain
-		if msg.Role == schemas.ChatMessageRoleAssistant {
-			replacer = m.answerRestorer()
-		}
-		content.ContentStr = restoredWith(content.ContentStr, replacer)
-		content.ContentBlocks = append([]schemas.ChatContentBlock(nil), content.ContentBlocks...)
-		for i := range content.ContentBlocks {
-			b := &content.ContentBlocks[i]
-			b.Text, b.Refusal = restoredWith(b.Text, replacer), m.restored(b.Refusal)
-		}
-		out.Content = &content
+		out.Content, msgEdits, newLen = m.restoreMessageContent(msg, hasAnnotations)
 	}
 	if a := msg.ChatAssistantMessage; a != nil {
 		assistant := *a
@@ -197,9 +270,72 @@ func (m *Masking) message(msg *schemas.ChatMessage) *schemas.ChatMessage {
 			f := &assistant.ToolCalls[i].Function
 			f.Arguments = m.inJSON.Replace(f.Arguments)
 		}
+		if len(msgEdits) > 0 && len(assistant.Annotations) > 0 {
+			if remapped, changed := remapChatAnnotations(assistant.Annotations, msgEdits, newLen, false); changed {
+				assistant.Annotations = remapped
+			}
+		}
 		out.ChatAssistantMessage = &assistant
 	}
 	return &out
+}
+
+func (m *Masking) restoreMessageContent(msg *schemas.ChatMessage, trackEdits bool) (*schemas.ChatMessageContent, []textEdit, int) {
+	content := *msg.Content
+	inJSON := msg.Role == schemas.ChatMessageRoleAssistant && m.jsonAnswer
+	replacer := m.plain
+	if inJSON {
+		replacer = m.inJSON
+	}
+	var edits []textEdit
+	newLen := 0
+	if trackEdits && content.ContentStr != nil {
+		replaced, es := replaceWithEdits(*content.ContentStr, m.restoreMap(inJSON))
+		content.ContentStr = &replaced
+		edits, newLen = es, len(replaced)
+	} else {
+		content.ContentStr = restoredWith(content.ContentStr, replacer)
+	}
+	content.ContentBlocks = append([]schemas.ChatContentBlock(nil), content.ContentBlocks...)
+	if trackEdits && content.ContentStr == nil && len(content.ContentBlocks) > 0 {
+		edits, newLen = m.restoreContentBlocksTracked(content.ContentBlocks, inJSON)
+		return &content, edits, newLen
+	}
+	for i := range content.ContentBlocks {
+		b := &content.ContentBlocks[i]
+		b.Text, b.Refusal = restoredWith(b.Text, replacer), m.restored(b.Refusal)
+	}
+	return &content, edits, newLen
+}
+
+func (m *Masking) restoreContentBlocksTracked(blocks []schemas.ChatContentBlock, inJSON bool) ([]textEdit, int) {
+	replMap := m.restoreMap(inJSON)
+	var edits []textEdit
+	origOff, newOff := 0, 0
+	firstText := true
+	for i := range blocks {
+		b := &blocks[i]
+		if b.Type == schemas.ChatContentBlockTypeText && b.Text != nil {
+			if !firstText {
+				origOff += 2
+				newOff += 2
+			}
+			firstText = false
+			origBlock := *b.Text
+			replaced, es := replaceWithEdits(origBlock, replMap)
+			b.Text = &replaced
+			for _, e := range es {
+				edits = append(edits, textEdit{
+					origStart: origOff + e.origStart, origEnd: origOff + e.origEnd,
+					newStart: newOff + e.newStart, newEnd: newOff + e.newEnd,
+				})
+			}
+			origOff += len(origBlock)
+			newOff += len(replaced)
+		}
+		b.Refusal = m.restored(b.Refusal)
+	}
+	return edits, newOff
 }
 
 func restoredWith(s *string, replacer *strings.Replacer) *string {
@@ -222,7 +358,7 @@ func chatTextFields(d *schemas.ChatStreamResponseChoiceDelta) [3]chatTextField {
 	}
 }
 
-func (m *Masking) chatDelta(key string, d *schemas.ChatStreamResponseChoiceDelta, final bool) *schemas.ChatStreamResponseChoiceDelta {
+func (m *Masking) chatDelta(key string, d *schemas.ChatStreamResponseChoiceDelta, final bool, pending map[carryKey]string) *schemas.ChatStreamResponseChoiceDelta {
 	out := *d
 	for _, field := range chatTextFields(&out) {
 		inJSON := m.jsonAnswer && field.name == "content"
@@ -241,6 +377,14 @@ func (m *Masking) chatDelta(key string, d *schemas.ChatStreamResponseChoiceDelta
 	if final {
 		m.flushChat(key, &out)
 		m.flushChatReasoning(key, &out)
+	}
+	if len(out.Annotations) > 0 {
+		ck := carryKey{field: key + fieldContent}
+		if edits, newLen := m.effectiveRestoreEdits(ck, pending[ck], m.jsonAnswer); len(edits) > 0 {
+			if remapped, changed := remapChatAnnotations(out.Annotations, edits, newLen, false); changed {
+				out.Annotations = remapped
+			}
+		}
 	}
 	return &out
 }
@@ -417,18 +561,75 @@ func (m *Masking) blocks(blocks []schemas.ResponsesMessageContentBlock) []schema
 }
 
 func (m *Masking) block(b schemas.ResponsesMessageContentBlock) schemas.ResponsesMessageContentBlock {
+	inJSON := b.Type == schemas.ResponsesOutputMessageContentTypeText && m.jsonAnswer
 	replacer := m.plain
-	if b.Type == schemas.ResponsesOutputMessageContentTypeText {
-		replacer = m.answerRestorer()
+	if inJSON {
+		replacer = m.inJSON
 	}
-	b.Text = restoredWith(b.Text, replacer)
+	if b.Text != nil && b.ResponsesOutputMessageContentText != nil && len(b.Annotations) > 0 {
+		replaced, edits := replaceWithEdits(*b.Text, m.restoreMap(inJSON))
+		b.Text = &replaced
+		if remapped, changed := remapResponsesAnnotations(b.Annotations, edits, len(replaced), false); changed {
+			tm := *b.ResponsesOutputMessageContentText
+			tm.Annotations = remapped
+			b.ResponsesOutputMessageContentText = &tm
+		}
+	} else {
+		b.Text = restoredWith(b.Text, replacer)
+	}
 	if r := b.ResponsesOutputMessageContentRefusal; r != nil {
 		b.ResponsesOutputMessageContentRefusal = &schemas.ResponsesOutputMessageContentRefusal{Refusal: m.plain.Replace(r.Refusal)}
 	}
 	return b
 }
 
-func (m *Masking) responsesEvent(e *schemas.BifrostResponsesStreamResponse) *schemas.BifrostResponsesStreamResponse {
+func (m *Masking) resolveResponsesRestoreKey(e *schemas.BifrostResponsesStreamResponse, pending map[carryKey]string) carryKey {
+	exact := carryKey{field: responsesKey(e)}
+	if _, ok := m.streamOrigLen[exact]; ok {
+		return exact
+	}
+	if _, ok := m.carried[exact]; ok {
+		return exact
+	}
+	if pending[exact] != "" {
+		return exact
+	}
+	suffix := responsesIndexSuffix(e)
+	var matched carryKey
+	found := false
+	check := func(k carryKey) bool {
+		if k.tool != 0 || !strings.HasSuffix(k.field, suffix) {
+			return true
+		}
+		if found && matched != k {
+			found = false
+			return false
+		}
+		matched, found = k, true
+		return true
+	}
+	for k := range m.streamOrigLen {
+		if !check(k) {
+			return exact
+		}
+	}
+	for k := range m.carried {
+		if !check(k) {
+			return exact
+		}
+	}
+	for k := range pending {
+		if !check(k) {
+			return exact
+		}
+	}
+	if found {
+		return matched
+	}
+	return exact
+}
+
+func (m *Masking) responsesEvent(e *schemas.BifrostResponsesStreamResponse, pending map[carryKey]string) *schemas.BifrostResponsesStreamResponse {
 	out := *e
 	key := carryKey{field: responsesKey(e)}
 	if restores, inJSON := m.restoresDelta(e); restores {
@@ -453,6 +654,14 @@ func (m *Masking) responsesEvent(e *schemas.BifrostResponsesStreamResponse) *sch
 	}
 	if e.Response != nil {
 		out.Response = m.responsesResponse(e.Response)
+	}
+	if out.Annotation != nil && out.Annotation.Type == urlCitationType {
+		ck := m.resolveResponsesRestoreKey(e, pending)
+		if edits, newLen := m.effectiveRestoreEdits(ck, pending[ck], m.jsonAnswer); len(edits) > 0 {
+			if remapped, changed, _ := remapResponsesAnnotation(out.Annotation, edits, newLen, false); changed {
+				out.Annotation = remapped
+			}
+		}
 	}
 	m.finishResponsesDone(key, &out)
 	return &out
@@ -510,10 +719,14 @@ func (m *Masking) responsesDoneField(e *schemas.BifrostResponsesStreamResponse) 
 }
 
 func responsesKey(e *schemas.BifrostResponsesStreamResponse) string {
-	var b strings.Builder
-	if e.ItemID != nil {
-		b.WriteString(*e.ItemID)
+	if e.ItemID == nil || *e.ItemID == "" {
+		return responsesIndexSuffix(e)
 	}
+	return *e.ItemID + responsesIndexSuffix(e)
+}
+
+func responsesIndexSuffix(e *schemas.BifrostResponsesStreamResponse) string {
+	var b strings.Builder
 	for _, i := range []*int{e.OutputIndex, e.ContentIndex, e.SummaryIndex, e.CommandIndex} {
 		b.WriteByte('.')
 		if i != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"regexp"
 	"slices"
@@ -35,6 +36,7 @@ type (
 	requestStateKey    struct{}
 	attemptDecisionKey struct{}
 	attemptOutcomeKey  struct{}
+	nativeFilterKey    struct{}
 )
 
 const (
@@ -102,6 +104,12 @@ type attemptOutcomeState struct {
 	otelEmitted bool
 }
 
+type nativeDomainFilter struct {
+	allowedDomains []string
+	allowedDenyAll bool
+	blockedDomains []string
+}
+
 type requestState struct {
 	edge      websearchctx.EdgeInput
 	wire      wireProtocol
@@ -156,10 +164,153 @@ type attemptDecision struct {
 	overrideChain     []string
 	fallbackUses      atomic.Int32
 
-	mu               sync.Mutex
-	epochSeen        bool
-	lastRetryCount   int
-	remainingLookups int
+	mu                   sync.Mutex
+	epochSeen            bool
+	lastRetryCount       int
+	remainingLookups     int
+	searchCalls          []executedSearchCall
+	resultCatalog        map[string]SearchResult
+	streamText           map[int]*strings.Builder
+	streamTextCapped     map[int]bool
+	emittedStreamChoices map[int]bool
+	lastScanText         string
+	lastScanCites        []groundedCitation
+}
+
+func (d *attemptDecision) recordSearchCall(callID, query, status string, results []SearchResult) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.searchCalls = append(d.searchCalls, executedSearchCall{
+		callID: callID, query: query, status: status, results: slices.Clone(results),
+	})
+	if len(results) == 0 {
+		return
+	}
+	if d.resultCatalog == nil {
+		d.resultCatalog = make(map[string]SearchResult, len(results)*2)
+	}
+	for _, r := range results {
+		if r.URL == "" {
+			continue
+		}
+		if _, exists := d.resultCatalog[r.URL]; !exists {
+			d.resultCatalog[r.URL] = r
+		}
+		if canon := canonicalCitationURL(r.URL); canon != "" {
+			if _, exists := d.resultCatalog[canon]; !exists {
+				d.resultCatalog[canon] = r
+			}
+		}
+	}
+	d.lastScanText, d.lastScanCites = "", nil
+}
+
+func (d *attemptDecision) extractGroundedCitationsCached(text string, catalog map[string]SearchResult) []groundedCitation {
+	if text == "" || len(catalog) == 0 {
+		return nil
+	}
+	if d == nil {
+		return extractGroundedCitations(text, catalog)
+	}
+	d.mu.Lock()
+	if d.lastScanText == text && d.lastScanCites != nil {
+		cached := d.lastScanCites
+		d.mu.Unlock()
+		return cached
+	}
+	d.mu.Unlock()
+
+	cites := extractGroundedCitations(text, catalog)
+	if cites == nil {
+		cites = []groundedCitation{}
+	}
+	d.mu.Lock()
+	d.lastScanText, d.lastScanCites = text, cites
+	d.mu.Unlock()
+	return cites
+}
+
+func (d *attemptDecision) snapshotSearchExecution() ([]executedSearchCall, map[string]SearchResult) {
+	if d == nil {
+		return nil, nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.searchCalls) == 0 {
+		return nil, nil
+	}
+	calls := make([]executedSearchCall, len(d.searchCalls))
+	for i, c := range d.searchCalls {
+		c.results = slices.Clone(c.results)
+		calls[i] = c
+	}
+	return calls, maps.Clone(d.resultCatalog)
+}
+
+func (d *attemptDecision) appendStreamText(choiceIdx int, delta string) {
+	if d == nil || delta == "" {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.streamTextCapped[choiceIdx] {
+		return
+	}
+	if d.streamText == nil {
+		d.streamText = map[int]*strings.Builder{}
+	}
+	b := d.streamText[choiceIdx]
+	if b == nil {
+		b = &strings.Builder{}
+		d.streamText[choiceIdx] = b
+	}
+	rem := maxStreamCitationBytes - b.Len()
+	if rem <= 0 {
+		if d.streamTextCapped == nil {
+			d.streamTextCapped = map[int]bool{}
+		}
+		d.streamTextCapped[choiceIdx] = true
+		return
+	}
+	if len(delta) > rem {
+		delta = truncateUTF8(delta, rem)
+		if d.streamTextCapped == nil {
+			d.streamTextCapped = map[int]bool{}
+		}
+		d.streamTextCapped[choiceIdx] = true
+	}
+	b.WriteString(delta)
+}
+
+func (d *attemptDecision) streamTextFor(choiceIdx int) string {
+	if d == nil {
+		return ""
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if b := d.streamText[choiceIdx]; b != nil {
+		return b.String()
+	}
+	return ""
+}
+
+func (d *attemptDecision) markStreamChoiceEmitted(choiceIdx int) bool {
+	if d == nil {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.emittedStreamChoices[choiceIdx] {
+		return false
+	}
+	if d.emittedStreamChoices == nil {
+		d.emittedStreamChoices = map[int]bool{}
+	}
+	d.emittedStreamChoices[choiceIdx] = true
+	return true
 }
 
 func (d *attemptDecision) deactivate() {
@@ -627,6 +778,7 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, _ *schemas.BifrostR
 		return nil
 	}
 	deactivateDecision(ctx)
+	ctx.ClearValue(nativeFilterKey{})
 	websearchctx.SetRetryRestore(ctx, nil)
 	websearchctx.ResetShadowSuppressed(ctx)
 	clearSelectedPromptKeys(ctx)
@@ -851,10 +1003,48 @@ func (p *Plugin) dispatchSearchBranch(ctx *schemas.BifrostContext, req *schemas.
 	return p.handleAllowedBranch(ctx, req, plan, overrideChain, activeExtras)
 }
 
+func isStoredResponsesReadRequest(req *schemas.BifrostRequest) bool {
+	if req == nil {
+		return false
+	}
+	if req.ResponsesRetrieveRequest != nil || req.ResponsesCancelRequest != nil || req.ResponsesInputItemsRequest != nil {
+		return true
+	}
+	switch req.RequestType {
+	case schemas.ResponsesRetrieveRequest, schemas.ResponsesRetrieveStreamRequest,
+		schemas.ResponsesCancelRequest, schemas.ResponsesInputItemsRequest:
+		return true
+	default:
+		return false
+	}
+}
+
+func setNativeDomainFilter(ctx *schemas.BifrostContext, eff EffectivePolicy) {
+	if ctx == nil || (!eff.AllowedDomainsDenyAll && len(eff.AllowedDomains) == 0 && len(eff.BlockedDomains) == 0) {
+		return
+	}
+	ctx.SetValue(nativeFilterKey{}, &nativeDomainFilter{
+		allowedDomains: slices.Clone(eff.AllowedDomains),
+		allowedDenyAll: eff.AllowedDomainsDenyAll,
+		blockedDomains: slices.Clone(eff.BlockedDomains),
+	})
+}
+
+func setNativeResponseFilterForAttempt(ctx *schemas.BifrostContext, searchEff, fetchEff EffectivePolicy, hasHostedWebFetch bool) {
+	if hasHostedWebFetch {
+		setNativeDomainFilter(ctx, fetchEff)
+		return
+	}
+	setNativeDomainFilter(ctx, searchEff)
+}
+
 func (p *Plugin) handleNoSearchBranch(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, plan attemptPlan) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
 	out, sc := p.applyHostedWebFetchPolicy(ctx, req, plan.baseProvider, plan.model, plan.aliases, plan.fetchEff, plan.rep)
 	if sc != nil {
 		return req, sc, nil
+	}
+	if isStoredResponsesReadRequest(req) {
+		setNativeDomainFilter(ctx, plan.fetchEff)
 	}
 	if plan.eff.IsRestrictive() || (plan.eff.SearchDenied() && isPerplexityProvider(plan.baseProvider)) {
 		if out == req {
@@ -931,6 +1121,7 @@ func (p *Plugin) applyHostedWebFetchPolicy(ctx *schemas.BifrostContext, req *sch
 	}
 	p.bridgeOrNoop().StampCacheIsolation(ctx)
 	websearchctx.SuppressShadow(ctx)
+	setNativeDomainFilter(ctx, eff)
 	if !needsHostedWebFetchFilter(baseProvider, model, aliases, eff, rep) {
 		return req, nil
 	}
@@ -1198,6 +1389,7 @@ func (p *Plugin) activateGatewayTools(ctx *schemas.BifrostContext, req *schemas.
 		if _, sc := p.applyNativeFiltersOrDeny(ctx, cloned, nativeFilterSpec{baseProvider: plan.baseProvider, model: plan.model, aliases: plan.aliases, eff: plan.eff, fetchEff: plan.fetchEff}); sc != nil {
 			return req, sc, nil
 		}
+		setNativeResponseFilterForAttempt(ctx, plan.eff, plan.fetchEff, plan.rep.has(flagHostedWebFetch))
 	default:
 		if sc := p.applyHostedWebFetchAttemptFilter(ctx, cloned, plan); sc != nil {
 			return req, sc, nil
@@ -1222,6 +1414,10 @@ func (p *Plugin) activateGatewayTools(ctx *schemas.BifrostContext, req *schemas.
 }
 
 func (p *Plugin) applyHostedWebFetchAttemptFilter(ctx *schemas.BifrostContext, cloned *schemas.BifrostRequest, plan attemptPlan) *schemas.LLMPluginShortCircuit {
+	if !plan.rep.has(flagHostedWebFetch) {
+		return nil
+	}
+	setNativeDomainFilter(ctx, plan.fetchEff)
 	if !needsHostedWebFetchFilter(plan.baseProvider, plan.model, plan.aliases, plan.fetchEff, plan.rep) {
 		return nil
 	}
@@ -1292,6 +1488,7 @@ func (p *Plugin) activatePureNative(ctx *schemas.BifrostContext, req *schemas.Bi
 	if sc != nil {
 		return req, sc, nil
 	}
+	setNativeResponseFilterForAttempt(ctx, plan.eff, plan.fetchEff, plan.rep.has(flagHostedWebFetch))
 	out := req
 	if modified || plan.eff.IsRestrictive() {
 		out = cloned
@@ -1302,13 +1499,52 @@ func (p *Plugin) activatePureNative(ctx *schemas.BifrostContext, req *schemas.Bi
 	return out, nil, nil
 }
 
-// PostLLMHook commits streaming decisions, cleans up attempt state on terminal
-// responses or errors, and prevents post-search fallback.
+func detectStreamFilterTargets(resp *schemas.BifrostResponse) (annAdded, renderedPart bool) {
+	if resp == nil || resp.ResponsesStreamResponse == nil {
+		return false, false
+	}
+	ev := resp.ResponsesStreamResponse
+	annAdded = ev.Type == schemas.ResponsesStreamResponseTypeOutputTextAnnotationAdded && ev.Annotation != nil
+	renderedPart = ev.Part != nil && isRenderedContentBlock(*ev.Part)
+	return annAdded, renderedPart
+}
+
+func streamFilterTargetDropped(origAnnAdded, origRenderedPart bool, resp *schemas.BifrostResponse) bool {
+	if resp == nil || resp.ResponsesStreamResponse == nil {
+		return false
+	}
+	ev := resp.ResponsesStreamResponse
+	return (origAnnAdded && ev.Annotation == nil) || (origRenderedPart && ev.Part == nil)
+}
+
+func isStreamResponse(d *attemptDecision, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) bool {
+	return (d != nil && d.isStream) ||
+		(resp != nil && resp.ResponsesStreamResponse != nil) ||
+		(bifrostErr != nil && bifrost.IsStreamRequestType(bifrostErr.ExtraFields.RequestType))
+}
+
+// PostLLMHook synthesizes grounded gateway URL citations and web_search_call
+// items, filters disallowed native citation domains, commits streaming
+// decisions, cleans up attempt state on terminal completion, and prevents
+// post-search fallback.
 func (p *Plugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
 	d := decisionFromContext(ctx)
-	isStream := (d != nil && d.isStream) || (resp != nil && resp.ResponsesStreamResponse != nil) ||
-		(bifrostErr != nil && bifrost.IsStreamRequestType(bifrostErr.ExtraFields.RequestType))
-	if isStream && bifrostErr == nil && !bifrost.IsFinalChunk(ctx) {
+	isStream := isStreamResponse(d, resp, bifrostErr)
+	isFinal := bifrost.IsFinalChunk(ctx)
+	origAnnAdded, origRenderedPart := detectStreamFilterTargets(resp)
+
+	if bifrostErr == nil && resp != nil {
+		if d != nil && d.active.Load() {
+			resp = applyGatewayCitations(resp, d, isStream, isFinal)
+		}
+		if nf, _ := ctx.Value(nativeFilterKey{}).(*nativeDomainFilter); nf != nil {
+			resp = filterNativeResponseCitations(resp, nf.allowedDomains, nf.allowedDenyAll, nf.blockedDomains)
+		}
+	}
+	if isStream && bifrostErr == nil && !isFinal {
+		if streamFilterTargetDropped(origAnnAdded, origRenderedPart, resp) {
+			return nil, &schemas.BifrostError{StreamControl: &schemas.StreamControl{SkipStream: new(true)}}, nil
+		}
 		if d != nil && d.active.Load() && settle.HasOutput(resp) {
 			d.committed.Store(true)
 		}
@@ -1323,6 +1559,7 @@ func (p *Plugin) cleanupAttemptContext(ctx *schemas.BifrostContext) {
 	deactivateDecision(ctx)
 	if ctx != nil {
 		ctx.ClearValue(attemptOutcomeKey{})
+		ctx.ClearValue(nativeFilterKey{})
 		websearchctx.SetRetryRestore(ctx, nil)
 	}
 	b := p.bridgeOrNoop()
@@ -1461,6 +1698,9 @@ func (p *Plugin) verifyPostBuiltinSurface(ctx *schemas.BifrostContext, req *sche
 	if !rep.has(flagSearchSurface) {
 		out, sc := p.applyHostedWebFetchPolicy(ctx, req, baseProvider, model, aliases, eff, rep)
 		if sc == nil {
+			if isStoredResponsesReadRequest(req) {
+				setNativeDomainFilter(ctx, eff)
+			}
 			p.finalizePendingExtraOutcome(ctx)
 		}
 		return out, sc
@@ -1533,6 +1773,7 @@ func (p *Plugin) verifyPostBuiltinNative(ctx *schemas.BifrostContext, req *schem
 	}
 	if !needsNativeFilter(baseProvider, model, aliases, mergedEff) && !needsHostedWebFetchFilter(baseProvider, model, aliases, eff, rep) {
 		p.reconcilePostBuiltinNativeDecision(ctx, baseProvider, mergedEff, clientOpts)
+		setNativeResponseFilterForAttempt(ctx, mergedEff, eff, rep.has(flagHostedWebFetch))
 		rebindRequestExtraParams(ctx, req)
 		return req, nil
 	}
@@ -1545,6 +1786,7 @@ func (p *Plugin) verifyPostBuiltinNative(ctx *schemas.BifrostContext, req *schem
 		return req, sc
 	}
 	p.reconcilePostBuiltinNativeDecision(ctx, baseProvider, mergedEff, clientOpts)
+	setNativeResponseFilterForAttempt(ctx, mergedEff, eff, rep.has(flagHostedWebFetch))
 	if modified {
 		clearRawPassthrough(ctx, cloned, true)
 		rebindRequestExtraParams(ctx, cloned)
