@@ -23,12 +23,21 @@ type SyntheticTool struct {
 	ChatTool    schemas.ChatTool
 }
 
+// BootAlias captures one boot-pinned provider key alias target for a requested
+// model so websearch can enforce wire-format capabilities and constraints before
+// Bifrost resolves the key alias inside the worker.
+type BootAlias struct {
+	ModelID     string
+	ModelName   string
+	ModelFamily schemas.ModelFamily
+}
+
 // Bridge connects plugins/websearch to gateway-owned services without violating
 // package import boundaries.
 type Bridge interface {
 	CurrentPolicySnapshot() *livepolicy.Snapshot
 	BaseProvider(ctx *schemas.BifrostContext, p schemas.ModelProvider) schemas.ModelProvider
-	BootAliases(p schemas.ModelProvider, model string) []string
+	BootAliases(p schemas.ModelProvider, model string) []BootAlias
 	ModelCaps(ctx *schemas.BifrostContext, p schemas.ModelProvider, model string) ModelCapabilities
 	HasPIIOutputGate() bool
 	HasExpectedBodySHA256(ctx *schemas.BifrostContext) bool

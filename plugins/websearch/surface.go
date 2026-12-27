@@ -2,6 +2,7 @@ package websearch
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
@@ -159,7 +160,7 @@ type scanOptions struct {
 	restrictive   bool
 	isNova2Target bool
 	reservedNames map[string]bool
-	aliases       []string
+	aliases       []websearchbridge.BootAlias
 	model         string
 }
 
@@ -346,7 +347,8 @@ func checkImplicitModels(opts scanOptions, rep *surfaceReport) {
 		rep.hasImplicitModelSearch = true
 	}
 	for _, alias := range opts.aliases {
-		if isImplicitSearchModel(alias, opts.eff.AdditionalImplicit) {
+		if (alias.ModelID != "" && isImplicitSearchModel(alias.ModelID, opts.eff.AdditionalImplicit)) ||
+			(alias.ModelName != "" && isImplicitSearchModel(alias.ModelName, opts.eff.AdditionalImplicit)) {
 			rep.hasSearchSurface = true
 			rep.hasImplicitModelSearch = true
 			break
@@ -1163,7 +1165,12 @@ func scanToolChangeTarget(tc *schemas.ResponsesToolChangeTarget, opts scanOption
 		return
 	}
 	if tc.Definition != nil {
-		scanResponsesTool(tc.Definition, opts, rep)
+		var sub surfaceReport
+		scanResponsesTool(tc.Definition, opts, &sub)
+		mergeSubSurfaceReport(rep, sub)
+		if sub.hasNativeToolSearch || sub.hasSearchSurface {
+			rep.hasUnrewritableRawSearch = true
+		}
 	}
 }
 
@@ -1274,7 +1281,11 @@ func scanRawToolsArrayJSON(raw []byte, opts scanOptions, rep *surfaceReport) {
 		if opts.restrictive {
 			rep.setDeny(http.StatusBadRequest, "policy_websearch_invalid_raw_item",
 				"Malformed tool definition in input item.")
+			return
 		}
+		rep.hasSearchSurface = true
+		rep.hasNativeToolSearch = true
+		rep.hasUnrewritableRawSearch = true
 		return
 	}
 	for i := range tools {
@@ -1442,6 +1453,36 @@ func markNonRestrictiveExtraSearch(extra map[string]any, rep *surfaceReport) {
 		rep.hasSearchSurface = true
 		rep.hasNativeToolSearch = true
 	}
+	if gnt, ok := extra["gemini_native_tools"]; ok && gnt != nil {
+		markGeminiNativeExtraSearch(gnt, rep)
+	}
+}
+
+func markGeminiNativeExtraSearch(val any, rep *surfaceReport) {
+	raw, err := json.Marshal(val)
+	if err != nil {
+		rep.hasSearchSurface = true
+		rep.hasNativeToolSearch = true
+		rep.hasUnrewritableRawSearch = true
+		return
+	}
+	var entries []map[string]any
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		rep.hasSearchSurface = true
+		rep.hasNativeToolSearch = true
+		rep.hasUnrewritableRawSearch = true
+		return
+	}
+	for _, entry := range entries {
+		for k, v := range entry {
+			if v != nil && geminiSearchToolKeys[k] {
+				rep.hasSearchSurface = true
+				rep.hasNativeToolSearch = true
+				rep.hasUnrewritableRawSearch = true
+				return
+			}
+		}
+	}
 }
 
 func scanRestrictiveExtraParams(extra map[string]any, isChat bool, opts scanOptions, rep *surfaceReport) {
@@ -1602,7 +1643,7 @@ func isPerplexitySonarModel(model string) bool {
 // canSuppressImplicitSearch reports whether Bifrost's outbound serializer for
 // this route honors ExtraParams["disable_search"]=true so implicit search can be
 // guaranteed off without rejecting the request.
-func canSuppressImplicitSearch(baseProvider schemas.ModelProvider, isResponses bool, model string, aliases []string) bool {
+func canSuppressImplicitSearch(baseProvider schemas.ModelProvider, isResponses bool, model string, aliases []websearchbridge.BootAlias) bool {
 	if baseProvider != schemas.Perplexity {
 		return false
 	}
@@ -1613,25 +1654,85 @@ func canSuppressImplicitSearch(baseProvider schemas.ModelProvider, isResponses b
 		return false
 	}
 	for _, a := range aliases {
-		if !isPerplexitySonarModel(a) {
+		if a.ModelID != "" && !isPerplexitySonarModel(a.ModelID) {
+			return false
+		}
+		if a.ModelName != "" && !isPerplexitySonarModel(a.ModelName) {
 			return false
 		}
 	}
 	return true
 }
 
+func bootAliasFamily(requestModel string, a websearchbridge.BootAlias) schemas.ModelFamily {
+	if a.ModelFamily != "" {
+		return a.ModelFamily
+	}
+	aliasCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	cfg := &schemas.AliasConfig{ModelID: a.ModelID}
+	if a.ModelName != "" {
+		cfg.ModelName = new(a.ModelName)
+	}
+	aliasCtx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{
+		Key:    requestModel,
+		Config: cfg,
+	})
+	return schemas.ResolveFamily(aliasCtx, requestModel)
+}
+
+func isAnthropicBootAlias(requestModel string, a websearchbridge.BootAlias) bool {
+	return strings.EqualFold(string(bootAliasFamily(requestModel, a)), string(schemas.ModelFamilyAnthropic))
+}
+
+func aliasEffectiveModel(requestModel string, a websearchbridge.BootAlias) string {
+	if a.ModelName != "" {
+		return a.ModelName
+	}
+	if a.ModelID != "" {
+		return a.ModelID
+	}
+	return requestModel
+}
+
 // effectiveSearchWireProvider maps providers whose outbound wire format
 // switches to Anthropic Messages when targeting Claude models (Azure Foundry
-// Claude and Vertex AI Claude).
-func effectiveSearchWireProvider(ctx *schemas.BifrostContext, baseProvider schemas.ModelProvider, model string) schemas.ModelProvider {
-	if (baseProvider == schemas.Azure || baseProvider == schemas.Vertex) && schemas.IsAnthropicModelFamily(ctx, model) {
+// Claude and Vertex AI Claude), including boot-pinned provider key aliases.
+func effectiveSearchWireProvider(ctx *schemas.BifrostContext, baseProvider schemas.ModelProvider, model string, aliases []websearchbridge.BootAlias) schemas.ModelProvider {
+	if baseProvider != schemas.Azure && baseProvider != schemas.Vertex {
+		return baseProvider
+	}
+	if schemas.IsAnthropicModelFamily(ctx, model) {
 		return schemas.Anthropic
+	}
+	if schemas.GetResolvedAlias(ctx) == nil {
+		for _, a := range aliases {
+			if isAnthropicBootAlias(model, a) {
+				return schemas.Anthropic
+			}
+		}
 	}
 	return baseProvider
 }
 
-func resolveNativeCapabilities(ctx *schemas.BifrostContext, baseProvider schemas.ModelProvider, isResponses bool, model string, hasPreviewTool bool) nativeSearchCaps {
-	switch effectiveSearchWireProvider(ctx, baseProvider, model) {
+func resolveNativeCapabilities(
+	ctx *schemas.BifrostContext,
+	baseProvider schemas.ModelProvider,
+	isResponses bool,
+	model string,
+	aliases []websearchbridge.BootAlias,
+	hasPreviewTool bool,
+) nativeSearchCaps {
+	wire := effectiveSearchWireProvider(ctx, baseProvider, model, aliases)
+	return resolveNativeCapabilitiesForWire(wire, isResponses, model, hasPreviewTool)
+}
+
+func resolveNativeCapabilitiesForWire(
+	wire schemas.ModelProvider,
+	isResponses bool,
+	model string,
+	hasPreviewTool bool,
+) nativeSearchCaps {
+	switch wire {
 	case schemas.OpenAI, schemas.Azure:
 		return resolveOpenAINativeCaps(isResponses, hasPreviewTool)
 	case schemas.Anthropic:
@@ -1736,14 +1837,20 @@ func nativeSupportsEffectiveFilters(caps nativeSearchCaps, eff EffectivePolicy, 
 	return true
 }
 
-func isNova2BedrockTarget(baseProvider schemas.ModelProvider, model string, aliases []string) bool {
+func isNova2BedrockTarget(baseProvider schemas.ModelProvider, model string, aliases []websearchbridge.BootAlias) bool {
 	if baseProvider != schemas.Bedrock {
 		return false
 	}
 	if schemas.IsNova2Model(model) {
 		return true
 	}
-	return slices.ContainsFunc(aliases, schemas.IsNova2Model)
+	for _, a := range aliases {
+		if (a.ModelID != "" && schemas.IsNova2Model(a.ModelID)) ||
+			(a.ModelName != "" && schemas.IsNova2Model(a.ModelName)) {
+			return true
+		}
+	}
+	return false
 }
 
 func validateForcedChoice(
@@ -1751,6 +1858,7 @@ func validateForcedChoice(
 	baseProvider schemas.ModelProvider,
 	req *schemas.BifrostRequest,
 	model string,
+	aliases []websearchbridge.BootAlias,
 	rep surfaceReport,
 	caps ModelCapabilities,
 	isGateway bool,
@@ -1759,7 +1867,7 @@ func validateForcedChoice(
 		return true, ""
 	}
 	isResponses := req.ResponsesRequest != nil
-	switch effectiveSearchWireProvider(ctx, baseProvider, model) {
+	switch effectiveSearchWireProvider(ctx, baseProvider, model, aliases) {
 	case schemas.OpenAI, schemas.Azure:
 		if !forcedToolChoice(caps, schemas.DefaultSupportsForcedToolChoice(model)) {
 			return false, "Forced tool choice is not supported for this OpenAI/Azure model."

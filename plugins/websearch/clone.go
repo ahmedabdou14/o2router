@@ -9,6 +9,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/schemas"
 
+	"github.com/ahmedabdou14/o2router/internal/websearchbridge"
 	"github.com/ahmedabdou14/o2router/internal/websearchctx"
 )
 
@@ -291,9 +292,9 @@ func hasPerplexityDisableSearch(req *schemas.BifrostRequest) bool {
 	return ok && v
 }
 
-func stripSearchSurfaces(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, baseProvider schemas.ModelProvider, model string, dropNova2History, stripChoice bool) {
+func stripSearchSurfaces(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, baseProvider schemas.ModelProvider, model string, dropNova2History, stripChoice bool) bool {
 	if req == nil {
-		return
+		return false
 	}
 	_, curModel, _ := req.GetRequestFields()
 	if model == "" {
@@ -306,9 +307,12 @@ func stripSearchSurfaces(ctx *schemas.BifrostContext, req *schemas.BifrostReques
 	case req.ChatRequest != nil:
 		stripChatSearch(req.ChatRequest, stripChoice)
 	case req.ResponsesRequest != nil:
-		stripResponsesSearch(req.ResponsesRequest, dropNova2History, stripChoice)
+		if stripResponsesSearch(req.ResponsesRequest, dropNova2History, stripChoice) {
+			return true
+		}
 	}
 	stampPerplexityDisableSearch(ctx, req, baseProvider, model)
+	return false
 }
 
 func stripChatSearch(cr *schemas.BifrostChatRequest, stripChoice bool) {
@@ -342,18 +346,18 @@ func stripChatToolChoice(tc *schemas.ChatToolChoice) {
 	}
 }
 
-func stripResponsesSearch(rr *schemas.BifrostResponsesRequest, dropNova2History, stripChoice bool) {
+func stripResponsesSearch(rr *schemas.BifrostResponsesRequest, dropNova2History, stripChoice bool) bool {
 	if rr.Params != nil {
 		deleteSearchExtraParams(rr.Params.ExtraParams)
 		if len(rr.Params.Tools) > 0 {
-			rr.Params.Tools = filterResponsesSearchTools(rr.Params.Tools)
+			rr.Params.Tools, _ = filterResponsesSearchTools(rr.Params.Tools)
 		}
 		if stripChoice && rr.Params.ToolChoice != nil {
 			stripResponsesToolChoice(rr.Params.ToolChoice)
 		}
 	}
 	if len(rr.Input) == 0 {
-		return
+		return false
 	}
 	kept := make([]schemas.ResponsesMessage, 0, len(rr.Input))
 	for i := range rr.Input {
@@ -361,37 +365,22 @@ func stripResponsesSearch(rr *schemas.BifrostResponsesRequest, dropNova2History,
 		if dropNova2History && msg.Type != nil && *msg.Type == schemas.ResponsesMessageTypeWebSearchCall {
 			continue
 		}
-		_, _, dropItem := rewriteEmbeddedResponsesItemTools(&msg, true, func(tools []schemas.ResponsesTool) ([]schemas.ResponsesTool, bool, bool) {
-			filtered := filterResponsesSearchTools(tools)
-			if len(filtered) == len(tools) && !responsesToolsContainNamespaceSearch(tools) {
+		_, denyAll, dropItem := rewriteEmbeddedResponsesItemTools(&msg, true, func(tools []schemas.ResponsesTool) ([]schemas.ResponsesTool, bool, bool) {
+			filtered, mod := filterResponsesSearchTools(tools)
+			if !mod {
 				return tools, false, false
 			}
 			return filtered, true, false
 		})
+		if denyAll {
+			return true
+		}
 		if dropItem {
 			continue
 		}
 		kept = append(kept, msg)
 	}
 	rr.Input = kept
-}
-
-func responsesToolsContainNamespaceSearch(tools []schemas.ResponsesTool) bool {
-	for i := range tools {
-		t := &tools[i]
-		typ := strings.ToLower(strings.TrimSpace(string(t.Type)))
-		if isWebSearchToolType(typ) {
-			return true
-		}
-		if t.Type == schemas.ResponsesToolTypeNamespace {
-			if t.Name != nil && strings.EqualFold(strings.TrimSpace(*t.Name), "web") {
-				return true
-			}
-			if t.ResponsesToolNamespace != nil && responsesToolsContainNamespaceSearch(t.Tools) {
-				return true
-			}
-		}
-	}
 	return false
 }
 
@@ -482,25 +471,34 @@ func rewriteEmbeddedResponsesItemTools(
 	return true, false, false
 }
 
-func filterResponsesSearchTools(tools []schemas.ResponsesTool) []schemas.ResponsesTool {
+func filterResponsesSearchTools(tools []schemas.ResponsesTool) ([]schemas.ResponsesTool, bool) {
 	kept := make([]schemas.ResponsesTool, 0, len(tools))
+	modified := false
 	for i := range tools {
 		t := tools[i]
 		typ := strings.ToLower(strings.TrimSpace(string(t.Type)))
 		if isWebSearchToolType(typ) {
+			modified = true
 			continue
 		}
 		if t.Type == schemas.ResponsesToolTypeNamespace {
 			if t.Name != nil && strings.EqualFold(strings.TrimSpace(*t.Name), "web") {
+				modified = true
 				continue
 			}
 			if t.ResponsesToolNamespace != nil {
-				t.Tools = filterResponsesSearchTools(t.Tools)
+				filtered, subMod := filterResponsesSearchTools(t.Tools)
+				if subMod {
+					ns := *t.ResponsesToolNamespace
+					ns.Tools = filtered
+					t.ResponsesToolNamespace = &ns
+					modified = true
+				}
 			}
 		}
 		kept = append(kept, t)
 	}
-	return kept
+	return kept, modified
 }
 
 func stripResponsesToolChoice(tc *schemas.ResponsesToolChoice) {
@@ -585,7 +583,7 @@ func remapResponsesToolChoice(tc *schemas.ResponsesToolChoice, hasClientWebSearc
 // and writes Perplexity ExtraParams["search_domain_filter"] with retry restore.
 // It expects eff.AllowedDomains/eff.BlockedDomains to already incorporate any
 // client filters and pruning.
-func applyNativeFilters(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, baseProvider schemas.ModelProvider, model string, eff EffectivePolicy) (modified, denyAll, malformed bool) {
+func applyNativeFilters(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, baseProvider schemas.ModelProvider, model string, aliases []websearchbridge.BootAlias, eff EffectivePolicy) (modified, denyAll, malformed bool) {
 	if req == nil {
 		return false, false, false
 	}
@@ -594,7 +592,7 @@ func applyNativeFilters(ctx *schemas.BifrostContext, req *schemas.BifrostRequest
 	}
 	switch {
 	case req.ChatRequest != nil && req.ChatRequest.Params != nil:
-		m, empty, bad := applyChatNativeFilters(ctx, req.ChatRequest.Params, baseProvider, model, eff)
+		m, empty, bad := applyChatNativeFilters(ctx, req.ChatRequest.Params, baseProvider, model, aliases, eff)
 		if bad {
 			return false, false, true
 		}
@@ -603,7 +601,7 @@ func applyNativeFilters(ctx *schemas.BifrostContext, req *schemas.BifrostRequest
 		}
 		modified = m
 	case req.ResponsesRequest != nil:
-		m, empty := applyResponsesNativeFilters(ctx, req.ResponsesRequest, baseProvider, model, eff)
+		m, empty := applyResponsesNativeFilters(ctx, req.ResponsesRequest, baseProvider, model, aliases, eff)
 		if empty {
 			return false, true, false
 		}
@@ -638,7 +636,7 @@ func applyPerplexityDomainFilter(ctx *schemas.BifrostContext, req *schemas.Bifro
 	return true
 }
 
-func applyChatNativeFilters(ctx *schemas.BifrostContext, params *schemas.ChatParameters, baseProvider schemas.ModelProvider, model string, eff EffectivePolicy) (modified, denyAll, malformed bool) {
+func applyChatNativeFilters(ctx *schemas.BifrostContext, params *schemas.ChatParameters, baseProvider schemas.ModelProvider, model string, aliases []websearchbridge.BootAlias, eff EffectivePolicy) (modified, denyAll, malformed bool) {
 	extraModified, extraMalformed := consumeChatExtraWebSearchOptions(params, baseProvider)
 	if extraMalformed {
 		return false, false, true
@@ -653,7 +651,7 @@ func applyChatNativeFilters(ctx *schemas.BifrostContext, params *schemas.ChatPar
 		if !isWebSearchToolType(strings.ToLower(strings.TrimSpace(string(t.Type)))) {
 			continue
 		}
-		m, empty := applyChatSearchToolFilters(ctx, t, baseProvider, model, eff)
+		m, empty := applyChatSearchToolFilters(ctx, t, baseProvider, model, aliases, eff)
 		if empty {
 			return false, true, false
 		}
@@ -689,9 +687,9 @@ func applyChatWebSearchOptionFilters(ws *schemas.ChatWebSearchOptions, eff Effec
 	return modified, false
 }
 
-func applyChatSearchToolFilters(ctx *schemas.BifrostContext, t *schemas.ChatTool, baseProvider schemas.ModelProvider, model string, eff EffectivePolicy) (bool, bool) {
+func applyChatSearchToolFilters(ctx *schemas.BifrostContext, t *schemas.ChatTool, baseProvider schemas.ModelProvider, model string, aliases []websearchbridge.BootAlias, eff EffectivePolicy) (bool, bool) {
 	modified := false
-	if effectiveSearchWireProvider(ctx, baseProvider, model) == schemas.Anthropic && !eff.AllowCodeExecSearch && string(t.Type) != anthropicSafeWebSearchType {
+	if effectiveSearchWireProvider(ctx, baseProvider, model, aliases) == schemas.Anthropic && !eff.AllowCodeExecSearch && string(t.Type) != anthropicSafeWebSearchType {
 		t.Type = schemas.ChatToolType(anthropicSafeWebSearchType)
 		modified = true
 	}
@@ -720,11 +718,11 @@ func applyChatSearchToolFilters(ctx *schemas.BifrostContext, t *schemas.ChatTool
 	return modified, false
 }
 
-func applyResponsesNativeFilters(ctx *schemas.BifrostContext, rr *schemas.BifrostResponsesRequest, baseProvider schemas.ModelProvider, model string, eff EffectivePolicy) (bool, bool) {
+func applyResponsesNativeFilters(ctx *schemas.BifrostContext, rr *schemas.BifrostResponsesRequest, baseProvider schemas.ModelProvider, model string, aliases []websearchbridge.BootAlias, eff EffectivePolicy) (bool, bool) {
 	modified := false
 	if rr.Params != nil {
 		for i := range rr.Params.Tools {
-			m, empty := applyOneResponsesToolFilters(ctx, &rr.Params.Tools[i], baseProvider, model, eff)
+			m, empty := applyOneResponsesToolFilters(ctx, &rr.Params.Tools[i], baseProvider, model, aliases, eff)
 			if empty {
 				return false, true
 			}
@@ -735,7 +733,7 @@ func applyResponsesNativeFilters(ctx *schemas.BifrostContext, rr *schemas.Bifros
 	}
 	for i := range rr.Input {
 		m, empty, _ := rewriteEmbeddedResponsesItemTools(&rr.Input[i], false, func(tools []schemas.ResponsesTool) ([]schemas.ResponsesTool, bool, bool) {
-			mod, deny := applyNamespaceToolFilters(ctx, tools, baseProvider, model, eff)
+			mod, deny := applyNamespaceToolFilters(ctx, tools, baseProvider, model, aliases, eff)
 			return tools, mod, deny
 		})
 		if empty {
@@ -748,9 +746,9 @@ func applyResponsesNativeFilters(ctx *schemas.BifrostContext, rr *schemas.Bifros
 	return modified, false
 }
 
-func applyOneResponsesToolFilters(ctx *schemas.BifrostContext, t *schemas.ResponsesTool, baseProvider schemas.ModelProvider, model string, eff EffectivePolicy) (bool, bool) {
+func applyOneResponsesToolFilters(ctx *schemas.BifrostContext, t *schemas.ResponsesTool, baseProvider schemas.ModelProvider, model string, aliases []websearchbridge.BootAlias, eff EffectivePolicy) (bool, bool) {
 	if t.Type == schemas.ResponsesToolTypeNamespace && t.ResponsesToolNamespace != nil {
-		return applyNamespaceToolFilters(ctx, t.Tools, baseProvider, model, eff)
+		return applyNamespaceToolFilters(ctx, t.Tools, baseProvider, model, aliases, eff)
 	}
 	if t.Type != schemas.ResponsesToolTypeWebSearch {
 		return false, false
@@ -758,13 +756,13 @@ func applyOneResponsesToolFilters(ctx *schemas.BifrostContext, t *schemas.Respon
 	if t.ResponsesToolWebSearch == nil {
 		t.ResponsesToolWebSearch = &schemas.ResponsesToolWebSearch{}
 	}
-	return applyResponsesWebSearchFilters(ctx, t.ResponsesToolWebSearch, baseProvider, model, eff)
+	return applyResponsesWebSearchFilters(ctx, t.ResponsesToolWebSearch, baseProvider, model, aliases, eff)
 }
 
-func applyNamespaceToolFilters(ctx *schemas.BifrostContext, tools []schemas.ResponsesTool, baseProvider schemas.ModelProvider, model string, eff EffectivePolicy) (bool, bool) {
+func applyNamespaceToolFilters(ctx *schemas.BifrostContext, tools []schemas.ResponsesTool, baseProvider schemas.ModelProvider, model string, aliases []websearchbridge.BootAlias, eff EffectivePolicy) (bool, bool) {
 	modified := false
 	for i := range tools {
-		m, empty := applyOneResponsesToolFilters(ctx, &tools[i], baseProvider, model, eff)
+		m, empty := applyOneResponsesToolFilters(ctx, &tools[i], baseProvider, model, aliases, eff)
 		if empty {
 			return false, true
 		}
@@ -775,9 +773,9 @@ func applyNamespaceToolFilters(ctx *schemas.BifrostContext, tools []schemas.Resp
 	return modified, false
 }
 
-func applyResponsesWebSearchFilters(ctx *schemas.BifrostContext, ws *schemas.ResponsesToolWebSearch, baseProvider schemas.ModelProvider, model string, eff EffectivePolicy) (bool, bool) {
+func applyResponsesWebSearchFilters(ctx *schemas.BifrostContext, ws *schemas.ResponsesToolWebSearch, baseProvider schemas.ModelProvider, model string, aliases []websearchbridge.BootAlias, eff EffectivePolicy) (bool, bool) {
 	modified := false
-	if effectiveSearchWireProvider(ctx, baseProvider, model) == schemas.Anthropic && !eff.AllowCodeExecSearch {
+	if effectiveSearchWireProvider(ctx, baseProvider, model, aliases) == schemas.Anthropic && !eff.AllowCodeExecSearch {
 		if ws.Version == nil || *ws.Version != anthropicSafeWebSearchType {
 			ws.Version = new(anthropicSafeWebSearchType)
 			modified = true

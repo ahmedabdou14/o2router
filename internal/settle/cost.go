@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"math"
 	"slices"
+	"strings"
 	"sync/atomic"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -437,5 +438,15 @@ func responsesWebSearchCalls(rr *schemas.BifrostResponsesResponse) int {
 			n = max(n, *rr.Usage.OutputTokensDetails.NumSearchQueries)
 		}
 	}
-	return n
+	completedItems := 0
+	for i := range rr.Output {
+		item := &rr.Output[i]
+		if item.Type == nil || *item.Type != schemas.ResponsesMessageTypeWebSearchCall {
+			continue
+		}
+		if item.Status != nil && strings.EqualFold(*item.Status, schemas.ResponsesResponseStatusCompleted) {
+			completedItems++
+		}
+	}
+	return max(n, completedItems)
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -1868,6 +1869,354 @@ func TestWebSearchRound3WireEnforcement(t *testing.T) {
 		}
 		if !slices.Equal(addedURLs, []string{"https://docs.example.com/ok"}) {
 			t.Fatalf("added annotation URLs = %v, want [https://docs.example.com/ok]", addedURLs)
+		}
+	})
+}
+
+func TestWebSearchRound4WireEnforcement(t *testing.T) {
+	t.Run("azure_aliased_claude_pins_version_and_rejects_offline_on_wire", func(t *testing.T) {
+		var mu sync.Mutex
+		var captured []map[string]any
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if handleModelsList(w, r) {
+				return
+			}
+			raw := mustReadBody(t, r)
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			mu.Lock()
+			captured = append(captured, body)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"msg_az_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}`)
+		})
+
+		gw := startMultiProviderWebSearchStack(t, upstream, func(u string) map[string]any {
+			return map[string]any{
+				"azure": map[string]any{
+					"keys": []map[string]any{{
+						"id":     "az-key-1",
+						"name":   "az-key",
+						"value":  "az-secret",
+						"models": []string{"sonnet-prod", "family-only"},
+						"weight": 1.0,
+						"aliases": map[string]any{
+							"sonnet-prod": map[string]any{
+								"model_id":   "dep-opaque-1",
+								"model_name": "claude-sonnet-4-6",
+							},
+							"family-only": map[string]any{
+								"model_id":     "dep-opaque-2",
+								"model_family": "anthropic",
+							},
+						},
+						"azure_key_config": map[string]any{
+							"endpoint":    u,
+							"api_version": "2024-10-21",
+						},
+					}},
+					"network_config": map[string]any{
+						"base_url":                           u,
+						"allow_private_network":              true,
+						"default_request_timeout_in_seconds": 10,
+					},
+				},
+			}
+		}, websearch.Config{Enabled: true, Mode: websearch.ModeNativeOnly}, nil, nil)
+		if err := gw.Server().RemovePlugin(t.Context(), "governance"); err != nil {
+			t.Fatalf("RemovePlugin(governance): %v", err)
+		}
+		h := &testkit.Harness{Gateway: gw}
+
+		// 1. Named alias with default nil version must emit web_search_20250305 on the wire.
+		r1 := h.Do(http.MethodPost, "/v1/responses", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+			"model": "azure/sonnet-prod",
+			"input": "Check docs",
+			"tools": []map[string]any{{"type": "web_search"}},
+		}))
+		if r1.StatusCode() != http.StatusOK {
+			t.Fatalf("azure/sonnet-prod status=%d body=%s", r1.StatusCode(), string(r1.Body()))
+		}
+
+		// 2. Family-only alias with external_web_access=false must fail closed 403 without hitting upstream.
+		r2 := h.Do(http.MethodPost, "/v1/responses", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+			"model": "azure/family-only",
+			"input": "Offline lookup",
+			"tools": []map[string]any{{"type": "web_search", "external_web_access": false}},
+		}))
+		if r2.StatusCode() != http.StatusForbidden {
+			t.Fatalf("azure/family-only offline status=%d, want 403 body=%s", r2.StatusCode(), string(r2.Body()))
+		}
+
+		// 3. Family-only alias without offline must also pin web_search_20250305 on the wire.
+		r3 := h.Do(http.MethodPost, "/v1/responses", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+			"model": "azure/family-only",
+			"input": "Check docs",
+			"tools": []map[string]any{{"type": "web_search"}},
+		}))
+		if r3.StatusCode() != http.StatusOK {
+			t.Fatalf("azure/family-only status=%d body=%s", r3.StatusCode(), string(r3.Body()))
+		}
+
+		mu.Lock()
+		got := slices.Clone(captured)
+		mu.Unlock()
+		if len(got) != 2 {
+			t.Fatalf("expected 2 upstream requests, got %d", len(got))
+		}
+		for i, body := range got {
+			raw, _ := json.Marshal(body)
+			if !strings.Contains(string(raw), `"web_search_20250305"`) || strings.Contains(string(raw), `"web_search_20260209"`) {
+				t.Fatalf("azure aliased request %d did not pin web_search_20250305 on wire: %s", i, string(raw))
+			}
+		}
+	})
+
+	t.Run("inline_tool_addition_and_compaction_tool_changes_denied_on_wire", func(t *testing.T) {
+		var upstreamCalls atomic.Int32
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if handleModelsList(w, r) {
+				return
+			}
+			upstreamCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"bypass"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}`)
+		})
+
+		gw := startMultiProviderWebSearchStack(t, upstream, func(u string) map[string]any {
+			return map[string]any{
+				"anthropic": map[string]any{
+					"keys": []map[string]any{{
+						"id":     "anth-key-1",
+						"name":   "anth-key",
+						"value":  "anth-secret",
+						"models": []string{"*"},
+						"weight": 1.0,
+					}},
+					"network_config": map[string]any{
+						"base_url":                           u,
+						"allow_private_network":              true,
+						"default_request_timeout_in_seconds": 10,
+					},
+				},
+			}
+		}, websearch.Config{
+			Enabled:        true,
+			Mode:           websearch.ModeNativeOnly,
+			AllowedDomains: []string{"docs.example.com"},
+		}, nil, nil)
+		if err := gw.Server().RemovePlugin(t.Context(), "governance"); err != nil {
+			t.Fatalf("RemovePlugin(governance): %v", err)
+		}
+		h := &testkit.Harness{Gateway: gw}
+
+		// 1. /anthropic/v1/messages inline tool_addition must be denied 403.
+		r1 := h.Do(http.MethodPost, "/anthropic/v1/messages", map[string]string{
+			"Content-Type":      "application/json",
+			"anthropic-version": "2023-06-01",
+		}, mustMarshalJSON(t, map[string]any{
+			"model":      "anthropic/claude-sonnet-4-6",
+			"max_tokens": 64,
+			"messages": []map[string]any{
+				{"role": "user", "content": "search the web"},
+				{
+					"role": "system",
+					"content": []map[string]any{{
+						"type": "tool_addition",
+						"tool": map[string]any{
+							"type":       "tool_definition",
+							"definition": map[string]any{"type": "web_search_20260209", "name": "web_search"},
+						},
+					}},
+				},
+			},
+		}))
+		if r1.StatusCode() != http.StatusForbidden {
+			t.Fatalf("/anthropic/v1/messages tool_addition status=%d, want 403 body=%s", r1.StatusCode(), string(r1.Body()))
+		}
+
+		// 2. /v1/responses compaction tool_changes must be denied 403.
+		r2 := h.Do(http.MethodPost, "/v1/responses", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+			"model": "anthropic/claude-sonnet-4-6",
+			"input": []map[string]any{{
+				"role": "assistant",
+				"content": []map[string]any{{
+					"type": "compaction",
+					"tool_changes": []map[string]any{{
+						"type": "tool_addition",
+						"tool": map[string]any{
+							"type":       "tool_definition",
+							"definition": map[string]any{"type": "web_search_20260209", "name": "web_search"},
+						},
+					}},
+				}},
+			}},
+		}))
+		if r2.StatusCode() != http.StatusForbidden {
+			t.Fatalf("/v1/responses compaction tool_changes status=%d, want 403 body=%s", r2.StatusCode(), string(r2.Body()))
+		}
+		if upstreamCalls.Load() != 0 {
+			t.Fatalf("upstream must not be called for denied inline tool definitions, calls=%d", upstreamCalls.Load())
+		}
+	})
+
+	t.Run("permissive_header_off_blocks_genai_enterprise_web_search_on_wire", func(t *testing.T) {
+		var upstreamCalls atomic.Int32
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if handleModelsList(w, r) {
+				return
+			}
+			upstreamCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"bypass"}]},"finishReason":"STOP"}]}`)
+		})
+
+		gw := startMultiProviderWebSearchStack(t, upstream, func(u string) map[string]any {
+			return map[string]any{
+				"gemini": map[string]any{
+					"keys": []map[string]any{{
+						"id":     "gem-key-1",
+						"name":   "gem-key",
+						"value":  "gem-secret",
+						"models": []string{"*"},
+						"weight": 1.0,
+					}},
+					"network_config": map[string]any{
+						"base_url":                           u,
+						"allow_private_network":              true,
+						"default_request_timeout_in_seconds": 10,
+					},
+				},
+			}
+		}, websearch.Config{Enabled: true, Mode: websearch.ModeNativeWithFallback}, nil, nil)
+		if err := gw.Server().RemovePlugin(t.Context(), "governance"); err != nil {
+			t.Fatalf("RemovePlugin(governance): %v", err)
+		}
+		h := &testkit.Harness{Gateway: gw}
+
+		resp := h.Do(http.MethodPost, "/genai/v1beta/models/gemini/gemini-2.5-flash:generateContent", map[string]string{
+			"Content-Type":         "application/json",
+			"X-O2Router-WebSearch": "off",
+		}, mustMarshalJSON(t, map[string]any{
+			"contents": []map[string]any{{
+				"role":  "user",
+				"parts": []map[string]any{{"text": "Search"}},
+			}},
+			"tools": []map[string]any{{"enterpriseWebSearch": map[string]any{}}},
+		}))
+		if resp.StatusCode() != http.StatusForbidden {
+			t.Fatalf("/genai enterpriseWebSearch with X-O2Router-WebSearch: off status=%d, want 403 body=%s", resp.StatusCode(), string(resp.Body()))
+		}
+		if upstreamCalls.Load() != 0 {
+			t.Fatalf("upstream must not be called when X-O2Router-WebSearch: off denies enterpriseWebSearch, calls=%d", upstreamCalls.Load())
+		}
+	})
+
+	t.Run("perplexity_vpc_only_with_extra_tool_emits_disable_search_on_wire", func(t *testing.T) {
+		var mu sync.Mutex
+		var captured []map[string]any
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if handleModelsList(w, r) {
+				return
+			}
+			raw := mustReadBody(t, r)
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			mu.Lock()
+			captured = append(captured, body)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"pplx-1","object":"chat.completion","created":1700000000,"model":"custom-chat","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}`)
+		})
+
+		gw := startMultiProviderWebSearchStack(t, upstream, func(u string) map[string]any {
+			return map[string]any{
+				"perplexity": map[string]any{
+					"keys": []map[string]any{{
+						"id":     "pplx-key-1",
+						"name":   "pplx-key",
+						"value":  "pplx-secret",
+						"models": []string{"custom-chat"},
+						"weight": 1.0,
+					}},
+					"network_config": map[string]any{
+						"base_url":                           u,
+						"allow_private_network":              true,
+						"default_request_timeout_in_seconds": 10,
+					},
+				},
+			}
+		}, websearch.Config{
+			Enabled:      true,
+			Mode:         websearch.ModeNativeWithFallback,
+			VPCOnly:      true,
+			DefaultChain: []string{"sdk1"},
+			SearchProviders: map[string]websearch.ProviderConfig{
+				"sdk1": {Type: "sdk", VPCSafe: true},
+			},
+			Tools: []websearch.ToolConfig{{Name: "internal_kb_search", Description: "Search internal KB"}},
+		}, []websearch.Option{websearch.WithBackend("sdk1", &funcSearchBackend{name: "sdk1"})}, nil)
+		if err := gw.Server().RemovePlugin(t.Context(), "governance"); err != nil {
+			t.Fatalf("RemovePlugin(governance): %v", err)
+		}
+		h := &testkit.Harness{Gateway: gw}
+
+		resp := h.Do(http.MethodPost, "/v1/chat/completions", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+			"model":    "perplexity/custom-chat",
+			"messages": []map[string]any{{"role": "user", "content": "Hello"}},
+		}))
+		if resp.StatusCode() != http.StatusOK {
+			t.Fatalf("perplexity custom-chat status=%d body=%s", resp.StatusCode(), string(resp.Body()))
+		}
+		mu.Lock()
+		got := slices.Clone(captured)
+		mu.Unlock()
+		if len(got) != 1 {
+			t.Fatalf("expected 1 upstream call, got %d", len(got))
+		}
+		if ds, ok := got[0]["disable_search"].(bool); !ok || !ds {
+			t.Fatalf("expected disable_search=true on Perplexity wire body, got %+v", got[0])
+		}
+	})
+
+	t.Run("native_unary_responses_completed_web_search_call_counts_in_usage_event", func(t *testing.T) {
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if handleModelsList(w, r) {
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"resp_nat_1","object":"response","model":"gpt-4o-mini","status":"completed","output":[{"type":"web_search_call","id":"ws_nat_1","status":"completed"},{"type":"message","id":"msg_nat_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Done."}]}],"usage":{"input_tokens":14,"output_tokens":6,"total_tokens":20}}`)
+		})
+
+		sink := &captureSink{}
+		usagePlugin, err := usage.NewWithSinks(t.Context(), usage.Config{
+			Enabled:      true,
+			FlushEvery:   10 * time.Millisecond,
+			DrainTimeout: 2 * time.Second,
+		}, []usage.NamedSink{{Name: "capture", Sink: sink}}, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatalf("usage.NewWithSinks: %v", err)
+		}
+		gw := startMultiProviderWebSearchStack(t, upstream, nil, websearch.Config{
+			Enabled: true,
+			Mode:    websearch.ModeNativeOnly,
+		}, nil, nil, gateway.WithPlugin(usagePlugin, schemas.PluginPlacementPostBuiltin, math.MaxInt))
+		if err := gw.Server().RemovePlugin(t.Context(), "governance"); err != nil {
+			t.Fatalf("RemovePlugin(governance): %v", err)
+		}
+		h := &testkit.Harness{Gateway: gw}
+
+		resp := h.Do(http.MethodPost, "/v1/responses", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+			"model": "openai/gpt-4o-mini",
+			"input": "Check docs",
+			"tools": []map[string]any{{"type": "web_search"}},
+		}))
+		if resp.StatusCode() != http.StatusOK {
+			t.Fatalf("native unary responses status=%d body=%s", resp.StatusCode(), string(resp.Body()))
+		}
+		ev := waitForUsageEvent(t, usagePlugin, sink)
+		if ev.WebSearchCalls != 1 {
+			t.Fatalf("settled native unary Responses WebSearchCalls = %d, want 1 (ev=%+v)", ev.WebSearchCalls, ev)
 		}
 	})
 }

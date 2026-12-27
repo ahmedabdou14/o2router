@@ -708,7 +708,7 @@ func (p *Plugin) baseProvider(ctx *schemas.BifrostContext, prov schemas.ModelPro
 	return schemas.ResolveBaseProvider(ctx, prov)
 }
 
-func (p *Plugin) bootAliases(prov schemas.ModelProvider, model string) []string {
+func (p *Plugin) bootAliases(prov schemas.ModelProvider, model string) []websearchbridge.BootAlias {
 	if b := p.getBridge(); b != nil {
 		return b.BootAliases(prov, model)
 	}
@@ -823,7 +823,7 @@ func (p *Plugin) HTTPTransportStreamChunkHook(_ *schemas.BifrostContext, _ *sche
 	return chunk, nil
 }
 
-// PreRequestHook resets per-request decision, prompt, cache-override, and tracker state.
+// PreRequestHook resets per-request decision, prompt, cache-override, shadow, and tracker state.
 func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, _ *schemas.BifrostRequest) error {
 	if ctx == nil {
 		return nil
@@ -831,6 +831,7 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, _ *schemas.BifrostR
 	deactivateDecision(ctx)
 	ctx.ClearValue(nativeFilterKey{})
 	websearchctx.SetRetryRestore(ctx, nil)
+	websearchctx.ResetShadowSuppressed(ctx)
 	clearSelectedPromptKeys(ctx)
 	p.restoreCacheIsolation(ctx)
 	websearchctx.ResetTracker(ctx)
@@ -847,6 +848,9 @@ func deactivateDecision(ctx *schemas.BifrostContext) {
 	if d := decisionFromContext(ctx); d != nil {
 		d.deactivate()
 	}
+	if ctx != nil {
+		ctx.ClearValue(attemptDecisionKey{})
+	}
 }
 
 func decisionFromContext(ctx *schemas.BifrostContext) *attemptDecision {
@@ -861,7 +865,7 @@ type attemptPlan struct {
 	provider     schemas.ModelProvider
 	baseProvider schemas.ModelProvider
 	model        string
-	aliases      []string
+	aliases      []websearchbridge.BootAlias
 	eff          EffectivePolicy
 	edge         websearchctx.EdgeInput
 	jwtSens      string
@@ -933,6 +937,7 @@ func (p *Plugin) prepareAttemptState(ctx *schemas.BifrostContext) {
 	deactivateDecision(ctx)
 	ctx.ClearValue(nativeFilterKey{})
 	websearchctx.SetRetryRestore(ctx, nil)
+	websearchctx.ResetShadowSuppressed(ctx)
 	clearSelectedPromptKeys(ctx)
 	p.restoreCacheIsolation(ctx)
 	if lc := settle.LifecycleFromContext(ctx); lc != nil {
@@ -940,6 +945,7 @@ func (p *Plugin) prepareAttemptState(ctx *schemas.BifrostContext) {
 			deactivateDecision(ctx)
 			ctx.ClearValue(nativeFilterKey{})
 			websearchctx.SetRetryRestore(ctx, nil)
+			websearchctx.ResetShadowSuppressed(ctx)
 			p.restoreCacheIsolation(ctx)
 		})
 	}
@@ -1009,7 +1015,8 @@ func (p *Plugin) checkSafeguardClassifierHeaders(eff EffectivePolicy, edge webse
 				"Safeguard classifier cannot target an implicit web search model under restrictive policy.")
 		}
 		for _, alias := range p.bootAliases(prov, mod) {
-			if isImplicitSearchModel(alias, eff.AdditionalImplicit) {
+			if (alias.ModelID != "" && isImplicitSearchModel(alias.ModelID, eff.AdditionalImplicit)) ||
+				(alias.ModelName != "" && isImplicitSearchModel(alias.ModelName, eff.AdditionalImplicit)) {
 				return p.denyShortCircuit(http.StatusForbidden, "policy_websearch_denied",
 					"Safeguard classifier alias cannot target an implicit web search model under restrictive policy.")
 			}
@@ -1047,7 +1054,10 @@ func (p *Plugin) handleSummaryOrSafeguard(
 	if plan.eff.IsRestrictive() || (plan.eff.SearchDenied() && isPerplexityProvider(plan.baseProvider)) {
 		cloned := cloneBifrostRequest(req)
 		if isPerplexityProvider(plan.baseProvider) || plan.rep.hasColonOnline {
-			stripSearchSurfaces(ctx, cloned, plan.baseProvider, plan.model, false, false)
+			if stripSearchSurfaces(ctx, cloned, plan.baseProvider, plan.model, false, false) {
+				return req, p.denyShortCircuit(http.StatusForbidden, "policy_websearch_denied",
+					"Embedded raw web search tool cannot be stripped on summary/safeguard calls."), nil
+			}
 		}
 		clearRawPassthrough(ctx, cloned, true)
 		if plan.eff.IsRestrictive() {
@@ -1158,7 +1168,10 @@ func (p *Plugin) handleDeniedBranch(
 	}
 
 	cloned := cloneBifrostRequest(req)
-	stripSearchSurfaces(ctx, cloned, baseProvider, model, false, true)
+	if stripSearchSurfaces(ctx, cloned, baseProvider, model, false, true) {
+		return req, p.denyShortCircuit(http.StatusForbidden, "policy_websearch_denied",
+			"Embedded raw web search tool cannot be stripped under websearch policy."), nil
+	}
 	clearRawPassthrough(ctx, cloned, true)
 	websearchctx.SuppressShadow(ctx)
 	p.stampCacheIsolation(ctx)
@@ -1218,7 +1231,7 @@ func (p *Plugin) validateAllowedSurfaceConstraints(
 		return p.denyShortCircuit(http.StatusForbidden, "policy_websearch_denied",
 			"Embedded raw web search tool cannot be stripped for gateway execution.")
 	}
-	if useNative && plan.rep.hasUnrewritableRawSearch && needsNativeFilter(ctx, plan.baseProvider, plan.model, plan.eff) {
+	if useNative && plan.rep.hasUnrewritableRawSearch && needsNativeFilter(ctx, plan.baseProvider, plan.model, plan.aliases, plan.eff) {
 		return p.denyShortCircuit(http.StatusForbidden, "policy_websearch_denied",
 			"Embedded raw web search tool cannot be rewritten to enforce websearch policy filters.")
 	}
@@ -1231,7 +1244,7 @@ func (p *Plugin) validateAllowedSurfaceConstraints(
 		return p.denyShortCircuit(http.StatusBadRequest, "policy_websearch_ambiguous_tool_choice",
 			"Ambiguous tool_choice \"web_search\" when both hosted web_search and client function \"web_search\" are declared.")
 	}
-	if ok, reason := validateForcedChoice(ctx, plan.baseProvider, req, plan.model, plan.rep, p.modelCaps(ctx, plan.provider, plan.model), useGateway); !ok {
+	if ok, reason := validateForcedChoice(ctx, plan.baseProvider, req, plan.model, plan.aliases, plan.rep, p.modelCaps(ctx, plan.provider, plan.model), useGateway); !ok {
 		return p.denyShortCircuit(http.StatusBadRequest, "policy_websearch_forced_choice_unsupported", reason)
 	}
 	return nil
@@ -1299,8 +1312,8 @@ func (p *Plugin) chooseNonVPCMode(
 	plan attemptPlan,
 	eligibleGateway bool,
 ) (useNative, useGateway bool, sc *schemas.LLMPluginShortCircuit) {
-	caps := resolveNativeCapabilities(ctx, plan.baseProvider, isResponses, plan.model, plan.rep.hasPreviewWebSearchTool)
-	aliasesOK := aliasesPreserveNative(plan.baseProvider, isResponses, plan.aliases, plan.eff, plan.rep.hasPreviewWebSearchTool, plan.clientOpts.externalWebAccessFalse)
+	caps := resolveNativeCapabilities(ctx, plan.baseProvider, isResponses, plan.model, plan.aliases, plan.rep.hasPreviewWebSearchTool)
+	aliasesOK := aliasesPreserveNative(plan.baseProvider, isResponses, plan.model, plan.aliases, plan.eff, plan.rep.hasPreviewWebSearchTool, plan.clientOpts.externalWebAccessFalse)
 	filtersOK := nativeSupportsEffectiveFilters(caps, plan.eff, plan.clientOpts.externalWebAccessFalse)
 
 	switch plan.eff.Mode {
@@ -1336,9 +1349,24 @@ func (p *Plugin) chooseNativeOnlyMode(nativeOK, filtersOK bool) (bool, bool, *sc
 	return true, false, nil
 }
 
-func aliasesPreserveNative(baseProvider schemas.ModelProvider, isResponses bool, aliases []string, eff EffectivePolicy, hasPreviewTool, externalWebAccessFalse bool) bool {
-	for _, alias := range aliases {
-		caps := resolveNativeCapabilities(nil, baseProvider, isResponses, alias, hasPreviewTool)
+func aliasesPreserveNative(
+	baseProvider schemas.ModelProvider,
+	isResponses bool,
+	model string,
+	aliases []websearchbridge.BootAlias,
+	eff EffectivePolicy,
+	hasPreviewTool, externalWebAccessFalse bool,
+) bool {
+	for _, a := range aliases {
+		wire := baseProvider
+		if (baseProvider == schemas.Azure || baseProvider == schemas.Vertex) && isAnthropicBootAlias(model, a) {
+			wire = schemas.Anthropic
+		}
+		targetModel := aliasEffectiveModel(model, a)
+		if wire == schemas.Perplexity && a.ModelID != "" {
+			targetModel = a.ModelID
+		}
+		caps := resolveNativeCapabilitiesForWire(wire, isResponses, targetModel, hasPreviewTool)
 		if !nativeSupportsEffectiveFilters(caps, eff, externalWebAccessFalse) {
 			return false
 		}
@@ -1346,10 +1374,16 @@ func aliasesPreserveNative(baseProvider schemas.ModelProvider, isResponses bool,
 	return true
 }
 
-func needsNativeFilter(ctx *schemas.BifrostContext, baseProvider schemas.ModelProvider, model string, eff EffectivePolicy) bool {
+func needsNativeFilter(
+	ctx *schemas.BifrostContext,
+	baseProvider schemas.ModelProvider,
+	model string,
+	aliases []websearchbridge.BootAlias,
+	eff EffectivePolicy,
+) bool {
 	return len(eff.AllowedDomains) > 0 || len(eff.BlockedDomains) > 0 ||
 		eff.ExplicitMaxUses != nil ||
-		(effectiveSearchWireProvider(ctx, baseProvider, model) == schemas.Anthropic && !eff.AllowCodeExecSearch)
+		(effectiveSearchWireProvider(ctx, baseProvider, model, aliases) == schemas.Anthropic && !eff.AllowCodeExecSearch)
 }
 
 func resolveToolChainFor(effChain []string, spec SyntheticToolSpec, overrideChain []string) []string {
@@ -1428,11 +1462,15 @@ func (p *Plugin) activateGatewayTools(
 	}
 
 	cloned := cloneBifrostRequest(req)
-	if useGateway {
-		stripSearchSurfaces(ctx, cloned, plan.baseProvider, plan.model, plan.rep.hasNova2History, false)
+	switch {
+	case useGateway:
+		if stripSearchSurfaces(ctx, cloned, plan.baseProvider, plan.model, plan.rep.hasNova2History, false) {
+			return req, p.denyShortCircuit(http.StatusForbidden, "policy_websearch_denied",
+				"Embedded raw web search tool cannot be stripped for gateway execution."), nil
+		}
 		remapSearchToolChoice(cloned, plan.rep.hasClientWebSearchFunc)
-	} else if useNative {
-		_, denyAll, malformed := applyNativeFilters(ctx, cloned, plan.baseProvider, plan.model, plan.eff)
+	case useNative:
+		_, denyAll, malformed := applyNativeFilters(ctx, cloned, plan.baseProvider, plan.model, plan.aliases, plan.eff)
 		if malformed {
 			return req, p.denyShortCircuit(http.StatusBadRequest, "policy_websearch_invalid_request",
 				"Malformed web_search_options payload."), nil
@@ -1442,6 +1480,8 @@ func (p *Plugin) activateGatewayTools(
 				"Intersecting request domain filters with policy produced an empty set."), nil
 		}
 		setNativeDomainFilter(ctx, plan.eff)
+	case isPerplexityProvider(plan.baseProvider) && (plan.eff.IsRestrictive() || plan.eff.SearchDenied()):
+		stampPerplexityDisableSearch(ctx, cloned, plan.baseProvider, plan.model)
 	}
 	clearRawPassthrough(ctx, cloned, true)
 	p.stampCacheIsolation(ctx)
@@ -1565,7 +1605,7 @@ func (p *Plugin) activatePureNative(
 	plan attemptPlan,
 ) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
 	cloned := cloneBifrostRequest(req)
-	modified, denyAll, malformed := applyNativeFilters(ctx, cloned, plan.baseProvider, plan.model, plan.eff)
+	modified, denyAll, malformed := applyNativeFilters(ctx, cloned, plan.baseProvider, plan.model, plan.aliases, plan.eff)
 	if malformed {
 		return req, p.denyShortCircuit(http.StatusBadRequest, "policy_websearch_invalid_request",
 			"Malformed web_search_options payload."), nil
@@ -1627,13 +1667,13 @@ func (p *Plugin) PostLLMHook(
 				StreamControl: &schemas.StreamControl{SkipStream: new(true)},
 			}, nil
 		}
-		if d != nil && settle.HasOutput(resp) {
+		if d != nil && d.active.Load() && settle.HasOutput(resp) {
 			d.committed.Store(true)
 		}
 		return resp, bifrostErr, nil
 	}
 
-	committed := (lc != nil && lc.IsStreamCommitted()) || (d != nil && d.committed.Load())
+	committed := (lc != nil && lc.IsStreamCommitted()) || (d != nil && d.active.Load() && d.committed.Load())
 	if !shouldDeferAttemptCleanup(ctx, committed, resp, bifrostErr) {
 		p.cleanupAttemptContext(ctx)
 	}
@@ -1646,7 +1686,7 @@ func applyPostResponseCitations(
 	d *attemptDecision,
 	isStream, isFinal bool,
 ) *schemas.BifrostResponse {
-	if d != nil {
+	if d != nil && d.active.Load() {
 		resp = applyGatewayCitations(resp, d, isStream, isFinal)
 	}
 	if nf := nativeDomainFilterFromContext(ctx); nf != nil {
@@ -1783,7 +1823,7 @@ func (p *Plugin) verifyNoNativeSearchForGateway(
 	req *schemas.BifrostRequest,
 	baseProvider schemas.ModelProvider,
 	model string,
-	aliases []string,
+	aliases []websearchbridge.BootAlias,
 	rep surfaceReport,
 	nativeMsg, implicitMsg string,
 ) *schemas.LLMPluginShortCircuit {
@@ -1805,7 +1845,7 @@ func (p *Plugin) verifyPostBuiltinPolicy(
 	req *schemas.BifrostRequest,
 	baseProvider schemas.ModelProvider,
 	model string,
-	aliases []string,
+	aliases []websearchbridge.BootAlias,
 	eff EffectivePolicy,
 	rep surfaceReport,
 	sensDenied bool,
@@ -1842,7 +1882,7 @@ func (p *Plugin) verifyActiveGatewayPostBuiltin(
 	req *schemas.BifrostRequest,
 	baseProvider schemas.ModelProvider,
 	model string,
-	aliases []string,
+	aliases []websearchbridge.BootAlias,
 	rep surfaceReport,
 	d *attemptDecision,
 ) (handled bool, sc *schemas.LLMPluginShortCircuit) {
@@ -1852,7 +1892,7 @@ func (p *Plugin) verifyActiveGatewayPostBuiltin(
 	if sc := p.checkGatewayGuards(ctx, req); sc != nil {
 		return true, sc
 	}
-	if d.useNative {
+	if !d.useGateway {
 		return false, nil
 	}
 	if sc := p.verifyNoNativeSearchForGateway(
@@ -1873,7 +1913,7 @@ func (p *Plugin) verifySummaryOrSafeguardPostBuiltin(
 	req *schemas.BifrostRequest,
 	baseProvider schemas.ModelProvider,
 	model string,
-	aliases []string,
+	aliases []websearchbridge.BootAlias,
 	eff EffectivePolicy,
 	rep surfaceReport,
 ) *schemas.LLMPluginShortCircuit {
@@ -1932,7 +1972,7 @@ func (p *Plugin) verifyPostBuiltinNative(
 	req *schemas.BifrostRequest,
 	baseProvider schemas.ModelProvider,
 	model string,
-	aliases []string,
+	aliases []websearchbridge.BootAlias,
 	eff EffectivePolicy,
 	rep surfaceReport,
 ) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit) {
@@ -1946,13 +1986,13 @@ func (p *Plugin) verifyPostBuiltinNative(
 			"Intersecting request domain filters with policy produced an empty set.")
 	}
 	isResponses := req.ResponsesRequest != nil
-	caps := resolveNativeCapabilities(ctx, baseProvider, isResponses, model, rep.hasPreviewWebSearchTool)
+	caps := resolveNativeCapabilities(ctx, baseProvider, isResponses, model, aliases, rep.hasPreviewWebSearchTool)
 	if !nativeSupportsEffectiveFilters(caps, mergedEff, clientOpts.externalWebAccessFalse) ||
-		!aliasesPreserveNative(baseProvider, isResponses, aliases, mergedEff, rep.hasPreviewWebSearchTool, clientOpts.externalWebAccessFalse) {
+		!aliasesPreserveNative(baseProvider, isResponses, model, aliases, mergedEff, rep.hasPreviewWebSearchTool, clientOpts.externalWebAccessFalse) {
 		return req, p.denyShortCircuit(http.StatusForbidden, "policy_websearch_filter_unsupported",
 			"Target provider cannot enforce all configured websearch policy filters natively.")
 	}
-	if !needsNativeFilter(ctx, baseProvider, model, mergedEff) {
+	if !needsNativeFilter(ctx, baseProvider, model, aliases, mergedEff) {
 		if extra := requestExtraParams(req); extra != nil {
 			websearchctx.RebindProtectedExtraParams(ctx, extra)
 		}
@@ -1963,7 +2003,7 @@ func (p *Plugin) verifyPostBuiltinNative(
 			"Embedded raw web search tool cannot be rewritten to enforce websearch policy filters.")
 	}
 	cloned := cloneBifrostRequest(req)
-	modified, empty, malformed := applyNativeFilters(ctx, cloned, baseProvider, model, mergedEff)
+	modified, empty, malformed := applyNativeFilters(ctx, cloned, baseProvider, model, aliases, mergedEff)
 	if malformed {
 		return req, p.denyShortCircuit(http.StatusBadRequest, "policy_websearch_invalid_request",
 			"Malformed web_search_options payload.")

@@ -108,6 +108,8 @@ func TestOpenRouterWebSearchAndClientOptionForwarding(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+		p.now = func() time.Time { return now }
 		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 		_, _ = p.HTTPTransportPreHook(ctx, &schemas.HTTPRequest{Path: "/v1/responses"})
 		_, sc, err := p.PreLLMHook(ctx, &schemas.BifrostRequest{
@@ -127,8 +129,8 @@ func TestOpenRouterWebSearchAndClientOptionForwarding(t *testing.T) {
 								AllowedDomains: []string{"docs.example.com", "other.test"},
 								BlockedDomains: []string{"old.docs.example.com"},
 								TimeRangeFilter: &schemas.Interval{
-									StartTime: time.Now().Add(-36 * time.Hour),
-									EndTime:   time.Now(),
+									StartTime: now.Add(-48 * time.Hour),
+									EndTime:   now,
 								},
 							},
 						},

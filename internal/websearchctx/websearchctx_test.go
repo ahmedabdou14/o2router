@@ -65,6 +65,10 @@ func TestJWTSensitivityAndShadow(t *testing.T) {
 	if !ShadowSuppressed(ctx) {
 		t.Fatal("expected shadow suppressed")
 	}
+	ResetShadowSuppressed(ctx)
+	if ShadowSuppressed(ctx) {
+		t.Fatal("expected shadow unsuppressed after reset")
+	}
 }
 
 func TestProtectedExtraParamsRebindAndRestore(t *testing.T) {

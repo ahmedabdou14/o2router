@@ -42,6 +42,12 @@ const (
 	maxFallbackTrackedConns = 4096
 )
 
+type bootKeyInfo struct {
+	aliases     schemas.KeyAliases
+	models      schemas.WhiteList
+	blacklisted schemas.BlackList
+}
+
 type webSearchRuntime struct {
 	host             websearchbridge.Host
 	bridge           *webSearchBridge
@@ -64,7 +70,7 @@ type webSearchRuntime struct {
 	internedProviderKeys map[*registry.ProviderKey]struct{}
 	internedMCPClients   map[*registry.MCPClient]struct{}
 	bootKeyAliases       map[string]schemas.KeyAliases
-	bootProviderAliases  map[schemas.ModelProvider][]schemas.KeyAliases
+	bootProviderKeys     map[schemas.ModelProvider]map[string]bootKeyInfo
 }
 
 func newWebSearchRuntime(
@@ -96,7 +102,7 @@ func newWebSearchRuntime(
 		internedProviderKeys: make(map[*registry.ProviderKey]struct{}),
 		internedMCPClients:   make(map[*registry.MCPClient]struct{}),
 		bootKeyAliases:       make(map[string]schemas.KeyAliases),
-		bootProviderAliases:  make(map[schemas.ModelProvider][]schemas.KeyAliases),
+		bootProviderKeys:     make(map[schemas.ModelProvider]map[string]bootKeyInfo),
 	}
 	ws.bridge = &webSearchBridge{ws: ws}
 	ws.settleGuard = &webSearchSettleGuardPlugin{ws: ws}
@@ -229,14 +235,33 @@ func (ws *webSearchRuntime) internProviderKey(rec *registry.ProviderKey) **struc
 	if !ws.bootDone.Load() {
 		cloned := cloneKeyAliases(rec.Key.Aliases)
 		ws.bootKeyAliases[k] = cloned
-		if len(cloned) > 0 {
-			ws.bootProviderAliases[rec.Provider] = append(ws.bootProviderAliases[rec.Provider], cloned)
-		}
+		ws.recordProviderKeyLocked(rec.Provider, rec.Key.ID, cloned, rec.Key.Models, rec.Key.BlacklistedModels)
 	} else {
-		rec.Key.Aliases = cloneKeyAliases(ws.bootKeyAliases[k])
+		pinned := cloneKeyAliases(ws.bootKeyAliases[k])
+		rec.Key.Aliases = pinned
+		ws.recordProviderKeyLocked(rec.Provider, rec.Key.ID, pinned, rec.Key.Models, rec.Key.BlacklistedModels)
 	}
 	ws.mu.Unlock()
 	return nil
+}
+
+func (ws *webSearchRuntime) recordProviderKeyLocked(
+	provider schemas.ModelProvider,
+	keyID string,
+	aliases schemas.KeyAliases,
+	models schemas.WhiteList,
+	blacklisted schemas.BlackList,
+) {
+	byKey := ws.bootProviderKeys[provider]
+	if byKey == nil {
+		byKey = make(map[string]bootKeyInfo)
+		ws.bootProviderKeys[provider] = byKey
+	}
+	byKey[keyID] = bootKeyInfo{
+		aliases:     aliases,
+		models:      slices.Clone(models),
+		blacklisted: slices.Clone(blacklisted),
+	}
 }
 
 func (ws *webSearchRuntime) internMCPClient(rec *registry.MCPClient) **struct{} {
@@ -504,38 +529,70 @@ func (b *webSearchBridge) BaseProvider(_ *schemas.BifrostContext, p schemas.Mode
 	return p
 }
 
-func (b *webSearchBridge) BootAliases(p schemas.ModelProvider, model string) []string {
+func (b *webSearchBridge) BootAliases(p schemas.ModelProvider, model string) []websearchbridge.BootAlias {
 	if b == nil || b.ws == nil || p == "" || model == "" {
 		return nil
 	}
-	b.ws.mu.Lock()
-	aliasMaps := slices.Clone(b.ws.bootProviderAliases[p])
-	b.ws.mu.Unlock()
-	if len(aliasMaps) == 0 {
+	keys := b.ws.snapshotProviderKeys(p)
+	if len(keys) == 0 {
 		return nil
 	}
-	seen := make(map[string]struct{})
-	var out []string
-	add := func(s string) {
-		s = strings.TrimSpace(s)
-		if s == "" {
-			return
+	seen := make(map[websearchbridge.BootAlias]struct{})
+	var out []websearchbridge.BootAlias
+	hasUnaliased := false
+	for _, ki := range keys {
+		ac := ki.aliases.ResolveConfig(model)
+		if ac == nil {
+			if ki.canServeModel(model) {
+				hasUnaliased = true
+			}
+			continue
 		}
-		if _, ok := seen[s]; ok {
-			return
-		}
-		seen[s] = struct{}{}
-		out = append(out, s)
-	}
-	for _, m := range aliasMaps {
-		if ac := m.ResolveConfig(model); ac != nil {
-			add(ac.ModelID)
-			if ac.ModelName != nil {
-				add(*ac.ModelName)
+		if ba, ok := bootAliasFromConfig(ac); ok {
+			if _, dup := seen[ba]; !dup {
+				seen[ba] = struct{}{}
+				out = append(out, ba)
 			}
 		}
 	}
+	if len(out) > 0 && hasUnaliased {
+		id := websearchbridge.BootAlias{ModelID: model}
+		if _, dup := seen[id]; !dup {
+			out = append(out, id)
+		}
+	}
 	return out
+}
+
+func (ws *webSearchRuntime) snapshotProviderKeys(p schemas.ModelProvider) []bootKeyInfo {
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	byKey := ws.bootProviderKeys[p]
+	keys := make([]bootKeyInfo, 0, len(byKey))
+	for _, ki := range byKey {
+		keys = append(keys, ki)
+	}
+	return keys
+}
+
+func (ki bootKeyInfo) canServeModel(model string) bool {
+	return (ki.models.IsEmpty() || ki.models.IsAllowed(model)) && !ki.blacklisted.IsBlocked(model)
+}
+
+func bootAliasFromConfig(ac *schemas.AliasConfig) (websearchbridge.BootAlias, bool) {
+	ba := websearchbridge.BootAlias{
+		ModelID: strings.TrimSpace(ac.ModelID),
+	}
+	if ac.ModelName != nil {
+		ba.ModelName = strings.TrimSpace(*ac.ModelName)
+	}
+	if ac.ModelFamily != nil {
+		ba.ModelFamily = *ac.ModelFamily
+	}
+	if ba.ModelID == "" && ba.ModelName == "" && ba.ModelFamily == "" {
+		return websearchbridge.BootAlias{}, false
+	}
+	return ba, true
 }
 
 func (b *webSearchBridge) ModelCaps(ctx *schemas.BifrostContext, p schemas.ModelProvider, model string) websearchbridge.ModelCapabilities {

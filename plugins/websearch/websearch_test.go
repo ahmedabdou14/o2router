@@ -15,6 +15,7 @@ import (
 
 	"github.com/ahmedabdou14/o2router/internal/livepolicy"
 	"github.com/ahmedabdou14/o2router/internal/settle"
+	"github.com/ahmedabdou14/o2router/internal/websearchbridge"
 	"github.com/ahmedabdou14/o2router/internal/websearchctx"
 	"github.com/ahmedabdou14/o2router/plugin"
 )
@@ -40,7 +41,7 @@ func (s stubIdentity) Project() *schemas.EntityRef        { return s.project }
 type stubBridge struct {
 	liveSnap   *livepolicy.Snapshot
 	baseProv   schemas.ModelProvider
-	aliases    []string
+	aliases    []websearchbridge.BootAlias
 	piiOutput  bool
 	sha256Pin  bool
 	codeMode   bool
@@ -57,7 +58,11 @@ func (b *stubBridge) BaseProvider(_ *schemas.BifrostContext, p schemas.ModelProv
 	}
 	return p
 }
-func (b *stubBridge) BootAliases(_ schemas.ModelProvider, _ string) []string { return b.aliases }
+
+func (b *stubBridge) BootAliases(_ schemas.ModelProvider, _ string) []websearchbridge.BootAlias {
+	return b.aliases
+}
+
 func (b *stubBridge) ModelCaps(_ *schemas.BifrostContext, _ schemas.ModelProvider, _ string) ModelCapabilities {
 	return ModelCapabilities{}
 }

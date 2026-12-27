@@ -675,11 +675,20 @@ func tightenSensitivityAndLimits(out *EffectivePolicy, pinned, live EffectivePol
 			out.HighestSensitivityRank = live.HighestSensitivityRank
 		}
 	}
-	if live.ExplicitMaxUses != nil {
-		out.ExplicitMaxUses = minIntPtr(pinned.ExplicitMaxUses, live.ExplicitMaxUses)
-	}
-	if live.GatewayMaxUses > 0 && (out.GatewayMaxUses == 0 || live.GatewayMaxUses < out.GatewayMaxUses) {
+	pinnedHasBudget := pinned.ExplicitMaxUses != nil || pinned.GatewayMaxUses > 0
+	liveHasBudget := live.ExplicitMaxUses != nil || live.GatewayMaxUses > 0
+	switch {
+	case pinnedHasBudget && liveHasBudget:
+		budget := min(pinned.GatewayBudget(), live.GatewayBudget())
+		out.GatewayMaxUses = budget
+		if pinned.ExplicitMaxUses != nil || live.ExplicitMaxUses != nil {
+			out.ExplicitMaxUses = new(budget)
+		} else {
+			out.ExplicitMaxUses = nil
+		}
+	case liveHasBudget:
 		out.GatewayMaxUses = live.GatewayMaxUses
+		out.ExplicitMaxUses = clonePtr(live.ExplicitMaxUses)
 	}
 }
 

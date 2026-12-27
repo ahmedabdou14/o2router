@@ -1017,3 +1017,59 @@ func TestMalformedPathsRejectedAndRealtimeCloseLogged(t *testing.T) {
 		t.Fatalf("expected structured log with closed_connections:1, got %s", logBuf.String())
 	}
 }
+
+func TestBootAliasesIncludesIdentityForMixedUnaliasedKeys(t *testing.T) {
+	t.Parallel()
+
+	ws := newWebSearchRuntime(newFakeWebSearchHost(), nil, nil, nil, slog.New(slog.DiscardHandler))
+	fam := schemas.ModelFamilyAnthropic
+	ws.internProviderKey(&registry.ProviderKey{
+		Provider: schemas.Azure,
+		Key: schemas.Key{
+			ID:     "k-claude",
+			Models: schemas.WhiteList{"my-deploy"},
+			Aliases: schemas.KeyAliases{
+				"my-deploy": {ModelID: "opaque-claude", ModelFamily: &fam},
+			},
+		},
+	})
+	// Key restricted to a different model must not add an unaliased identity for my-deploy.
+	ws.internProviderKey(&registry.ProviderKey{
+		Provider: schemas.Azure,
+		Key: schemas.Key{
+			ID:     "k-other",
+			Models: schemas.WhiteList{"gpt-4o"},
+		},
+	})
+	got := ws.bridge.BootAliases(schemas.Azure, "my-deploy")
+	if len(got) != 1 || got[0].ModelID != "opaque-claude" || got[0].ModelFamily != schemas.ModelFamilyAnthropic {
+		t.Fatalf("single aliased key BootAliases = %+v, want only opaque-claude", got)
+	}
+
+	// Adding an unaliased key that can serve my-deploy must add the unaliased identity target
+	// so websearch intersects Anthropic and OpenAI capabilities across both keys.
+	ws.bootDone.Store(true)
+	ws.internProviderKey(&registry.ProviderKey{
+		Provider: schemas.Azure,
+		Key: schemas.Key{
+			ID:     "k-openai",
+			Models: schemas.WhiteList{"my-deploy"},
+		},
+	})
+	gotMixed := ws.bridge.BootAliases(schemas.Azure, "my-deploy")
+	if len(gotMixed) != 2 {
+		t.Fatalf("mixed aliased+unaliased BootAliases = %+v, want 2 targets", gotMixed)
+	}
+	hasClaude, hasIdentity := false, false
+	for _, a := range gotMixed {
+		if a.ModelID == "opaque-claude" && a.ModelFamily == schemas.ModelFamilyAnthropic {
+			hasClaude = true
+		}
+		if a.ModelID == "my-deploy" && a.ModelFamily == "" {
+			hasIdentity = true
+		}
+	}
+	if !hasClaude || !hasIdentity {
+		t.Fatalf("expected both opaque-claude and unaliased my-deploy, got %+v", gotMixed)
+	}
+}

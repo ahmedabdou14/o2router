@@ -12,6 +12,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 
 	"github.com/ahmedabdou14/o2router/internal/settle"
+	"github.com/ahmedabdou14/o2router/internal/websearchctx"
 )
 
 const (
@@ -43,6 +44,7 @@ func (p *webSearchSettleGuardPlugin) PreRequestHook(ctx *schemas.BifrostContext,
 		return nil
 	}
 	clearReusedStreamContextKeys(ctx)
+	websearchctx.ResetShadowSuppressed(ctx)
 	settle.ResetRequestLifecycle(ctx, p.ws.providerRequiresKey)
 	return nil
 }
@@ -58,6 +60,7 @@ func clearReusedStreamContextKeys(ctx *schemas.BifrostContext) {
 	ctx.ClearValue(schemas.BifrostContextKeyStructuredOutputToolName)
 	ctx.ClearValue(schemas.BifrostContextKeyStructuredOutputGrammarRetry)
 	ctx.ClearValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback)
+	ctx.ClearValue(schemas.BifrostContextKeyInjectedToolsExecuted)
 }
 
 func (p *webSearchSettleGuardPlugin) PreLLMHook(

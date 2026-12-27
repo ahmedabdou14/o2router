@@ -132,6 +132,28 @@ func (o *clientSearchOptions) extractResponsesEmbeddedTools(input []schemas.Resp
 				return err
 			}
 		}
+		if msg.Content != nil {
+			if err := o.extractContentBlockTools(msg.Content.ContentBlocks, nowFn); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (o *clientSearchOptions) extractContentBlockTools(blocks []schemas.ResponsesMessageContentBlock, nowFn func() time.Time) error {
+	for i := range blocks {
+		b := &blocks[i]
+		if b.ToolChange != nil && b.ToolChange.Definition != nil {
+			if err := o.extractResponsesTools([]schemas.ResponsesTool{*b.ToolChange.Definition}, nowFn); err != nil {
+				return err
+			}
+		}
+		if b.ResponsesOutputMessageContentCompaction != nil && len(b.ToolChanges) > 0 {
+			if err := o.extractContentBlockTools(b.ToolChanges, nowFn); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

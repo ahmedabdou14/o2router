@@ -291,6 +291,13 @@ func SuppressShadow(ctx Setter) {
 	}
 }
 
+// ResetShadowSuppressed clears shadow suppression on ctx at a new request or attempt boundary.
+func ResetShadowSuppressed(ctx Setter) {
+	if ctx != nil {
+		ctx.SetValue(shadowSuppressedKey{}, false)
+	}
+}
+
 // ShadowSuppressed reports whether routing shadow dispatch is suppressed for ctx.
 func ShadowSuppressed(ctx context.Context) bool {
 	if ctx == nil {

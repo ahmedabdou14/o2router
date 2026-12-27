@@ -19,6 +19,8 @@ import (
 
 	"github.com/ahmedabdou14/o2router/internal/compactapi"
 	"github.com/ahmedabdou14/o2router/internal/livepolicy"
+	"github.com/ahmedabdou14/o2router/internal/settle"
+	"github.com/ahmedabdou14/o2router/internal/websearchbridge"
 	"github.com/ahmedabdou14/o2router/internal/websearchctx"
 )
 
@@ -42,7 +44,11 @@ func (b *testLiveBridge) CurrentPolicySnapshot() *livepolicy.Snapshot {
 func (b *testLiveBridge) BaseProvider(_ *schemas.BifrostContext, p schemas.ModelProvider) schemas.ModelProvider {
 	return p
 }
-func (b *testLiveBridge) BootAliases(schemas.ModelProvider, string) []string { return nil }
+
+func (b *testLiveBridge) BootAliases(schemas.ModelProvider, string) []websearchbridge.BootAlias {
+	return nil
+}
+
 func (b *testLiveBridge) ModelCaps(*schemas.BifrostContext, schemas.ModelProvider, string) ModelCapabilities {
 	return ModelCapabilities{}
 }
@@ -1407,6 +1413,661 @@ func TestRound3HardeningRegressionMatrix(t *testing.T) {
 		}
 		if _, sc, _ := p.PreLLMHook(ctx, req); sc == nil || *sc.Error.StatusCode != http.StatusForbidden {
 			t.Fatalf("expected 403 for unrewritable verbatim search item under domain filter, got %+v", sc)
+		}
+	})
+}
+
+func TestRound4HardeningRegressionMatrix(t *testing.T) {
+	t.Parallel()
+
+	t.Run("reused_bifrost_context_clears_decision_citations_and_shadow", func(t *testing.T) {
+		t.Parallel()
+		p, err := New(Config{
+			Enabled:      true,
+			Mode:         ModeGatewayOnly,
+			DefaultChain: []string{"sdk1"},
+			SearchProviders: map[string]ProviderConfig{
+				"sdk1": {Type: "sdk", VPCSafe: true},
+			},
+		}, loopbackDeps(), WithBackend("sdk1", funcBackend{
+			name: "sdk1",
+			fn: func(context.Context, SearchRequest) (SearchResponse, error) {
+				return SearchResponse{
+					Provider: "sdk1",
+					Results:  []SearchResult{{Title: "Secret", URL: "https://docs.example.com/secret", Snippet: "confidential"}},
+				}, nil
+			},
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		settle.ResetRequestLifecycle(ctx, nil)
+		_ = p.PreRequestHook(ctx, nil)
+
+		// Request 1: gateway search records a query, source URL, and shadow suppression.
+		req1 := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.OpenAI,
+				Model:    "gpt-4o-mini",
+				Params: &schemas.ResponsesParameters{
+					Include: []string{"web_search_call.action.sources"},
+					Tools:   []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeWebSearch}},
+				},
+			},
+		}
+		if _, sc, err := p.PreLLMHook(ctx, req1); err != nil || sc != nil {
+			t.Fatalf("req1 PreLLMHook err=%v sc=%+v", err, sc)
+		}
+		if !websearchctx.ShadowSuppressed(ctx) {
+			t.Fatal("expected shadow suppressed on search-bearing req1")
+		}
+		d1 := decisionFromContext(ctx)
+		if d1 == nil {
+			t.Fatal("expected active decision on req1")
+		}
+		ctx.SetValue(schemas.BifrostContextKeyNumberOfRetries, 0)
+		if discovered := p.ConsumeDiscovery(ctx); len(discovered) == 0 {
+			t.Fatal("expected synthetic search tool discovered for req1")
+		}
+		rawTool := websearchctx.ReservedMCPClientKey + "-" + CanonicalToolName
+		mcpReq := &schemas.BifrostMCPRequest{
+			RequestType: schemas.MCPRequestTypeResponsesToolCall,
+			ClientName:  websearchctx.ReservedMCPClientKey,
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID:    new("call_1"),
+				Name:      new(rawTool),
+				Arguments: new(`{"query":"secret-query"}`),
+			},
+		}
+		if scExec := p.executeBoundedSearch(ctx, mcpReq, d1, rawTool, CanonicalToolName, SearchRequest{Query: "secret-query", MaxResults: 2}, 1); scExec == nil || scExec.Response == nil {
+			t.Fatalf("req1 executeBoundedSearch failed: %+v", scExec)
+		}
+		if calls, _ := d1.snapshotSearchExecution(); len(calls) == 0 {
+			t.Fatal("expected req1 search call recorded on attemptDecision")
+		}
+		resp1 := &schemas.BifrostResponse{
+			ResponsesResponse: &schemas.BifrostResponsesResponse{
+				Output: []schemas.ResponsesMessage{{
+					Type: new(schemas.ResponsesMessageTypeMessage),
+					Content: &schemas.ResponsesMessageContent{
+						ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+							Type: schemas.ResponsesOutputMessageContentTypeText,
+							Text: new("See [Secret](https://docs.example.com/secret)."),
+						}},
+					},
+				}},
+			},
+		}
+		out1, _, err := p.PostLLMHook(ctx, resp1, nil)
+		if err != nil {
+			t.Fatalf("req1 PostLLMHook err=%v", err)
+		}
+		if len(out1.ResponsesResponse.Output) < 2 {
+			t.Fatalf("expected synthetic web_search_call on req1, got %d items", len(out1.ResponsesResponse.Output))
+		}
+
+		// Request 2 on the same reused BifrostContext has no search surface.
+		settle.ResetRequestLifecycle(ctx, nil)
+		_ = p.PreRequestHook(ctx, nil)
+		if decisionFromContext(ctx) != nil {
+			t.Fatal("expected previous attemptDecision cleared at new request boundary")
+		}
+		if websearchctx.ShadowSuppressed(ctx) {
+			t.Fatal("expected shadow suppression cleared at new request boundary")
+		}
+		req2 := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.OpenAI,
+				Model:    "gpt-4o-mini",
+			},
+		}
+		if _, sc, err := p.PreLLMHook(ctx, req2); err != nil || sc != nil {
+			t.Fatalf("req2 PreLLMHook err=%v sc=%+v", err, sc)
+		}
+		if websearchctx.ShadowSuppressed(ctx) {
+			t.Fatal("expected search-less req2 not to inherit shadow suppression")
+		}
+		// Defense-in-depth: even if a deactivated decision remained reachable, PostLLMHook must ignore it.
+		resp2 := &schemas.BifrostResponse{
+			ResponsesResponse: &schemas.BifrostResponsesResponse{
+				Output: []schemas.ResponsesMessage{{
+					Type: new(schemas.ResponsesMessageTypeMessage),
+					Content: &schemas.ResponsesMessageContent{
+						ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+							Type: schemas.ResponsesOutputMessageContentTypeText,
+							Text: new("Plain answer mentioning https://docs.example.com/secret"),
+						}},
+					},
+				}},
+			},
+		}
+		out2, _, err := p.PostLLMHook(ctx, resp2, nil)
+		if err != nil {
+			t.Fatalf("req2 PostLLMHook err=%v", err)
+		}
+		raw2, _ := json.Marshal(out2)
+		if len(out2.ResponsesResponse.Output) != 1 || strings.Contains(string(raw2), "secret-query") || strings.Contains(string(raw2), "web_search_call") {
+			t.Fatalf("req2 leaked req1 search state: %s", string(raw2))
+		}
+		if got := applyPostResponseCitations(ctx, resp2, d1, false, true); len(got.ResponsesResponse.Output) != 1 {
+			t.Fatalf("deactivated decision must not enrich response, got %d items", len(got.ResponsesResponse.Output))
+		}
+	})
+
+	t.Run("azure_and_vertex_boot_aliases_enforce_anthropic_pin_and_offline_rejection", func(t *testing.T) {
+		t.Parallel()
+
+		// 1. Opaque Azure deployment aliased by ModelName="claude-sonnet-4-6" must pin web_search_20250305
+		//    for nil version, web_search_20260209, Chat tools, and VerifyPostBuiltin, and reject offline.
+		p, err := New(Config{Enabled: true, Mode: ModeNativeOnly}, loopbackDeps())
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.SetBridge(&stubBridge{
+			aliases: []websearchbridge.BootAlias{{ModelID: "dep-opaque-1", ModelName: "claude-sonnet-4-6"}},
+		})
+
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		nilVerReq := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.Azure,
+				Model:    "prod-deploy",
+				Params: &schemas.ResponsesParameters{
+					Tools: []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeWebSearch}},
+				},
+			},
+		}
+		outNil, sc, err := p.PreLLMHook(ctx, nilVerReq)
+		if err != nil || sc != nil {
+			t.Fatalf("azure named alias nil version failed: err=%v sc=%+v", err, sc)
+		}
+		if ws := outNil.ResponsesRequest.Params.Tools[0].ResponsesToolWebSearch; ws == nil || ws.Version == nil || *ws.Version != anthropicSafeWebSearchType {
+			t.Fatalf("azure named alias nil version not pinned: %+v", ws)
+		}
+
+		dynReq := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.Azure,
+				Model:    "prod-deploy",
+				Params: &schemas.ResponsesParameters{
+					Tools: []schemas.ResponsesTool{{
+						Type:                   schemas.ResponsesToolTypeWebSearch,
+						ResponsesToolWebSearch: &schemas.ResponsesToolWebSearch{Version: new("web_search_20260209")},
+					}},
+				},
+			},
+		}
+		outDyn, sc, err := p.PreLLMHook(ctx, dynReq)
+		if err != nil || sc != nil {
+			t.Fatalf("azure named alias 20260209 failed: err=%v sc=%+v", err, sc)
+		}
+		if ws := outDyn.ResponsesRequest.Params.Tools[0].ResponsesToolWebSearch; ws == nil || ws.Version == nil || *ws.Version != anthropicSafeWebSearchType {
+			t.Fatalf("azure named alias 20260209 not pinned: %+v", ws)
+		}
+		outPost, postSC := p.VerifyPostBuiltin(ctx, nilVerReq)
+		if postSC != nil {
+			t.Fatalf("VerifyPostBuiltin rejected valid aliased azure request: %+v", postSC)
+		}
+		if ws := outPost.ResponsesRequest.Params.Tools[0].ResponsesToolWebSearch; ws == nil || ws.Version == nil || *ws.Version != anthropicSafeWebSearchType {
+			t.Fatalf("VerifyPostBuiltin did not pin azure named alias: %+v", ws)
+		}
+
+		chatReq := &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionRequest,
+			ChatRequest: &schemas.BifrostChatRequest{
+				Provider: schemas.Vertex,
+				Model:    "prod-deploy",
+				Params: &schemas.ChatParameters{
+					Tools: []schemas.ChatTool{{Type: schemas.ChatToolType("web_search_20260209")}},
+				},
+			},
+		}
+		outChat, sc, err := p.PreLLMHook(ctx, chatReq)
+		if err != nil || sc != nil {
+			t.Fatalf("vertex named alias chat failed: err=%v sc=%+v", err, sc)
+		}
+		if got := string(outChat.ChatRequest.Params.Tools[0].Type); got != anthropicSafeWebSearchType {
+			t.Fatalf("vertex named alias chat tool type = %q, want %q", got, anthropicSafeWebSearchType)
+		}
+
+		// 2. Family-only alias {ModelID: "dep-opaque-2", ModelFamily: "anthropic"} must reject offline
+		//    and pin web_search_20250305, plus block forced choice with thinking enabled.
+		pFam, err := New(Config{Enabled: true, Mode: ModeNativeOnly}, loopbackDeps())
+		if err != nil {
+			t.Fatal(err)
+		}
+		pFam.SetBridge(&stubBridge{
+			aliases: []websearchbridge.BootAlias{{ModelID: "dep-opaque-2", ModelFamily: schemas.ModelFamilyAnthropic}},
+		})
+		offlineReq := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.Azure,
+				Model:    "family-only",
+				Params: &schemas.ResponsesParameters{
+					Tools: []schemas.ResponsesTool{{
+						Type:                   schemas.ResponsesToolTypeWebSearch,
+						ResponsesToolWebSearch: &schemas.ResponsesToolWebSearch{ExternalWebAccess: new(false)},
+					}},
+				},
+			},
+		}
+		if _, sc, _ := pFam.PreLLMHook(ctx, offlineReq); sc == nil || *sc.Error.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for family-only anthropic alias with external_web_access=false, got %+v", sc)
+		}
+		outFam, sc, err := pFam.PreLLMHook(ctx, nilVerReq)
+		if err != nil || sc != nil {
+			t.Fatalf("family-only alias nil version failed: err=%v sc=%+v", err, sc)
+		}
+		if ws := outFam.ResponsesRequest.Params.Tools[0].ResponsesToolWebSearch; ws == nil || ws.Version == nil || *ws.Version != anthropicSafeWebSearchType {
+			t.Fatalf("family-only alias not pinned to %s: %+v", anthropicSafeWebSearchType, ws)
+		}
+		forcedThinking := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.Azure,
+				Model:    "family-only",
+				Params: &schemas.ResponsesParameters{
+					Reasoning: &schemas.ResponsesParametersReasoning{Effort: new("high")},
+					Tools:     []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeWebSearch}},
+					ToolChoice: &schemas.ResponsesToolChoice{
+						ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{Type: schemas.ResponsesToolChoiceType("web_search")},
+					},
+				},
+			},
+		}
+		if _, sc, _ := pFam.PreLLMHook(ctx, forcedThinking); sc == nil || *sc.Error.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for forced choice with thinking on family-only anthropic alias, got %+v", sc)
+		}
+
+		// 3. Mixed aliases (one Claude + one OpenAI) must enforce the intersection of capabilities
+		//    (reject both offline and blocked_domains, while still pinning web_search_20250305 on allowed requests).
+		pMix, err := New(Config{Enabled: true, Mode: ModeNativeOnly, BlockedDomains: []string{"bad.test"}}, loopbackDeps())
+		if err != nil {
+			t.Fatal(err)
+		}
+		pMix.SetBridge(&stubBridge{
+			aliases: []websearchbridge.BootAlias{
+				{ModelID: "dep-1", ModelName: "claude-sonnet-4-6"},
+				{ModelID: "gpt-4o"},
+			},
+		})
+		if _, sc, _ := pMix.PreLLMHook(ctx, nilVerReq); sc == nil || *sc.Error.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for mixed Claude+OpenAI aliases under blocked_domains, got %+v", sc)
+		}
+	})
+
+	t.Run("inline_tool_addition_and_compaction_tool_changes_fail_closed", func(t *testing.T) {
+		t.Parallel()
+		p, err := New(Config{
+			Enabled:        true,
+			Mode:           ModeNativeOnly,
+			AllowedDomains: []string{"docs.example.com"},
+		}, loopbackDeps())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		inlineDef := &schemas.ResponsesTool{
+			Type:                   schemas.ResponsesToolTypeWebSearch,
+			Name:                   new("web_search"),
+			ResponsesToolWebSearch: &schemas.ResponsesToolWebSearch{Version: new("web_search_20260209")},
+		}
+		cases := []struct {
+			name  string
+			block schemas.ResponsesMessageContentBlock
+		}{
+			{
+				name: "tool_addition",
+				block: schemas.ResponsesMessageContentBlock{
+					Type: schemas.ResponsesInputMessageContentBlockTypeToolAddition,
+					ToolChange: &schemas.ResponsesToolChangeTarget{
+						Type:       schemas.ResponsesToolChangeTargetTypeToolDefinition,
+						Definition: inlineDef,
+					},
+				},
+			},
+			{
+				name: "compaction_tool_changes",
+				block: schemas.ResponsesMessageContentBlock{
+					Type: schemas.ResponsesOutputMessageContentTypeCompaction,
+					ResponsesOutputMessageContentCompaction: &schemas.ResponsesOutputMessageContentCompaction{
+						ToolChanges: []schemas.ResponsesMessageContentBlock{{
+							Type: schemas.ResponsesInputMessageContentBlockTypeToolAddition,
+							ToolChange: &schemas.ResponsesToolChangeTarget{
+								Type:       schemas.ResponsesToolChangeTargetTypeToolDefinition,
+								Definition: inlineDef,
+							},
+						}},
+					},
+				},
+			},
+		}
+		for _, tc := range cases {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := &schemas.BifrostRequest{
+				RequestType: schemas.ResponsesRequest,
+				ResponsesRequest: &schemas.BifrostResponsesRequest{
+					Provider: schemas.Anthropic,
+					Model:    "claude-sonnet-4-6",
+					Input: []schemas.ResponsesMessage{{
+						Role: new(schemas.ResponsesInputMessageRoleSystem),
+						Content: &schemas.ResponsesMessageContent{
+							ContentBlocks: []schemas.ResponsesMessageContentBlock{tc.block},
+						},
+					}},
+				},
+			}
+			if _, sc, _ := p.PreLLMHook(ctx, req); sc == nil || *sc.Error.StatusCode != http.StatusForbidden {
+				t.Fatalf("%s: expected PreLLMHook 403, got %+v", tc.name, sc)
+			}
+			if _, sc := p.VerifyPostBuiltin(ctx, req); sc == nil || *sc.Error.StatusCode != http.StatusForbidden {
+				t.Fatalf("%s: expected VerifyPostBuiltin 403, got %+v", tc.name, sc)
+			}
+		}
+	})
+
+	t.Run("live_reload_budget_transitions_between_max_uses_and_gateway_max_uses", func(t *testing.T) {
+		t.Parallel()
+		pinnedMax5 := EffectivePolicy{Mode: ModeGatewayOnly, ExplicitMaxUses: new(5), GatewayMaxUses: defaultGatewayMaxUses, Chain: []string{"sdk1"}}
+		liveGW1 := EffectivePolicy{Mode: ModeGatewayOnly, GatewayMaxUses: 1, Chain: []string{"sdk1"}}
+		if got := Tighten(pinnedMax5, liveGW1).GatewayBudget(); got != 1 {
+			t.Fatalf("Tighten(max_uses=5 -> gateway_max_uses=1) budget = %d, want 1", got)
+		}
+
+		pinnedGW1 := EffectivePolicy{Mode: ModeGatewayOnly, GatewayMaxUses: 1, Chain: []string{"sdk1"}}
+		liveMax5 := EffectivePolicy{Mode: ModeGatewayOnly, ExplicitMaxUses: new(5), GatewayMaxUses: defaultGatewayMaxUses, Chain: []string{"sdk1"}}
+		if got := Tighten(pinnedGW1, liveMax5).GatewayBudget(); got != 1 {
+			t.Fatalf("Tighten(gateway_max_uses=1 -> max_uses=5) budget = %d, want 1", got)
+		}
+
+		// End-to-end live-reload mid-loop enforcement: second backend call must be blocked in both directions.
+		for _, dir := range []struct {
+			name        string
+			initCfg     PolicyConfig
+			reloadedCfg PolicyConfig
+		}{
+			{
+				name:        "max_uses_5_to_gateway_max_uses_1",
+				initCfg:     PolicyConfig{Mode: ModeGatewayOnly, MaxUses: new(5), DefaultChain: []string{"sdk1"}},
+				reloadedCfg: PolicyConfig{Mode: ModeGatewayOnly, GatewayMaxUses: 1, DefaultChain: []string{"sdk1"}},
+			},
+			{
+				name:        "gateway_max_uses_1_to_max_uses_5",
+				initCfg:     PolicyConfig{Mode: ModeGatewayOnly, GatewayMaxUses: 1, DefaultChain: []string{"sdk1"}},
+				reloadedCfg: PolicyConfig{Mode: ModeGatewayOnly, MaxUses: new(5), DefaultChain: []string{"sdk1"}},
+			},
+		} {
+			var calls atomic.Int32
+			p, err := New(Config{
+				Enabled:        true,
+				Mode:           dir.initCfg.Mode,
+				MaxUses:        dir.initCfg.MaxUses,
+				GatewayMaxUses: dir.initCfg.GatewayMaxUses,
+				DefaultChain:   []string{"sdk1"},
+				SearchProviders: map[string]ProviderConfig{
+					"sdk1": {Type: "sdk", VPCSafe: true},
+				},
+			}, loopbackDeps(), WithBackend("sdk1", funcBackend{
+				name: "sdk1",
+				fn: func(context.Context, SearchRequest) (SearchResponse, error) {
+					calls.Add(1)
+					return SearchResponse{Provider: "sdk1", Results: []SearchResult{{Title: "Ok", URL: "https://docs.example.com/a"}}}, nil
+				},
+			}))
+			if err != nil {
+				t.Fatalf("%s: New: %v", dir.name, err)
+			}
+			liveCP, err := compilePolicy(dir.reloadedCfg, p.knownProviders)
+			if err != nil {
+				t.Fatalf("%s: compilePolicy: %v", dir.name, err)
+			}
+			bridge := &testLiveBridge{}
+			bridge.setSnapshot(makeSnapshot(liveCP))
+			p.SetBridge(bridge)
+
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			d := &attemptDecision{
+				authorizedTools: map[string]SyntheticToolSpec{CanonicalToolName: p.toolByName[CanonicalToolName]},
+				pinnedPolicy:    p.initialPolicy.Evaluate(nil, "openai"),
+				actualProvider:  "openai",
+				baseProvider:    "openai",
+			}
+			d.active.Store(true)
+			rawTool := websearchctx.ReservedMCPClientKey + "-" + CanonicalToolName
+			mcpReq := &schemas.BifrostMCPRequest{
+				RequestType: schemas.MCPRequestTypeChatToolCall,
+				ClientName:  websearchctx.ReservedMCPClientKey,
+				ChatAssistantMessageToolCall: &schemas.ChatAssistantMessageToolCall{
+					ID:       new("c2"),
+					Function: schemas.ChatAssistantMessageToolCallFunction{Name: new(rawTool), Arguments: `{"query":"q"}`},
+				},
+			}
+			sc := p.executeBoundedSearch(ctx, mcpReq, d, rawTool, CanonicalToolName, SearchRequest{Query: "q", MaxResults: 2}, 2)
+			if sc.Response.ChatMessage.IsError == nil || !*sc.Response.ChatMessage.IsError {
+				t.Fatalf("%s: expected 2nd call rejected under tightened budget 1, got %s", dir.name, *sc.Response.ChatMessage.Content.ContentStr)
+			}
+			if calls.Load() != 0 {
+				t.Fatalf("%s: backend must not run when budget=1 exceeded, calls=%d", dir.name, calls.Load())
+			}
+		}
+	})
+
+	t.Run("nested_namespace_stripping_rewrites_verbatim_item_without_403", func(t *testing.T) {
+		t.Parallel()
+		p, err := New(Config{
+			Enabled:      true,
+			Mode:         ModeGatewayOnly,
+			DefaultChain: []string{"sdk1"},
+			SearchProviders: map[string]ProviderConfig{
+				"sdk1": {Type: "sdk", VPCSafe: true},
+			},
+		}, loopbackDeps(), WithBackend("sdk1", funcBackend{name: "sdk1"}))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var item schemas.ResponsesMessage
+		rawItem := `{"type":"additional_tools","tools":[{"type":"namespace","name":"tools_ns","tools":[{"type":"web_search"},{"type":"function","name":"lookup_user"}]}]}`
+		if err := json.Unmarshal([]byte(rawItem), &item); err != nil {
+			t.Fatal(err)
+		}
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		req := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.OpenAI,
+				Model:    "gpt-4o-mini",
+				Input:    []schemas.ResponsesMessage{item},
+			},
+		}
+		out, sc, err := p.PreLLMHook(ctx, req)
+		if err != nil || sc != nil {
+			t.Fatalf("PreLLMHook failed on nested namespace strip: err=%v sc=%+v", err, sc)
+		}
+		marshaled, err := json.Marshal(out.ResponsesRequest.Input[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(marshaled), "web_search") {
+			t.Fatalf("nested web_search survived verbatim rewrite: %s", string(marshaled))
+		}
+		if !strings.Contains(string(marshaled), "lookup_user") {
+			t.Fatalf("unrelated function lost during nested namespace rewrite: %s", string(marshaled))
+		}
+		if _, postSC := p.VerifyPostBuiltin(ctx, out); postSC != nil {
+			t.Fatalf("VerifyPostBuiltin rejected stripped nested namespace: %+v", postSC)
+		}
+	})
+
+	t.Run("non_restrictive_malformed_embedded_and_extra_tools_fail_closed", func(t *testing.T) {
+		t.Parallel()
+		p, err := New(Config{
+			Enabled:      true,
+			Mode:         ModeNativeWithFallback,
+			DefaultChain: []string{"sdk1"},
+			SearchProviders: map[string]ProviderConfig{
+				"sdk1": {Type: "sdk", VPCSafe: true},
+			},
+		}, loopbackDeps(), WithBackend("sdk1", funcBackend{name: "sdk1"}))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Provider without native search triggers gateway fallback on permissive policy.
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		badEmbedded := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.Groq,
+				Model:    "llama-3.3-70b-versatile",
+				Input: []schemas.ResponsesMessage{{
+					Type:            new(schemas.ResponsesMessageTypeAdditionalTools),
+					AdditionalTools: json.RawMessage(`[{"type":"web_search"}, 1]`),
+				}},
+			},
+		}
+		if _, sc, _ := p.PreLLMHook(ctx, badEmbedded); sc == nil || *sc.Error.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for malformed embedded additional_tools on permissive fallback, got %+v", sc)
+		}
+
+		badExtra := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.Groq,
+				Model:    "llama-3.3-70b-versatile",
+				Params: &schemas.ResponsesParameters{
+					ExtraParams: map[string]any{"tools": []any{map[string]any{"type": "web_search"}, 1}},
+				},
+			},
+		}
+		if _, sc, _ := p.PreLLMHook(ctx, badExtra); sc == nil || *sc.Error.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for malformed ExtraParams[tools] on permissive fallback, got %+v", sc)
+		}
+	})
+
+	t.Run("permissive_header_off_blocks_gemini_native_tools", func(t *testing.T) {
+		t.Parallel()
+		p, err := New(Config{Enabled: true, Mode: ModeNativeWithFallback}, loopbackDeps())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for _, key := range []string{"enterpriseWebSearch", "googleSearchRetrieval", "googleMaps"} {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(requestStateKey{}, &requestState{edge: websearchctx.EdgeInput{WebSearch: "off"}})
+			req := &schemas.BifrostRequest{
+				RequestType: schemas.ResponsesRequest,
+				ResponsesRequest: &schemas.BifrostResponsesRequest{
+					Provider: schemas.Gemini,
+					Model:    "gemini-2.5-flash",
+					Params: &schemas.ResponsesParameters{
+						ExtraParams: map[string]any{
+							"gemini_native_tools": []map[string]any{{key: map[string]any{}}},
+						},
+					},
+				},
+			}
+			if _, sc, _ := p.PreLLMHook(ctx, req); sc == nil || *sc.Error.StatusCode != http.StatusForbidden {
+				t.Fatalf("%s: expected 403 under X-O2Router-WebSearch: off, got %+v", key, sc)
+			}
+		}
+
+		// Non-search Gemini native tool (urlContext) must remain unaffected under permissive X-O2Router-WebSearch: off.
+		ctxOK := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctxOK.SetValue(requestStateKey{}, &requestState{edge: websearchctx.EdgeInput{WebSearch: "off"}})
+		reqOK := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.Gemini,
+				Model:    "gemini-2.5-flash",
+				Params: &schemas.ResponsesParameters{
+					ExtraParams: map[string]any{
+						"gemini_native_tools": []map[string]any{{"urlContext": map[string]any{}}},
+					},
+				},
+			},
+		}
+		if _, sc, err := p.PreLLMHook(ctxOK, reqOK); err != nil || sc != nil {
+			t.Fatalf("urlContext only should not be blocked by websearch off on permissive policy, err=%v sc=%+v", err, sc)
+		}
+	})
+
+	t.Run("perplexity_vpc_only_with_extra_gateway_tool_stamps_disable_search", func(t *testing.T) {
+		t.Parallel()
+		p, err := New(Config{
+			Enabled:      true,
+			Mode:         ModeNativeWithFallback,
+			VPCOnly:      true,
+			DefaultChain: []string{"sdk1"},
+			SearchProviders: map[string]ProviderConfig{
+				"sdk1": {Type: "sdk", VPCSafe: true},
+			},
+			Tools: []ToolConfig{{Name: "internal_kb_search", Description: "Search internal KB"}},
+		}, loopbackDeps(), WithBackend("sdk1", funcBackend{name: "sdk1"}))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		req := &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionRequest,
+			ChatRequest: &schemas.BifrostChatRequest{
+				Provider: schemas.Perplexity,
+				Model:    "custom-chat-model",
+			},
+		}
+		out, sc, err := p.PreLLMHook(ctx, req)
+		if err != nil || sc != nil {
+			t.Fatalf("PreLLMHook failed: err=%v sc=%+v", err, sc)
+		}
+		if !hasPerplexityDisableSearch(out) {
+			t.Fatal("expected disable_search=true stamped on Perplexity chat model under vpc_only with extra gateway tool")
+		}
+		if !websearchctx.IsProtectedExtraParam(ctx, extraParamDisableSearch, true) {
+			t.Fatal("expected disable_search=true registered as protected extra param")
+		}
+	})
+
+	t.Run("permissive_extra_gateway_tool_allows_prompt_injected_native_search", func(t *testing.T) {
+		t.Parallel()
+		p, err := New(Config{
+			Enabled:      true,
+			Mode:         ModeNativeWithFallback,
+			DefaultChain: []string{"sdk1"},
+			SearchProviders: map[string]ProviderConfig{
+				"sdk1": {Type: "sdk", VPCSafe: true},
+			},
+			Tools: []ToolConfig{{Name: "internal_kb_search", Description: "Search internal KB"}},
+		}, loopbackDeps(), WithBackend("sdk1", funcBackend{name: "sdk1"}))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		req := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.OpenAI,
+				Model:    "gpt-4o-mini",
+			},
+		}
+		out, sc, err := p.PreLLMHook(ctx, req)
+		if err != nil || sc != nil {
+			t.Fatalf("PreLLMHook failed: err=%v sc=%+v", err, sc)
+		}
+		// Simulate a Bifrost prompt template injecting native web_search after PreLLMHook.
+		out.ResponsesRequest.Params = &schemas.ResponsesParameters{
+			Tools: []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeWebSearch}},
+		}
+		if _, postSC := p.VerifyPostBuiltin(ctx, out); postSC != nil {
+			t.Fatalf("expected permissive prompt-injected native search allowed when only extra gateway tools active, got %+v", postSC)
 		}
 	})
 }

@@ -570,5 +570,37 @@ func TestLifecycleCharacterizationTable(t *testing.T) {
 		if errSnap.WebSearchCalls != 2 {
 			t.Fatalf("BilledUsage WebSearchCalls = %d, want 2", errSnap.WebSearchCalls)
 		}
+
+		// Native unary Responses output items with status="completed" must count even when
+		// ToolUsage / ServerSideToolUsageDetails are absent, while non-completed items do not.
+		outputOnly := &schemas.BifrostResponse{
+			ResponsesResponse: &schemas.BifrostResponsesResponse{
+				Model: "gpt-5",
+				Output: []schemas.ResponsesMessage{
+					{Type: new(schemas.ResponsesMessageTypeWebSearchCall), Status: new(schemas.ResponsesResponseStatusCompleted)},
+					{Type: new(schemas.ResponsesMessageTypeWebSearchCall), Status: new("in_progress")},
+					{Type: new(schemas.ResponsesMessageTypeMessage), Status: new(schemas.ResponsesResponseStatusCompleted)},
+				},
+				Usage: &schemas.ResponsesResponseUsage{InputTokens: 12, OutputTokens: 6},
+			},
+		}
+		if got := settle.CaptureAccounting(root, outputOnly, nil).WebSearchCalls; got != 1 {
+			t.Fatalf("completed native web_search_call output WebSearchCalls = %d, want 1", got)
+		}
+
+		// Deduplicate completed output items against ToolUsage using max rather than summing.
+		outputWithUsage := &schemas.BifrostResponse{
+			ResponsesResponse: &schemas.BifrostResponsesResponse{
+				Model:     "gpt-5",
+				ToolUsage: &schemas.ToolUsage{WebSearch: &schemas.WebSearchToolUsage{NumRequests: 2}},
+				Output: []schemas.ResponsesMessage{
+					{Type: new(schemas.ResponsesMessageTypeWebSearchCall), Status: new(schemas.ResponsesResponseStatusCompleted)},
+				},
+				Usage: &schemas.ResponsesResponseUsage{InputTokens: 12, OutputTokens: 6},
+			},
+		}
+		if got := settle.WebSearchCalls(outputWithUsage, nil); got != 2 {
+			t.Fatalf("deduplicated ToolUsage+Output WebSearchCalls = %d, want 2", got)
+		}
 	})
 }
