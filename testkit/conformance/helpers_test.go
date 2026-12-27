@@ -31,16 +31,52 @@ import (
 type captureSink struct {
 	mu     sync.Mutex
 	events []usage.Event
+	notify chan struct{}
+}
+
+func (s *captureSink) ensureNotifyLocked() {
+	if s.notify == nil {
+		s.notify = make(chan struct{}, 1)
+	}
 }
 
 func (s *captureSink) Send(_ context.Context, events []usage.Event) (map[string]string, error) {
 	s.mu.Lock()
 	s.events = append(s.events, events...)
+	s.ensureNotifyLocked()
+	select {
+	case s.notify <- struct{}{}:
+	default:
+	}
 	s.mu.Unlock()
 	return nil, nil
 }
 
 func (s *captureSink) Close() error { return nil }
+
+func (s *captureSink) waitEvent(ctx context.Context) ([]usage.Event, bool) {
+	s.mu.Lock()
+	s.ensureNotifyLocked()
+	if len(s.events) > 0 {
+		out := append([]usage.Event(nil), s.events...)
+		s.mu.Unlock()
+		return out, true
+	}
+	ch := s.notify
+	s.mu.Unlock()
+
+	for {
+		select {
+		case <-ch:
+			if events := s.snapshot(); len(events) > 0 {
+				return events, true
+			}
+		case <-ctx.Done():
+			events := s.snapshot()
+			return events, len(events) > 0
+		}
+	}
+}
 
 func (s *captureSink) snapshot() []usage.Event {
 	s.mu.Lock()

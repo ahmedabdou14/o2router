@@ -248,6 +248,11 @@ func (p *Plugin) openOutput(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 	return nil
 }
 
+// OutputEnforces reports whether output PII enforcement (redact or block) is active.
+func (p *Plugin) OutputEnforces() bool {
+	return p != nil && p.output != nil && p.output.enforces()
+}
+
 // guardOutput inspects one response or stream chunk, restores the caller's
 // placeholders and attests the result. Bifrost turns a panic in PostLLMHook into
 // a pass-through of the untouched response, so the recovery here is what keeps

@@ -214,23 +214,28 @@ type providerRelayRuntime struct {
 }
 
 func (g *Gateway) bootstrapWithRelay(ctx context.Context) error {
-	if g.opts.providerRelayCfg == nil || !g.opts.providerRelayCfg.Enabled {
-		return g.bootstrapServer(ctx)
+	if g.opts.providerRelayCfg != nil && g.opts.providerRelayCfg.Enabled {
+		rt, err := newProviderRelayRuntimeOnly(*g.opts.providerRelayCfg, g.opts.egressOpts, g.log)
+		if err != nil {
+			return err
+		}
+		g.providerRelay = rt
 	}
-	rt, live, err := newProviderRelayRuntime(*g.opts.providerRelayCfg, g.opts.egressOpts, g.log)
-	if err != nil {
-		return err
+	if g.providerRelay != nil || g.webSearch != nil {
+		live, err := buildLiveStore(g.providerRelay, g.webSearch)
+		if err != nil {
+			return err
+		}
+		lib.SetLiveStore(live)
+		defer lib.SetLiveStore(nil)
 	}
-	g.providerRelay = rt
-	lib.SetLiveStore(live)
-	defer lib.SetLiveStore(nil)
 	return g.bootstrapServer(ctx)
 }
 
-func newProviderRelayRuntime(cfg ProviderRelayConfig, eg egress.Options, log *slog.Logger) (*providerRelayRuntime, *livestore.Store, error) {
+func newProviderRelayRuntimeOnly(cfg ProviderRelayConfig, eg egress.Options, log *slog.Logger) (*providerRelayRuntime, error) {
 	relay, err := providerrelay.New(toRelayConfig(cfg, eg, log))
 	if err != nil {
-		return nil, nil, fmt.Errorf("o2router: provider_relay: %w", err)
+		return nil, fmt.Errorf("o2router: provider_relay: %w", err)
 	}
 	rt := &providerRelayRuntime{
 		cfg:               cfg,
@@ -245,21 +250,17 @@ func newProviderRelayRuntime(cfg ProviderRelayConfig, eg egress.Options, log *sl
 		wifProviders:      make(map[string]bool),
 	}
 	rt.plugin = &providerRelayPlugin{relay: relay, rt: rt}
-	// Intercept freshly constructed provider and global-proxy records in
-	// livestore before they are published across file-only loads, database
-	// loads, and dynamic admin refreshes without mutating ConfigStore rows.
-	live, err := livestore.New(
-		livestore.KindOptions[registry.Provider](
-			livestore.KindProvider,
-			livestore.Interns[registry.Provider, struct{}](nil, rt.rewriteProvider),
-		),
-		livestore.KindOptions[configstoreTables.GlobalProxyConfig](
-			livestore.KindProxySettings,
-			livestore.Interns[configstoreTables.GlobalProxyConfig, struct{}](nil, rt.internProxySettings),
-		),
-	)
+	return rt, nil
+}
+
+func newProviderRelayRuntime(cfg ProviderRelayConfig, eg egress.Options, log *slog.Logger) (*providerRelayRuntime, *livestore.Store, error) {
+	rt, err := newProviderRelayRuntimeOnly(cfg, eg, log)
 	if err != nil {
-		_ = relay.Close()
+		return nil, nil, err
+	}
+	live, err := buildLiveStore(rt, nil)
+	if err != nil {
+		_ = rt.close()
 		return nil, nil, fmt.Errorf("o2router: provider_relay livestore: %w", err)
 	}
 	return rt, live, nil

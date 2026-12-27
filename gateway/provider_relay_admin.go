@@ -33,7 +33,10 @@ type providerAdminRouteSpec struct {
 	kind    providerAdminRouteKind
 }
 
-const providersAdminPath = "/api/providers"
+const (
+	providersAdminPath       = "/api/providers"
+	invalidRequestPayloadMsg = "Invalid request payload"
+)
 
 var providerAdminRoutes = []providerAdminRouteSpec{
 	{method: fasthttp.MethodPost, pattern: providersAdminPath, lookup: providersAdminPath, kind: providerRouteCreate},
@@ -54,29 +57,11 @@ var providerAdminRoutes = []providerAdminRouteSpec{
 // inside auditLog.wrap and clusterSync.wrap, and covers BifrostMCP (/v1/mcp)
 // calls dispatched through s.Server.Handler.
 func (g *Gateway) wrapProviderRelayAdminRoutes() error {
-	if g == nil || g.providerRelay == nil || g.srv == nil || g.srv.Router == nil {
+	if g == nil || (g.providerRelay == nil && g.webSearch == nil) || g.srv == nil || g.srv.Router == nil {
 		return nil
 	}
 
-	var authOnce sync.Once
-	var authWrap func(fasthttp.RequestHandler) fasthttp.RequestHandler
-	rejectWithAuth := func(ctx *fasthttp.RequestCtx, status int, msg string) {
-		reject := func(c *fasthttp.RequestCtx) {
-			handlers.SendError(c, status, msg)
-		}
-		if g.srv.AuthMiddleware != nil {
-			authOnce.Do(func() {
-				setup := g.srv.AuthMiddleware.SetupLockMiddleware()
-				api := g.srv.AuthMiddleware.APIMiddleware()
-				authWrap = func(h fasthttp.RequestHandler) fasthttp.RequestHandler {
-					return setup(api(h))
-				}
-			})
-			authWrap(reject)(ctx)
-			return
-		}
-		reject(ctx)
-	}
+	rejectWithAuth := g.makeAdminRejectWithAuth()
 
 	// Serialize provider mutations from pre-read through post-response/audit
 	// sanitization so an overlapping DELETE or concurrent PUT cannot remove or
@@ -111,7 +96,7 @@ func (g *Gateway) wrapProviderAdminRoute(
 	rejectWithAuth func(*fasthttp.RequestCtx, int, string),
 ) fasthttp.RequestHandler {
 	return func(ctx *fasthttp.RequestCtx) {
-		if (kind == providerRouteCreate || kind == providerRouteUpdate) && g.guardProviderAdminWrite(ctx, rejectWithAuth) {
+		if (kind == providerRouteCreate || kind == providerRouteUpdate) && g.guardProviderAdminWrite(ctx, kind, rejectWithAuth) {
 			return
 		}
 
@@ -122,11 +107,7 @@ func (g *Gateway) wrapProviderAdminRoute(
 		var deleteBefore *configstore.ProviderConfig
 		if kind == providerRouteDelete {
 			deleteProvider = providerFromRouteCtx(ctx)
-			// Snapshot from the in-memory original map before auth so an
-			// unauthenticated DELETE never queries ConfigStore, while a
-			// committed DELETE still gets the pre-rewrite config before
-			// RemoveProvider clears it.
-			deleteBefore = g.providerRelay.originalConfig(deleteProvider)
+			deleteBefore = g.snapshotProviderBeforeDelete(deleteProvider)
 		}
 
 		orig(ctx)
@@ -138,20 +119,51 @@ func (g *Gateway) wrapProviderAdminRoute(
 	}
 }
 
+func (g *Gateway) snapshotProviderBeforeDelete(name string) *configstore.ProviderConfig {
+	if name == "" {
+		return nil
+	}
+	if g.providerRelay != nil {
+		if orig := g.providerRelay.originalConfig(name); orig != nil {
+			if g.webSearch != nil {
+				orig.InjectedTools, _ = g.webSearch.stripSyntheticInjectedTools(orig.InjectedTools)
+			}
+			return orig
+		}
+	}
+	if g.webSearch != nil && g.srv != nil && g.srv.Config != nil && g.srv.Config.LiveStore != nil {
+		if stored, ok := g.srv.Config.LiveStore.Collections.Providers.Get(name); ok {
+			redacted := stored.Config.Redacted()
+			redacted.InjectedTools, _ = g.webSearch.stripSyntheticInjectedTools(redacted.InjectedTools)
+			return redacted
+		}
+	}
+	return nil
+}
+
 func (g *Gateway) guardProviderAdminWrite(
 	ctx *fasthttp.RequestCtx,
+	kind providerAdminRouteKind,
 	rejectWithAuth func(*fasthttp.RequestCtx, int, string),
 ) bool {
 	if g.hasNoConfigStore() {
 		return false
 	}
 	if encoded(&ctx.Request.Header) || ctx.Request.IsBodyStream() {
-		rejectWithAuth(ctx, fasthttp.StatusUnsupportedMediaType, "compressed or streamed request bodies are not accepted on provider write endpoints while provider_relay is enabled")
+		rejectWithAuth(ctx, fasthttp.StatusUnsupportedMediaType, "compressed or streamed request bodies are not accepted on provider write endpoints")
 		return true
 	}
-	if reason := findForbiddenRelayWrite(ctx.PostBody(), g.providerRelay.relay); reason != "" {
-		rejectWithAuth(ctx, fasthttp.StatusBadRequest, reason)
-		return true
+	if g.providerRelay != nil {
+		if reason := findForbiddenRelayWrite(ctx.PostBody(), g.providerRelay.relay); reason != "" {
+			rejectWithAuth(ctx, fasthttp.StatusBadRequest, reason)
+			return true
+		}
+	}
+	if g.webSearch != nil {
+		if status, reason := g.webSearch.findForbiddenProviderWrite(ctx.PostBody(), kind == providerRouteCreate); reason != "" {
+			rejectWithAuth(ctx, status, reason)
+			return true
+		}
 	}
 	return false
 }
@@ -195,16 +207,20 @@ func (g *Gateway) cleanProviderConfig(ctx context.Context, name string) *configs
 	if g == nil || name == "" {
 		return nil
 	}
+	var clean *configstore.ProviderConfig
 	if !g.hasNoConfigStore() {
 		stored, err := g.srv.Config.ConfigStore.GetProviderConfig(ctx, schemas.ModelProvider(name))
 		if err == nil && stored != nil {
-			return stored.Redacted()
+			clean = stored.Redacted()
 		}
 	}
-	if g.providerRelay != nil {
-		return g.providerRelay.originalConfig(name)
+	if clean == nil && g.providerRelay != nil {
+		clean = g.providerRelay.originalConfig(name)
 	}
-	return nil
+	if clean != nil && g.webSearch != nil {
+		clean.InjectedTools, _ = g.webSearch.stripSyntheticInjectedTools(clean.InjectedTools)
+	}
+	return clean
 }
 
 func (g *Gateway) sanitizeSingleProviderResponse(ctx *fasthttp.RequestCtx) (string, *configstore.ProviderConfig) {
@@ -241,13 +257,16 @@ func (g *Gateway) sanitizeProviderDoc(
 		return "", nil, false
 	}
 	clean := g.cleanProviderConfig(ctx, name)
-	if clean == nil {
-		return name, nil, false
+	changed := false
+	if g.providerRelay != nil && clean != nil {
+		if err := applyCleanFieldsToProviderDoc(doc, clean); err == nil {
+			changed = true
+		}
 	}
-	if err := applyCleanFieldsToProviderDoc(doc, clean); err != nil {
-		return name, clean, false
+	if g.webSearch != nil && g.webSearch.stripSyntheticToolsFromDoc(doc) {
+		changed = true
 	}
-	return name, clean, true
+	return name, clean, changed
 }
 
 func applyCleanFieldsToProviderDoc(doc map[string]json.RawMessage, clean *configstore.ProviderConfig) error {
@@ -319,11 +338,11 @@ func findForbiddenRelayWrite(body []byte, relay *providerrelay.Relay) string {
 	// that sonic accepts while gjson rejects) so malformed JSON cannot slip
 	// relay URLs or reserved headers past the write guard.
 	if len(body) == 0 || !gjson.ValidBytes(body) {
-		return "Invalid request payload"
+		return invalidRequestPayloadMsg
 	}
 	root := gjson.ParseBytes(body)
 	if !root.IsObject() {
-		return "Invalid request payload"
+		return invalidRequestPayloadMsg
 	}
 	var reason string
 	root.ForEach(func(k, v gjson.Result) bool {
