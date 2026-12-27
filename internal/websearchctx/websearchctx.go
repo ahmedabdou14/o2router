@@ -61,11 +61,8 @@ type (
 	jwtSensitivityKey   struct{}
 	shadowSuppressedKey struct{}
 	trackerKey          struct{}
-	retryRestoreKey     struct{}
 	protectedExtraKey   struct{}
 )
-
-type retryRestore struct{ fn func() }
 
 type protectedExtraState struct {
 	mu     sync.Mutex
@@ -167,20 +164,16 @@ func IsProtectedExtraParam(ctx context.Context, key string, val any) bool {
 	return ok && protectedValuesEqual(val, want)
 }
 
-// SetRetryRestore registers a callback invoked before each same-attempt provider
-// retry or continuation conversion. Pass nil to clear both callback and state.
-func SetRetryRestore(ctx Setter, fn func()) {
-	if ctx == nil {
-		return
-	}
-	ctx.SetValue(retryRestoreKey{}, retryRestore{fn: fn})
-	if fn == nil {
+// ClearProtectedExtraParams removes all gateway-protected ExtraParams state
+// stored on ctx.
+func ClearProtectedExtraParams(ctx Setter) {
+	if ctx != nil {
 		ctx.SetValue(protectedExtraKey{}, (*protectedExtraState)(nil))
 	}
 }
 
 // RestoreForRetry re-applies all gateway-protected ExtraParams into the active
-// bound map and invokes any registered retry-restore callback.
+// bound map.
 func RestoreForRetry(ctx context.Context) {
 	if ctx == nil {
 		return
@@ -194,38 +187,27 @@ func RestoreForRetry(ctx context.Context) {
 		}
 		st.mu.Unlock()
 	}
-	if r, ok := ctx.Value(retryRestoreKey{}).(retryRestore); ok && r.fn != nil {
-		r.fn()
-	}
 }
 
 // ExecutionTracker counts gateway-managed web search calls in the current attempt.
 type ExecutionTracker struct {
-	count    atomic.Int32
+	executed atomic.Bool
 	unbilled atomic.Int32
 }
 
 // MarkExecuted increments the attempt's gateway web search call count.
 func (t *ExecutionTracker) MarkExecuted() {
 	if t != nil {
-		t.count.Add(1)
+		t.executed.Store(true)
 		t.unbilled.Add(1)
 	}
 }
 
 // Executed reports whether at least one gateway web search executed.
-func (t *ExecutionTracker) Executed() bool { return t != nil && t.count.Load() > 0 }
-
-// Count returns how many gateway web search calls executed on this tracker.
-func (t *ExecutionTracker) Count() int {
-	if t == nil {
-		return 0
-	}
-	return int(t.count.Load())
-}
+func (t *ExecutionTracker) Executed() bool { return t != nil && t.executed.Load() }
 
 // ClaimUnbilled returns and resets the number of gateway web search calls
-// executed since the last claim without clearing Executed or Count.
+// executed since the last claim without clearing Executed.
 func (t *ExecutionTracker) ClaimUnbilled() int {
 	if t == nil {
 		return 0
@@ -253,9 +235,6 @@ func Tracker(ctx context.Context) *ExecutionTracker {
 
 // Executed reports whether ctx recorded a gateway search execution.
 func Executed(ctx context.Context) bool { return Tracker(ctx).Executed() }
-
-// Count returns how many gateway web search calls ran on ctx.
-func Count(ctx context.Context) int { return Tracker(ctx).Count() }
 
 // ClaimUnbilled returns and resets unbilled gateway web search calls on ctx.
 func ClaimUnbilled(ctx context.Context) int { return Tracker(ctx).ClaimUnbilled() }

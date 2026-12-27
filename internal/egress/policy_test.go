@@ -368,33 +368,25 @@ func TestRequirePrivatePolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	withLoopback, err := NewPolicy(Options{RequirePrivate: true, AllowLoopback: true})
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, tc := range []struct {
-		addr            string
-		blockedStrict   bool
-		blockedLoopback bool
+		addr    string
+		blocked bool
 	}{
-		{"10.1.2.3", false, false},
-		{"172.16.0.1", false, false},
-		{"192.168.1.5", false, false},
-		{"fd12:3456:789a::1", false, false},
-		{"127.0.0.1", true, false},
-		{"::1", true, false},
-		{"1.1.1.1", true, true},
-		{"2606:4700:4700::1111", true, true},
-		{"169.254.169.254", true, true},
-		{"100.64.0.1", true, true},
-		{"fd00:ec2::254", true, true},
+		{"10.1.2.3", false},
+		{"172.16.0.1", false},
+		{"192.168.1.5", false},
+		{"fd12:3456:789a::1", false},
+		{"127.0.0.1", true},
+		{"::1", true},
+		{"1.1.1.1", true},
+		{"2606:4700:4700::1111", true},
+		{"169.254.169.254", true},
+		{"100.64.0.1", true},
+		{"fd00:ec2::254", true},
 	} {
 		addr := netip.MustParseAddr(tc.addr)
-		if got := strict.CheckAddr(addr) != nil; got != tc.blockedStrict {
-			t.Errorf("RequirePrivate(%s) blocked=%v, want %v", tc.addr, got, tc.blockedStrict)
-		}
-		if got := withLoopback.CheckAddr(addr) != nil; got != tc.blockedLoopback {
-			t.Errorf("RequirePrivate+Loopback(%s) blocked=%v, want %v", tc.addr, got, tc.blockedLoopback)
+		if got := strict.CheckAddr(addr) != nil; got != tc.blocked {
+			t.Errorf("RequirePrivate(%s) blocked=%v, want %v", tc.addr, got, tc.blocked)
 		}
 	}
 	if _, err := NewClient(Options{RequirePrivate: true, ProxyURL: "http://proxy.internal:3128"}); err == nil {

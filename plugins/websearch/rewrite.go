@@ -27,7 +27,15 @@ const (
 
 func deepCopyInto[T any](src T) T {
 	var dst T
-	_ = deepcopy.Copy(&dst, src)
+	if err := deepcopy.Copy(&dst, src); err != nil {
+		b, merr := json.Marshal(src)
+		if merr != nil {
+			panic(fmt.Errorf("websearch: deep copy %T: %w", src, err))
+		}
+		if uerr := json.Unmarshal(b, &dst); uerr != nil {
+			panic(fmt.Errorf("websearch: deep copy %T: %w", src, uerr))
+		}
+	}
 	return dst
 }
 
@@ -554,20 +562,11 @@ func applyChatWebSearchOptionsFilters(ws *schemas.ChatWebSearchOptions, eff Effe
 	if ws.Filters == nil {
 		ws.Filters = &schemas.ChatWebSearchOptionsFilters{}
 	}
-	var res nativeFilterResult
-	if len(eff.AllowedDomains) > 0 {
-		var empty bool
-		ws.Filters.AllowedDomains, empty = intersectDomainLists(normalizeDomainList(ws.Filters.AllowedDomains), false, eff.AllowedDomains)
-		if empty {
-			return nativeFilterResult{denyAll: true}
-		}
-		res.modified = true
+	modified, empty := applySearchDomainsInPlace(&ws.Filters.AllowedDomains, &ws.Filters.BlockedDomains, eff)
+	if empty {
+		return nativeFilterResult{denyAll: true}
 	}
-	if len(eff.BlockedDomains) > 0 {
-		ws.Filters.BlockedDomains = unionDomainLists(ws.Filters.BlockedDomains, eff.BlockedDomains)
-		res.modified = true
-	}
-	return res
+	return nativeFilterResult{modified: modified}
 }
 
 func clampMaxUses(cur **int, limit *int) bool {
@@ -635,14 +634,14 @@ func applySearchDomainsInPlace(allowed, blocked *[]string, eff EffectivePolicy) 
 		if empty {
 			return false, true
 		}
-		*allowed, *blocked = next, slices.Clone(eff.BlockedDomains)
-		return true, false
+		*allowed = next
+		modified = true
 	}
 	if len(eff.BlockedDomains) > 0 {
 		*blocked = unionDomainLists(*blocked, eff.BlockedDomains)
-		return true, false
+		modified = true
 	}
-	return false, false
+	return modified, false
 }
 
 func applyResponsesNativeFilters(rr *schemas.BifrostResponsesRequest, spec nativeFilterSpec) nativeFilterResult {

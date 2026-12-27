@@ -719,6 +719,9 @@
                   "email_claim": {
                     "type": "string"
                   },
+                  "sensitivity_claim": {
+                    "type": "string"
+                  },
                   "admit_users_without_vk": {
                     "type": "boolean"
                   },
