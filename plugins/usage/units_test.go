@@ -198,4 +198,61 @@ func TestWebSearchCallsMetering(t *testing.T) {
 			t.Fatalf("WebSearchCalls = %d, want 0 for open_page", ev.WebSearchCalls)
 		}
 	})
+
+	t.Run("post_search_failure_settles_without_transport_backstop", func(t *testing.T) {
+		t.Parallel()
+		p, sink := newCapturePlugin(t)
+		ctx := requestCtx(t.Context())
+		req := chatReq("primary", schemas.Fallback{Provider: schemas.OpenAI, Model: "backup"})
+		_, _, _ = p.PreLLMHook(ctx, req)
+		websearchctx.ResetTracker(ctx).MarkExecuted()
+		_, _, _ = p.PostLLMHook(ctx, nil, &schemas.BifrostError{
+			Error:      &schemas.ErrorField{Message: "upstream failure after search"},
+			StatusCode: new(502),
+		})
+		if p.Status()["open_requests"] != 0 {
+			t.Fatalf("post-search failure left request open: %+v", p.Status())
+		}
+		// A second request admits immediately without relying on transport cleanup.
+		ctx2 := requestCtx(t.Context())
+		_, _, _ = p.PreLLMHook(ctx2, chatReq("second"))
+		_, _, _ = p.PostLLMHook(ctx2, &schemas.BifrostResponse{
+			ChatResponse: &schemas.BifrostChatResponse{Usage: &schemas.BifrostLLMUsage{PromptTokens: 2, CompletionTokens: 1}},
+		}, nil)
+		if err := p.Cleanup(); err != nil {
+			t.Fatal(err)
+		}
+		events := sink.snapshot()
+		if len(events) != 2 || events[0].Outcome != usage.OutcomeFailed || events[0].WebSearchCalls != 1 || events[1].Outcome != usage.OutcomeSuccess {
+			t.Fatalf("events = %+v, want [failed(ws=1), success]", events)
+		}
+	})
+
+	t.Run("billed_error_explicit_zero_overrides_inferred_stream_search", func(t *testing.T) {
+		t.Parallel()
+		p, sink := newCapturePlugin(t)
+		reqCtx, cancel := context.WithCancel(t.Context())
+		ctx := requestCtx(reqCtx)
+		_, _, _ = p.PreLLMHook(ctx, &schemas.BifrostRequest{RequestType: schemas.ResponsesStreamRequest})
+		_, _, _ = p.PostLLMHook(ctx, &schemas.BifrostResponse{
+			ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+				Type:        schemas.ResponsesStreamResponseTypeWebSearchCallCompleted,
+				ItemID:      new("ws_err"),
+				OutputIndex: new(0),
+			},
+		}, nil)
+		cancel()
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+		errResp := &schemas.BifrostError{
+			Error: &schemas.ErrorField{Type: new(schemas.RequestCancelled)},
+		}
+		errResp.ExtraFields.BilledUsage = &schemas.BifrostLLMUsage{
+			ToolUsage: &schemas.ToolUsage{WebSearch: &schemas.WebSearchToolUsage{NumRequests: 0}},
+		}
+		_, _, _ = p.PostLLMHook(ctx, nil, errResp)
+		ev := onlyEvent(t, p, sink)
+		if ev.Outcome != usage.OutcomePartial || ev.WebSearchCalls != 0 {
+			t.Fatalf("outcome=%q web_search_calls=%d, want partial, 0", ev.Outcome, ev.WebSearchCalls)
+		}
+	})
 }
