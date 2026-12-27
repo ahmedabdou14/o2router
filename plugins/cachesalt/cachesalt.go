@@ -23,6 +23,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 
 	"github.com/ahmedabdou14/o2router/internal/identity"
+	"github.com/ahmedabdou14/o2router/internal/websearchctx"
 	"github.com/ahmedabdou14/o2router/plugin"
 )
 
@@ -282,7 +283,7 @@ func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 	}
 
 	priorSalt := priorStampedSalt(ctx)
-	disallowed := p.findDisallowedExtraParams(extra, priorSalt)
+	disallowed := p.findDisallowedExtraParams(ctx, extra, priorSalt)
 	if len(disallowed) > 0 && p.onDisallowed == onDisallowedReject {
 		p.extraParamsRejected.Add(1)
 		if p.metrics.refusals != nil {
@@ -310,6 +311,7 @@ func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 	if salt != "" {
 		p.stampSalt(ctx, extra, salt)
 	}
+	websearchctx.RebindProtectedExtraParams(ctx, extra)
 
 	disableRawBodyPassthrough(ctx)
 	return req, nil, nil
@@ -369,7 +371,7 @@ func (p *Plugin) matchesProvider(provider schemas.ModelProvider) bool {
 	return ok
 }
 
-func (p *Plugin) findDisallowedExtraParams(extra map[string]any, priorSalt string) []string {
+func (p *Plugin) findDisallowedExtraParams(ctx *schemas.BifrostContext, extra map[string]any, priorSalt string) []string {
 	if len(extra) == 0 || (len(p.blockedExtra) == 0 && len(p.allowedExtra) == 0) {
 		return nil
 	}
@@ -380,6 +382,11 @@ func (p *Plugin) findDisallowedExtraParams(extra map[string]any, priorSalt strin
 			if sv, ok := v.(string); ok && sv == priorSalt {
 				continue
 			}
+		}
+		// Preserve gateway-enforced websearch controls (e.g. Perplexity disable_search
+		// or search_domain_filter) stamped with exact verified values for this attempt.
+		if websearchctx.IsProtectedExtraParam(ctx, k, v) {
+			continue
 		}
 		if _, blocked := p.blockedExtra[strings.ToLower(k)]; blocked {
 			disallowed = append(disallowed, k)

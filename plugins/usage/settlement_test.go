@@ -376,3 +376,63 @@ func TestUsagePlugin_ConcurrentPostHookAndEndRequestsDoubleSettle(t *testing.T) 
 		})
 	}
 }
+
+func TestUsagePlugin_InterruptedStreamPreservesNativeWebSearchCalls(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		cancelFirst bool
+		errType     string
+		wantOutcome string
+	}{
+		{name: "cancelled_partial_stream", cancelFirst: true, errType: schemas.RequestCancelled, wantOutcome: usage.OutcomePartial},
+		{name: "failed_stream_after_search", cancelFirst: false, errType: "", wantOutcome: usage.OutcomeFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p, sink := newCapturePlugin(t)
+			root, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			bc := requestCtx(root)
+			_, _ = p.HTTPTransportPreHook(bc, &schemas.HTTPRequest{Headers: map[string]string{"x-bf-vk": "vk-ws-stream"}})
+			req := &schemas.BifrostRequest{
+				RequestType: schemas.ResponsesStreamRequest,
+				ResponsesRequest: &schemas.BifrostResponsesRequest{
+					Provider: schemas.OpenAI,
+					Model:    "gpt-4o-mini",
+				},
+			}
+			_, _, _ = p.PreLLMHook(bc, req)
+
+			// Chunks 1-2: two native web_search_call.completed events before any text or final usage.
+			for range 2 {
+				_, _, _ = p.PostLLMHook(bc, &schemas.BifrostResponse{
+					ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+						Type: schemas.ResponsesStreamResponseTypeWebSearchCallCompleted,
+					},
+				}, nil)
+			}
+			// Chunk 2: partial text output commits the stream.
+			_, _, _ = p.PostLLMHook(bc, &schemas.BifrostResponse{
+				ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+					Type:  schemas.ResponsesStreamResponseTypeOutputTextDelta,
+					Delta: new("partial answer"),
+				},
+			}, nil)
+
+			if tc.cancelFirst {
+				cancel()
+			}
+			bc.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+			_, _, _ = p.PostLLMHook(bc, nil, billedErr(tc.errType, 12, 4))
+
+			ev := onlyEvent(t, p, sink)
+			if ev.Outcome != tc.wantOutcome {
+				t.Fatalf("outcome = %q, want %q (ev=%+v)", ev.Outcome, tc.wantOutcome, ev)
+			}
+			if ev.WebSearchCalls != 2 {
+				t.Fatalf("WebSearchCalls = %d, want 2 (ev=%+v)", ev.WebSearchCalls, ev)
+			}
+		})
+	}
+}

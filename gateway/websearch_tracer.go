@@ -14,6 +14,7 @@ import (
 	"github.com/maximhq/bifrost/framework/tracing"
 
 	"github.com/ahmedabdou14/o2router/internal/settle"
+	"github.com/ahmedabdou14/o2router/internal/websearchctx"
 )
 
 const syntheticTraceIDPrefix = "o2ws-notrace-"
@@ -181,6 +182,12 @@ func (t *settleTracer) StartSpan(ctx context.Context, name string, kind schemas.
 }
 
 func (t *settleTracer) StartSpanID(ctx context.Context, name string, kind schemas.SpanKind) (string, schemas.SpanHandle) {
+	if kind == schemas.SpanKindInternal && name == "convertor" {
+		// Bifrost opens a synchronous "convertor" span right before every request
+		// converter call (Turn 1, Turn 2+ injected-tool continuations, retries, and
+		// streaming turns), restoring ExtraParams keys that converters delete in place.
+		websearchctx.RestoreForRetry(ctx)
+	}
 	lc := settle.LifecycleFromContext(ctx)
 	observePendingTurn(ctx, lc)
 

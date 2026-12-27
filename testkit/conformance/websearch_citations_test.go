@@ -20,6 +20,7 @@ import (
 	"github.com/ahmedabdou14/o2router/gateway"
 	"github.com/ahmedabdou14/o2router/internal/websearchctx"
 	"github.com/ahmedabdou14/o2router/plugin"
+	"github.com/ahmedabdou14/o2router/plugins/cachesalt"
 	"github.com/ahmedabdou14/o2router/plugins/pii"
 	"github.com/ahmedabdou14/o2router/plugins/usage"
 	"github.com/ahmedabdou14/o2router/plugins/websearch"
@@ -28,12 +29,10 @@ import (
 
 func waitForUsageEvent(t *testing.T, u *usage.Plugin, sink *captureSink) usage.Event {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if events := sink.snapshot(); len(events) > 0 {
-			return events[len(events)-1]
-		}
-		time.Sleep(15 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if events, ok := sink.waitEvent(ctx); ok {
+		return events[len(events)-1]
 	}
 	_ = u.Cleanup()
 	if events := sink.snapshot(); len(events) > 0 {
@@ -710,6 +709,7 @@ func startMultiProviderWebSearchStack(
 	wsCfg websearch.Config,
 	wsOpts []websearch.Option,
 	piiCfg *pii.Config,
+	extraGatewayOpts ...gateway.Option,
 ) *gateway.Gateway {
 	t.Helper()
 	srv := httptest.NewServer(upstream)
@@ -745,6 +745,7 @@ func startMultiProviderWebSearchStack(
 		status.Register(websearch.SectionName, func() any { return wsPlugin.Status() })
 		gwOpts = append(gwOpts, gateway.WithPlugin(wsPlugin, schemas.PluginPlacementPreBuiltin, -190))
 	}
+	gwOpts = append(gwOpts, extraGatewayOpts...)
 	gw, err := gateway.New(gwOpts...)
 	if err != nil {
 		t.Fatalf("gateway.New: %v", err)
@@ -1258,9 +1259,10 @@ func TestResponsesStreamPIIRedactAndRestoreCitationsThroughStreamGate(t *testing
 		case "response.output_text.delta":
 			streamedText.WriteString(ev.Delta)
 		case "response.output_text.annotation.added":
-			if ev.Annotation != nil {
-				addedAnns = append(addedAnns, *ev.Annotation)
+			if ev.Annotation == nil {
+				t.Fatalf("dropped annotation.added must be skipped rather than emitted empty: %s", payload)
 			}
+			addedAnns = append(addedAnns, *ev.Annotation)
 		case "response.content_part.done":
 			if ev.Part != nil {
 				partAnns = ev.Part.Annotations
@@ -1289,4 +1291,583 @@ func TestResponsesStreamPIIRedactAndRestoreCitationsThroughStreamGate(t *testing
 			t.Fatalf("%s: slice [%d:%d] = %q, want %q", label, anns[0].StartIndex, anns[0].EndIndex, got[anns[0].StartIndex:anns[0].EndIndex], okCite)
 		}
 	}
+}
+
+type stubBuiltinReinjector struct {
+	inject func(*schemas.BifrostRequest)
+}
+
+var _ schemas.LLMPlugin = (*stubBuiltinReinjector)(nil)
+
+func (s *stubBuiltinReinjector) GetName() string { return "test.prompt_reinjector" }
+func (s *stubBuiltinReinjector) Cleanup() error  { return nil }
+func (s *stubBuiltinReinjector) PreRequestHook(_ *schemas.BifrostContext, _ *schemas.BifrostRequest) error {
+	return nil
+}
+
+func (s *stubBuiltinReinjector) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	if s.inject != nil {
+		s.inject(req)
+	}
+	return req, nil, nil
+}
+
+func (s *stubBuiltinReinjector) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	return resp, err, nil
+}
+
+func TestWebSearchRound3WireEnforcement(t *testing.T) {
+	perplexityProvider := func(u string) map[string]any {
+		return map[string]any{
+			"perplexity": map[string]any{
+				"keys": []map[string]any{{
+					"id":     "pplx-key-1",
+					"name":   "pplx-key",
+					"value":  "pplx-test-secret",
+					"models": []string{"sonar"},
+					"weight": 1.0,
+				}},
+				"network_config": map[string]any{
+					"base_url":                           u,
+					"allow_private_network":              true,
+					"default_request_timeout_in_seconds": 10,
+					"max_retries":                        0,
+				},
+			},
+		}
+	}
+
+	t.Run("perplexity_multiturn_continuations_preserve_disable_search_and_domain_filter", func(t *testing.T) {
+		var mu sync.Mutex
+		var captured []map[string]any
+		var toolCalls atomic.Int32
+
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if handleModelsList(w, r) {
+				return
+			}
+			raw := mustReadBody(t, r)
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			mu.Lock()
+			captured = append(captured, body)
+			mu.Unlock()
+
+			isStream, _ := body["stream"].(bool)
+			hasToolMsg := false
+			if msgs, _ := body["messages"].([]any); len(msgs) > 0 {
+				for _, m := range msgs {
+					if mm, _ := m.(map[string]any); mm["role"] == "tool" {
+						hasToolMsg = true
+						break
+					}
+				}
+			}
+
+			// Discover the synthetic tool name exposed to the model (o2router_web_search or corp_search).
+			toolName := websearch.CanonicalToolName
+			if tools, _ := body["tools"].([]any); len(tools) > 0 {
+				if tm, _ := tools[0].(map[string]any); tm != nil {
+					if fn, _ := tm["function"].(map[string]any); fn != nil {
+						if n, _ := fn["name"].(string); n != "" {
+							toolName = n
+						}
+					}
+				}
+			}
+
+			if isStream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				if !hasToolMsg {
+					_, _ = io.WriteString(w, `data: {"id":"pplx-s1","object":"chat.completion.chunk","created":1700000000,"model":"sonar","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_s1","type":"function","function":{"name":"`+toolName+`","arguments":"{\"query\":\"internal\"}"}}]}}]}`+"\n\n")
+					_, _ = io.WriteString(w, `data: {"id":"pplx-s1","object":"chat.completion.chunk","created":1700000000,"model":"sonar","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`+"\n\n")
+					_, _ = io.WriteString(w, "data: [DONE]\n\n")
+					return
+				}
+				_, _ = io.WriteString(w, `data: {"id":"pplx-s2","object":"chat.completion.chunk","created":1700000000,"model":"sonar","choices":[{"index":0,"delta":{"role":"assistant","content":"VPC stream done."}}]}`+"\n\n")
+				_, _ = io.WriteString(w, `data: {"id":"pplx-s2","object":"chat.completion.chunk","created":1700000000,"model":"sonar","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}`+"\n\n")
+				_, _ = io.WriteString(w, "data: [DONE]\n\n")
+				return
+			}
+
+			w.Header().Set("Content-Type", "application/json")
+			if !hasToolMsg {
+				_, _ = io.WriteString(w, `{"id":"pplx-1","object":"chat.completion","created":1700000000,"model":"sonar","choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"`+toolName+`","arguments":"{\"query\":\"internal\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"id":"pplx-2","object":"chat.completion","created":1700000000,"model":"sonar","choices":[{"index":0,"message":{"role":"assistant","content":"VPC done."},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":4,"total_tokens":16}}`)
+		})
+
+		backend := &funcSearchBackend{
+			name: "vpc-internal",
+			fn: func(context.Context, websearch.SearchRequest) (websearch.SearchResponse, error) {
+				toolCalls.Add(1)
+				return websearch.SearchResponse{
+					Provider: "vpc-internal",
+					Results:  []websearch.SearchResult{{Title: "Internal", URL: "https://internal.corp/doc", Snippet: "ok"}},
+				}, nil
+			},
+		}
+
+		// 1a-1c: vpc_only Chat unary, Chat stream, and Sonar Responses must keep disable_search=true on BOTH Turn 1 and Turn 2.
+		gwVPC := startMultiProviderWebSearchStack(t, upstream, perplexityProvider, websearch.Config{
+			Enabled:      true,
+			VPCOnly:      true,
+			Mode:         websearch.ModeNativeWithFallback,
+			DefaultChain: []string{"vpc-internal"},
+			SearchProviders: map[string]websearch.ProviderConfig{
+				"vpc-internal": {Type: "sdk", VPCSafe: true},
+			},
+		}, []websearch.Option{websearch.WithBackend("vpc-internal", backend)}, nil)
+		if err := gwVPC.Server().RemovePlugin(t.Context(), "governance"); err != nil {
+			t.Fatalf("RemovePlugin(governance): %v", err)
+		}
+		hVPC := &testkit.Harness{Gateway: gwVPC}
+
+		for _, tc := range []struct {
+			name string
+			path string
+			body map[string]any
+		}{
+			{
+				name: "chat_unary",
+				path: "/v1/chat/completions",
+				body: map[string]any{"model": "perplexity/sonar", "messages": []map[string]any{{"role": "user", "content": "lookup"}}},
+			},
+			{
+				name: "chat_stream",
+				path: "/v1/chat/completions",
+				body: map[string]any{"model": "perplexity/sonar", "stream": true, "messages": []map[string]any{{"role": "user", "content": "lookup"}}},
+			},
+			{
+				name: "sonar_responses",
+				path: "/v1/responses",
+				body: map[string]any{"model": "perplexity/sonar", "input": "lookup"},
+			},
+		} {
+			mu.Lock()
+			captured = nil
+			mu.Unlock()
+			resp := hVPC.Do(http.MethodPost, tc.path, map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, tc.body))
+			if resp.StatusCode() != http.StatusOK {
+				t.Fatalf("%s status=%d body=%s", tc.name, resp.StatusCode(), string(resp.Body()))
+			}
+			mu.Lock()
+			turns := slices.Clone(captured)
+			mu.Unlock()
+			if len(turns) != 2 {
+				t.Fatalf("%s expected 2 Perplexity turns (tool call + continuation), got %d", tc.name, len(turns))
+			}
+			for i, turn := range turns {
+				if ds, _ := turn["disable_search"].(bool); !ds {
+					raw, _ := json.Marshal(turn)
+					t.Fatalf("%s turn %d lost disable_search=true on wire: %s", tc.name, i+1, string(raw))
+				}
+			}
+		}
+
+		// 1d: Native search_domain_filter + extra gateway tool continuation must preserve search_domain_filter on Turn 1 and Turn 2.
+		mu.Lock()
+		captured = nil
+		mu.Unlock()
+		gwHybrid := startMultiProviderWebSearchStack(t, upstream, perplexityProvider, websearch.Config{
+			Enabled:        true,
+			Mode:           websearch.ModeNativeWithFallback,
+			AllowedDomains: []string{"docs.example.com"},
+			DefaultChain:   []string{"vpc-internal"},
+			SearchProviders: map[string]websearch.ProviderConfig{
+				"vpc-internal": {Type: "sdk", VPCSafe: true},
+			},
+			Tools: []websearch.ToolConfig{
+				{Name: "corp_search", Description: "Corp search", Chain: []string{"vpc-internal"}},
+			},
+		}, []websearch.Option{websearch.WithBackend("vpc-internal", backend)}, nil)
+		hHybrid := &testkit.Harness{Gateway: gwHybrid}
+
+		respHybrid := hHybrid.Do(http.MethodPost, "/v1/chat/completions", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+			"model":    "perplexity/sonar",
+			"messages": []map[string]any{{"role": "user", "content": "lookup hybrid"}},
+		}))
+		if respHybrid.StatusCode() != http.StatusOK {
+			t.Fatalf("hybrid status=%d body=%s", respHybrid.StatusCode(), string(respHybrid.Body()))
+		}
+		mu.Lock()
+		hybridTurns := slices.Clone(captured)
+		mu.Unlock()
+		if len(hybridTurns) != 2 {
+			t.Fatalf("hybrid expected 2 turns, got %d", len(hybridTurns))
+		}
+		for i, turn := range hybridTurns {
+			raw, _ := json.Marshal(turn)
+			if !strings.Contains(string(raw), `"search_domain_filter":["docs.example.com"]`) {
+				t.Fatalf("hybrid turn %d lost search_domain_filter on wire: %s", i+1, string(raw))
+			}
+		}
+	})
+
+	t.Run("cachesalt_strict_extra_params_with_perplexity_websearch", func(t *testing.T) {
+		var mu sync.Mutex
+		var captured []map[string]any
+
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if handleModelsList(w, r) {
+				return
+			}
+			raw := mustReadBody(t, r)
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			mu.Lock()
+			captured = append(captured, body)
+			mu.Unlock()
+
+			hasToolMsg := false
+			if msgs, _ := body["messages"].([]any); len(msgs) > 0 {
+				for _, m := range msgs {
+					if mm, _ := m.(map[string]any); mm["role"] == "tool" {
+						hasToolMsg = true
+						break
+					}
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if !hasToolMsg {
+				_, _ = io.WriteString(w, `{"id":"pplx-cs1","object":"chat.completion","created":1700000000,"model":"sonar","choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"call_cs1","type":"function","function":{"name":"`+websearch.CanonicalToolName+`","arguments":"{\"query\":\"salt\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"id":"pplx-cs2","object":"chat.completion","created":1700000000,"model":"sonar","choices":[{"index":0,"message":{"role":"assistant","content":"Salted VPC done."},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":4,"total_tokens":16}}`)
+		})
+
+		csPlugin, err := cachesalt.New(cachesalt.Config{
+			Enabled:            true,
+			HMACSecret:         "test-secret-salt",
+			Providers:          []string{"perplexity"},
+			StrictExtraParams:  true,
+			AllowedExtraParams: []string{"allowed_custom"},
+			OnDisallowed:       "reject",
+		})
+		if err != nil {
+			t.Fatalf("cachesalt.New: %v", err)
+		}
+		backend := &funcSearchBackend{
+			name: "vpc-internal",
+			fn: func(context.Context, websearch.SearchRequest) (websearch.SearchResponse, error) {
+				return websearch.SearchResponse{
+					Provider: "vpc-internal",
+					Results:  []websearch.SearchResult{{Title: "Internal", URL: "https://internal.corp/s", Snippet: "ok"}},
+				}, nil
+			},
+		}
+		gw := startMultiProviderWebSearchStack(t, upstream, perplexityProvider, websearch.Config{
+			Enabled:      true,
+			VPCOnly:      true,
+			Mode:         websearch.ModeNativeWithFallback,
+			DefaultChain: []string{"vpc-internal"},
+			SearchProviders: map[string]websearch.ProviderConfig{
+				"vpc-internal": {Type: "sdk", VPCSafe: true},
+			},
+		}, []websearch.Option{websearch.WithBackend("vpc-internal", backend)}, nil,
+			gateway.WithPlugin(csPlugin, schemas.PluginPlacementPostBuiltin, -450),
+		)
+		if err := gw.Server().RemovePlugin(t.Context(), "governance"); err != nil {
+			t.Fatalf("RemovePlugin(governance): %v", err)
+		}
+		h := &testkit.Harness{Gateway: gw}
+
+		resp := h.Do(http.MethodPost, "/v1/chat/completions", map[string]string{
+			"Content-Type": "application/json",
+			"x-bf-vk":      "vk-tenant-a",
+		}, mustMarshalJSON(t, map[string]any{
+			"model":    "perplexity/sonar",
+			"messages": []map[string]any{{"role": "user", "content": "lookup salted"}},
+		}))
+		if resp.StatusCode() != http.StatusOK {
+			t.Fatalf("cachesalt+websearch status=%d body=%s", resp.StatusCode(), string(resp.Body()))
+		}
+		mu.Lock()
+		turns := slices.Clone(captured)
+		mu.Unlock()
+		if len(turns) != 2 {
+			t.Fatalf("expected 2 turns with cachesalt+websearch, got %d", len(turns))
+		}
+		for i, turn := range turns {
+			if ds, _ := turn["disable_search"].(bool); !ds {
+				raw, _ := json.Marshal(turn)
+				t.Fatalf("turn %d missing disable_search=true after cachesalt clone: %s", i+1, string(raw))
+			}
+			if salt, _ := turn["cache_salt"].(string); salt == "" {
+				raw, _ := json.Marshal(turn)
+				t.Fatalf("turn %d missing cache_salt: %s", i+1, string(raw))
+			}
+		}
+	})
+
+	t.Run("embedded_responses_additional_tools_and_tool_search_output_wire", func(t *testing.T) {
+		var mu sync.Mutex
+		var lastBody map[string]any
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if handleModelsList(w, r) {
+				return
+			}
+			raw := mustReadBody(t, r)
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			mu.Lock()
+			lastBody = body
+			mu.Unlock()
+
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(r.URL.Path, "/v1/messages") {
+				_, _ = io.WriteString(w, `{"id":"msg_ant_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"Anthropic OK"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":4}}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"id":"resp_emb_1","object":"response","model":"gpt-4o-mini","status":"completed","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Embedded OK"}]}],"usage":{"input_tokens":10,"output_tokens":4,"total_tokens":14}}`)
+		})
+
+		anthropicProvider := func(u string) map[string]any {
+			return map[string]any{
+				"anthropic": map[string]any{
+					"keys": []map[string]any{{
+						"id":     "ant-key-1",
+						"name":   "ant-key",
+						"value":  "ant-test-secret",
+						"models": []string{"claude-sonnet-4-6"},
+						"weight": 1.0,
+					}},
+					"network_config": map[string]any{
+						"base_url":                           u,
+						"allow_private_network":              true,
+						"default_request_timeout_in_seconds": 10,
+						"max_retries":                        0,
+					},
+				},
+			}
+		}
+
+		// 1. Native mode rewrites additional_tools on BOTH OpenAI rawPreserved pass-through and Anthropic hoisted wire.
+		gwNative := startMultiProviderWebSearchStack(t, upstream, anthropicProvider, websearch.Config{
+			Enabled:        true,
+			Mode:           websearch.ModeNativeOnly,
+			AllowedDomains: []string{"docs.example.com"},
+		}, nil, nil)
+		hNative := &testkit.Harness{Gateway: gwNative}
+
+		addToolsPayload := func(model string) []byte {
+			return mustMarshalJSON(t, map[string]any{
+				"model": model,
+				"input": []map[string]any{
+					{"type": "additional_tools", "tools": []map[string]any{{"type": "web_search"}}},
+					{"type": "message", "role": "user", "content": "Check docs"},
+				},
+			})
+		}
+
+		respOAI := hNative.Do(http.MethodPost, "/v1/responses", map[string]string{"Content-Type": "application/json"}, addToolsPayload("openai/gpt-4o-mini"))
+		if respOAI.StatusCode() != http.StatusOK {
+			t.Fatalf("openai embedded additional_tools status=%d body=%s", respOAI.StatusCode(), string(respOAI.Body()))
+		}
+		mu.Lock()
+		oaiWire, _ := json.Marshal(lastBody)
+		mu.Unlock()
+		if !strings.Contains(string(oaiWire), `"allowed_domains":["docs.example.com"]`) {
+			t.Fatalf("openai pass-through additional_tools missing allowed_domains on wire: %s", string(oaiWire))
+		}
+
+		respAnt := hNative.Do(http.MethodPost, "/v1/responses", map[string]string{"Content-Type": "application/json"}, addToolsPayload("anthropic/claude-sonnet-4-6"))
+		if respAnt.StatusCode() != http.StatusOK {
+			t.Fatalf("anthropic hoisted additional_tools status=%d body=%s", respAnt.StatusCode(), string(respAnt.Body()))
+		}
+		mu.Lock()
+		antWire, _ := json.Marshal(lastBody)
+		mu.Unlock()
+		if !strings.Contains(string(antWire), `"type":"web_search_20250305"`) || !strings.Contains(string(antWire), `"allowed_domains":["docs.example.com"]`) {
+			t.Fatalf("anthropic hoisted additional_tools missing pinned version or allowed_domains on wire: %s", string(antWire))
+		}
+
+		// 2. Gateway mode strips web_search from additional_tools (dropping empty item) and tool_search_output (keeping empty tools:[]).
+		gwGateway := startMultiProviderWebSearchStack(t, upstream, nil, websearch.Config{
+			Enabled:      true,
+			Mode:         websearch.ModeGatewayOnly,
+			DefaultChain: []string{"sdk1"},
+			SearchProviders: map[string]websearch.ProviderConfig{
+				"sdk1": {Type: "sdk", VPCSafe: true},
+			},
+		}, []websearch.Option{websearch.WithBackend("sdk1", &funcSearchBackend{name: "sdk1"})}, nil)
+		hGateway := &testkit.Harness{Gateway: gwGateway}
+
+		respStripAdd := hGateway.Do(http.MethodPost, "/v1/responses", map[string]string{"Content-Type": "application/json"}, addToolsPayload("openai/gpt-4o-mini"))
+		if respStripAdd.StatusCode() != http.StatusOK {
+			t.Fatalf("gateway strip additional_tools status=%d body=%s", respStripAdd.StatusCode(), string(respStripAdd.Body()))
+		}
+		mu.Lock()
+		stripAddWire, _ := json.Marshal(lastBody)
+		mu.Unlock()
+		if strings.Contains(string(stripAddWire), `"type":"web_search"`) || strings.Contains(string(stripAddWire), `"additional_tools"`) {
+			t.Fatalf("gateway mode leaked embedded web_search/additional_tools on wire: %s", string(stripAddWire))
+		}
+
+		tsoPayload := mustMarshalJSON(t, map[string]any{
+			"model": "openai/gpt-4o-mini",
+			"input": []map[string]any{
+				{"type": "tool_search_call", "call_id": "ts_1", "execution": "client", "arguments": map[string]any{"query": "search"}},
+				{"type": "tool_search_output", "call_id": "ts_1", "execution": "client", "status": "completed", "tools": []map[string]any{{"type": "web_search"}}},
+				{"type": "message", "role": "user", "content": "Check docs"},
+			},
+		})
+		respStripTSO := hGateway.Do(http.MethodPost, "/v1/responses", map[string]string{"Content-Type": "application/json"}, tsoPayload)
+		if respStripTSO.StatusCode() != http.StatusOK {
+			t.Fatalf("gateway strip tool_search_output status=%d body=%s", respStripTSO.StatusCode(), string(respStripTSO.Body()))
+		}
+		mu.Lock()
+		stripTSOWire, _ := json.Marshal(lastBody)
+		mu.Unlock()
+		if strings.Contains(string(stripTSOWire), `"type":"web_search"`) {
+			t.Fatalf("gateway mode leaked embedded web_search in tool_search_output: %s", string(stripTSOWire))
+		}
+		if !strings.Contains(string(stripTSOWire), `"type":"tool_search_output"`) || !strings.Contains(string(stripTSOWire), `"tools":[]`) {
+			t.Fatalf("gateway mode must preserve tool_search_output item with empty tools array: %s", string(stripTSOWire))
+		}
+	})
+
+	t.Run("post_builtin_prompt_reinjection_denied_on_gateway_fallback", func(t *testing.T) {
+		var upstreamCalls atomic.Int32
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if handleModelsList(w, r) {
+				return
+			}
+			upstreamCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"chatcmpl-1","object":"chat.completion","created":1700000000,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"should not run"},"finish_reason":"stop"}]}`)
+		})
+
+		reinjector := &stubBuiltinReinjector{
+			inject: func(req *schemas.BifrostRequest) {
+				if req.ChatRequest != nil {
+					if req.ChatRequest.Params == nil {
+						req.ChatRequest.Params = &schemas.ChatParameters{}
+					}
+					req.ChatRequest.Params.WebSearchOptions = &schemas.ChatWebSearchOptions{}
+				}
+			},
+		}
+
+		gw := startMultiProviderWebSearchStack(t, upstream, nil, websearch.Config{
+			Enabled:        true,
+			Mode:           websearch.ModeNativeWithFallback,
+			AllowedDomains: []string{"docs.example.com"},
+			DefaultChain:   []string{"sdk1"},
+			SearchProviders: map[string]websearch.ProviderConfig{
+				"sdk1": {Type: "sdk", VPCSafe: true},
+			},
+		}, []websearch.Option{websearch.WithBackend("sdk1", &funcSearchBackend{name: "sdk1"})}, nil,
+			gateway.WithPlugin(reinjector, schemas.PluginPlacementBuiltin, 2),
+		)
+		h := &testkit.Harness{Gateway: gw}
+
+		resp := h.Do(http.MethodPost, "/v1/chat/completions", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+			"model":              "openai/gpt-4o-mini",
+			"messages":           []map[string]any{{"role": "user", "content": "Check docs"}},
+			"web_search_options": map[string]any{},
+		}))
+		if resp.StatusCode() != http.StatusForbidden {
+			t.Fatalf("expected 403 when builtin re-injects native search on gateway-selected attempt, got %d body=%s", resp.StatusCode(), string(resp.Body()))
+		}
+		if upstreamCalls.Load() != 0 {
+			t.Fatalf("upstream must not be called when post-builtin guard rejects, calls=%d", upstreamCalls.Load())
+		}
+	})
+
+	t.Run("dropped_native_annotation_suppressed_on_wire_without_empty_event", func(t *testing.T) {
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if handleModelsList(w, r) {
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE := func(event string, payload any) {
+				b, _ := json.Marshal(payload)
+				_, _ = io.WriteString(w, "event: "+event+"\ndata: "+string(b)+"\n\n")
+			}
+			writeSSE("response.output_text.delta", map[string]any{
+				"type": "response.output_text.delta", "sequence_number": 1,
+				"item_id": "msg_1", "output_index": 0, "content_index": 0,
+				"delta": "Answer with allowed and blocked links.",
+			})
+			writeSSE("response.output_text.annotation.added", map[string]any{
+				"type": "response.output_text.annotation.added", "sequence_number": 2,
+				"item_id": "msg_1", "output_index": 0, "content_index": 0, "annotation_index": 0,
+				"annotation": map[string]any{"type": "url_citation", "url": "https://evil.test/disallowed", "title": "Bad", "start_index": 0, "end_index": 6},
+			})
+			writeSSE("response.output_text.annotation.added", map[string]any{
+				"type": "response.output_text.annotation.added", "sequence_number": 3,
+				"item_id": "msg_1", "output_index": 0, "content_index": 0, "annotation_index": 1,
+				"annotation": map[string]any{"type": "url_citation", "url": "https://docs.example.com/ok", "title": "Good", "start_index": 12, "end_index": 19},
+			})
+			writeSSE("response.completed", map[string]any{
+				"type": "response.completed", "sequence_number": 4,
+				"response": map[string]any{
+					"id": "resp_ws_drop", "object": "response", "model": "gpt-4o-mini", "status": "completed",
+					"output": []map[string]any{{
+						"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+						"content": []map[string]any{{
+							"type": "output_text",
+							"text": "Answer with allowed and blocked links.",
+							"annotations": []map[string]any{
+								{"type": "url_citation", "url": "https://evil.test/disallowed", "title": "Bad", "start_index": 0, "end_index": 6},
+								{"type": "url_citation", "url": "https://docs.example.com/ok", "title": "Good", "start_index": 12, "end_index": 19},
+							},
+						}},
+					}},
+					"usage": map[string]any{"input_tokens": 10, "output_tokens": 8, "total_tokens": 18},
+				},
+			})
+		})
+
+		gw := startMultiProviderWebSearchStack(t, upstream, nil, websearch.Config{
+			Enabled:        true,
+			Mode:           websearch.ModeNativeOnly,
+			AllowedDomains: []string{"docs.example.com"},
+		}, nil, nil)
+		if err := gw.Server().RemovePlugin(t.Context(), "governance"); err != nil {
+			t.Fatalf("RemovePlugin(governance): %v", err)
+		}
+		h := &testkit.Harness{Gateway: gw}
+
+		resp := h.Do(http.MethodPost, "/v1/responses", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+			"model":  "openai/gpt-4o-mini",
+			"input":  "Check docs",
+			"stream": true,
+			"tools":  []map[string]any{{"type": "web_search"}},
+		}))
+		if resp.StatusCode() != http.StatusOK {
+			t.Fatalf("stream status=%d body=%s", resp.StatusCode(), string(resp.Body()))
+		}
+		rawBody := string(resp.Body())
+		if strings.Contains(rawBody, "evil.test") {
+			t.Fatalf("disallowed domain leaked onto SSE wire: %s", rawBody)
+		}
+
+		var addedURLs []string
+		for _, ev := range parseSSEEvents(resp.Body()) {
+			if ev.Data == "" || ev.Data == "[DONE]" {
+				continue
+			}
+			var decoded struct {
+				Type       string `json:"type"`
+				Annotation *struct {
+					URL string `json:"url"`
+				} `json:"annotation"`
+			}
+			if err := json.Unmarshal([]byte(ev.Data), &decoded); err != nil {
+				continue
+			}
+			if decoded.Type == "response.output_text.annotation.added" {
+				if decoded.Annotation == nil {
+					t.Fatalf("empty annotation.added event leaked onto SSE wire: %s", ev.Data)
+				}
+				addedURLs = append(addedURLs, decoded.Annotation.URL)
+			}
+		}
+		if !slices.Equal(addedURLs, []string{"https://docs.example.com/ok"}) {
+			t.Fatalf("added annotation URLs = %v, want [https://docs.example.com/ok]", addedURLs)
+		}
+	})
 }

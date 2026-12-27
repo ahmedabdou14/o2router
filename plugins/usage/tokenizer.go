@@ -20,6 +20,7 @@ import (
 	"github.com/tidwall/sjson"
 
 	"github.com/ahmedabdou14/o2router/internal/egress"
+	"github.com/ahmedabdou14/o2router/internal/websearchctx"
 )
 
 const (
@@ -377,6 +378,7 @@ func exactStreamRequest(ctx *schemas.BifrostContext, req *schemas.BifrostRequest
 		if runningUsage {
 			dup := *req
 			params.ExtraParams = continuousUsage(params.ExtraParams)
+			websearchctx.RebindProtectedExtraParams(ctx, params.ExtraParams)
 			r.Params, dup.ChatRequest, req = &params, &r, &dup
 		}
 	case req.RequestType == schemas.TextCompletionStreamRequest && req.TextCompletionRequest != nil:
@@ -389,6 +391,7 @@ func exactStreamRequest(ctx *schemas.BifrostContext, req *schemas.BifrostRequest
 		if runningUsage {
 			dup := *req
 			params.ExtraParams = continuousUsage(params.ExtraParams)
+			websearchctx.RebindProtectedExtraParams(ctx, params.ExtraParams)
 			r.Params, dup.TextCompletionRequest, req = &params, &r, &dup
 		}
 	}

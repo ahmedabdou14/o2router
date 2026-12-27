@@ -664,7 +664,7 @@ func TestConsumeDiscoveryWindowAndMCPGuards(t *testing.T) {
 		baseProvider:    "openai",
 	}
 	decision.active.Store(true)
-	hungSC := p.executeBoundedSearch(ctx, mcpReq, decision, rawTool, CanonicalToolName, SearchRequest{Query: "q", MaxResults: 3})
+	hungSC := p.executeBoundedSearch(ctx, mcpReq, decision, rawTool, CanonicalToolName, SearchRequest{Query: "q", MaxResults: 3}, 1)
 	if hungSC == nil || hungSC.Response == nil || hungSC.Response.ChatMessage == nil ||
 		!strings.Contains(*hungSC.Response.ChatMessage.Content.ContentStr, "timed out") {
 		t.Fatalf("expected bounded timeout error result, got %+v", hungSC)
@@ -684,7 +684,7 @@ func TestConsumeDiscoveryWindowAndMCPGuards(t *testing.T) {
 		overrideChain:   []string{"panic"},
 	}
 	panicDecision.active.Store(true)
-	panicSC := p.executeBoundedSearch(ctx, mcpReq, panicDecision, rawTool, CanonicalToolName, SearchRequest{Query: "q", MaxResults: 3})
+	panicSC := p.executeBoundedSearch(ctx, mcpReq, panicDecision, rawTool, CanonicalToolName, SearchRequest{Query: "q", MaxResults: 3}, 1)
 	if panicSC == nil || panicSC.Response == nil || panicSC.Response.ChatMessage == nil ||
 		panicSC.Response.ChatMessage.ChatToolMessage == nil || !*panicSC.Response.ChatMessage.IsError {
 		t.Fatalf("expected panic to be converted into IsError tool result, got %+v", panicSC)

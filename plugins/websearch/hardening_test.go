@@ -2,6 +2,7 @@ package websearch
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,7 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
+	"github.com/ahmedabdou14/o2router/internal/compactapi"
 	"github.com/ahmedabdou14/o2router/internal/livepolicy"
 	"github.com/ahmedabdou14/o2router/internal/websearchctx"
 )
@@ -515,7 +517,7 @@ func TestLivePolicyMidLoopRevocationAndFailoverChecks(t *testing.T) {
 		known = p.knownProviders
 
 		rawTool := websearchctx.ReservedMCPClientKey + "-" + CanonicalToolName
-		sc := p.executeBoundedSearch(ctx, mcpReq, d, rawTool, CanonicalToolName, SearchRequest{Query: "q", MaxResults: 3})
+		sc := p.executeBoundedSearch(ctx, mcpReq, d, rawTool, CanonicalToolName, SearchRequest{Query: "q", MaxResults: 3}, 1)
 		if sc == nil || sc.Response == nil || sc.Response.ChatMessage == nil || sc.Response.ChatMessage.ChatToolMessage == nil || !*sc.Response.ChatMessage.IsError {
 			t.Fatalf("expected failover aborted as error after live revocation, got %+v", sc)
 		}
@@ -551,7 +553,7 @@ func TestLivePolicyMidLoopRevocationAndFailoverChecks(t *testing.T) {
 		known = p.knownProviders
 
 		rawTool := websearchctx.ReservedMCPClientKey + "-" + CanonicalToolName
-		sc := p.executeBoundedSearch(ctx, mcpReq, d, rawTool, CanonicalToolName, SearchRequest{Query: "q", MaxResults: 3})
+		sc := p.executeBoundedSearch(ctx, mcpReq, d, rawTool, CanonicalToolName, SearchRequest{Query: "q", MaxResults: 3}, 1)
 		body := *sc.Response.ChatMessage.Content.ContentStr
 		if strings.Contains(body, "docs.example.com") || !strings.Contains(body, "public.example.org") {
 			t.Fatalf("mid-flight blocked domain leaked in result: %s", body)
@@ -635,7 +637,7 @@ func TestSDKOptionsValidationSingleCompositionAndPanicSafety(t *testing.T) {
 	rawTool := websearchctx.ReservedMCPClientKey + "-" + CanonicalToolName
 
 	// First call panics -> slot must be released.
-	_ = p.executeBoundedSearch(ctx, mcpReq, d, rawTool, CanonicalToolName, SearchRequest{Query: "q", MaxResults: 2})
+	_ = p.executeBoundedSearch(ctx, mcpReq, d, rawTool, CanonicalToolName, SearchRequest{Query: "q", MaxResults: 2}, 1)
 	if p.inFlightCount.Load() != 0 {
 		t.Fatalf("in_flight after panic = %d, want 0", p.inFlightCount.Load())
 	}
@@ -643,7 +645,7 @@ func TestSDKOptionsValidationSingleCompositionAndPanicSafety(t *testing.T) {
 	// Second call succeeds on the single-slot semaphore and pins Provider to registered name "sdk1".
 	shouldPanic.Store(false)
 	_, _ = p.HTTPTransportPreHook(ctx, &schemas.HTTPRequest{Path: "/v1/chat/completions"})
-	sc := p.executeBoundedSearch(ctx, mcpReq, d, rawTool, CanonicalToolName, SearchRequest{Query: "q", MaxResults: 2})
+	sc := p.executeBoundedSearch(ctx, mcpReq, d, rawTool, CanonicalToolName, SearchRequest{Query: "q", MaxResults: 2}, 1)
 	if sc.Response.ChatMessage.IsError != nil && *sc.Response.ChatMessage.IsError {
 		t.Fatalf("second search failed after panic recovery: %s", *sc.Response.ChatMessage.Content.ContentStr)
 	}
@@ -677,7 +679,7 @@ func TestSDKOptionsValidationSingleCompositionAndPanicSafety(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	scSpoof := pSpoof.executeBoundedSearch(ctx, mcpReq, d, rawTool, CanonicalToolName, SearchRequest{Query: "q", MaxResults: 2})
+	scSpoof := pSpoof.executeBoundedSearch(ctx, mcpReq, d, rawTool, CanonicalToolName, SearchRequest{Query: "q", MaxResults: 2}, 1)
 	if scSpoof.Response.ChatMessage.IsError == nil || !*scSpoof.Response.ChatMessage.IsError {
 		t.Fatalf("expected unregistered provider rejected, got %s", *scSpoof.Response.ChatMessage.Content.ContentStr)
 	}
@@ -689,7 +691,7 @@ func TestSDKOptionsValidationSingleCompositionAndPanicSafety(t *testing.T) {
 	websearchctx.ResetTracker(bctx)
 	// Hold the single semaphore slot so executeBoundedSearch hits callCtx.Done().
 	p.searchSem <- struct{}{}
-	_ = p.executeBoundedSearch(bctx, mcpReq, d, rawTool, CanonicalToolName, SearchRequest{Query: "q", MaxResults: 2})
+	_ = p.executeBoundedSearch(bctx, mcpReq, d, rawTool, CanonicalToolName, SearchRequest{Query: "q", MaxResults: 2}, 1)
 	<-p.searchSem
 	if websearchctx.Executed(bctx) {
 		t.Fatal("cancelled semaphore wait must not mark search executed")
@@ -967,7 +969,7 @@ func TestMatchWildcardAndObservabilityMetrics(t *testing.T) {
 			Function: schemas.ChatAssistantMessageToolCallFunction{Name: new(websearchctx.ReservedMCPClientKey + "-" + CanonicalToolName), Arguments: `{"query":"q"}`},
 		},
 	}
-	_ = p.executeBoundedSearch(ctx, mcpReq, d, websearchctx.ReservedMCPClientKey+"-"+CanonicalToolName, CanonicalToolName, SearchRequest{Query: "q", MaxResults: 2})
+	_ = p.executeBoundedSearch(ctx, mcpReq, d, websearchctx.ReservedMCPClientKey+"-"+CanonicalToolName, CanonicalToolName, SearchRequest{Query: "q", MaxResults: 2}, 1)
 	p.cooldowns.record("sdk1", 20*time.Second)
 
 	status := p.Status()
@@ -1002,4 +1004,409 @@ func TestMatchWildcardAndObservabilityMetrics(t *testing.T) {
 			t.Fatalf("expected OTel metric %q in %v", want, seen)
 		}
 	}
+}
+
+func TestRound3HardeningRegressionMatrix(t *testing.T) {
+	t.Parallel()
+
+	t.Run("offline_external_web_access_false_suppresses_extra_gateway_tools", func(t *testing.T) {
+		t.Parallel()
+		p, err := New(Config{
+			Enabled: true,
+			Mode:    ModeNativeWithFallback,
+			SearchProviders: map[string]ProviderConfig{
+				"corp": {Type: "sdk", VPCSafe: true},
+			},
+			DefaultChain: []string{"corp"},
+			Tools: []ToolConfig{
+				{Name: "corp_search", Description: "Internal docs", Chain: []string{"corp"}},
+			},
+		}, loopbackDeps(), WithBackend("corp", funcBackend{name: "corp"}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyNumberOfRetries, 0)
+		req := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.OpenAI,
+				Model:    "gpt-4o-mini",
+				Params: &schemas.ResponsesParameters{
+					Tools: []schemas.ResponsesTool{{
+						Type:                   schemas.ResponsesToolTypeWebSearch,
+						ResponsesToolWebSearch: &schemas.ResponsesToolWebSearch{ExternalWebAccess: new(false)},
+					}},
+				},
+			},
+		}
+		_, sc, err := p.PreLLMHook(ctx, req)
+		if err != nil || sc != nil {
+			t.Fatalf("PreLLMHook err=%v sc=%+v", err, sc)
+		}
+		if names := p.ConsumeDiscovery(ctx); len(names) != 0 {
+			t.Fatalf("offline external_web_access=false must not authorize extra gateway tools, got %v", names)
+		}
+	})
+
+	t.Run("azure_and_vertex_claude_wire_capabilities_and_version_pin", func(t *testing.T) {
+		t.Parallel()
+		p, err := New(Config{
+			Enabled: true,
+			Mode:    ModeNativeOnly,
+		}, loopbackDeps())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for _, prov := range []schemas.ModelProvider{schemas.Azure, schemas.Vertex} {
+			// 1. Offline external_web_access=false is rejected on Azure/Vertex Claude (Anthropic wire).
+			ctxOff := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			offReq := &schemas.BifrostRequest{
+				RequestType: schemas.ResponsesRequest,
+				ResponsesRequest: &schemas.BifrostResponsesRequest{
+					Provider: prov,
+					Model:    "claude-sonnet-4-6",
+					Params: &schemas.ResponsesParameters{
+						Tools: []schemas.ResponsesTool{{
+							Type:                   schemas.ResponsesToolTypeWebSearch,
+							ResponsesToolWebSearch: &schemas.ResponsesToolWebSearch{ExternalWebAccess: new(false)},
+						}},
+					},
+				},
+			}
+			if _, sc, _ := p.PreLLMHook(ctxOff, offReq); sc == nil || *sc.Error.StatusCode != http.StatusForbidden {
+				t.Fatalf("%s claude offline external_web_access=false must return 403, got %+v", prov, sc)
+			}
+
+			// 2. Online Responses search pins web_search_20250305 when allow_code_execution_search is false.
+			ctxPin := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			pinReq := &schemas.BifrostRequest{
+				RequestType: schemas.ResponsesRequest,
+				ResponsesRequest: &schemas.BifrostResponsesRequest{
+					Provider: prov,
+					Model:    "claude-sonnet-4-6",
+					Params: &schemas.ResponsesParameters{
+						Tools: []schemas.ResponsesTool{{
+							Type:                   schemas.ResponsesToolTypeWebSearch,
+							ResponsesToolWebSearch: &schemas.ResponsesToolWebSearch{Version: new("web_search_20260209")},
+						}},
+					},
+				},
+			}
+			out, sc, err := p.PreLLMHook(ctxPin, pinReq)
+			if err != nil || sc != nil {
+				t.Fatalf("%s claude pin failed: err=%v sc=%+v", prov, err, sc)
+			}
+			gotVer := out.ResponsesRequest.Params.Tools[0].ResponsesToolWebSearch.Version
+			if gotVer == nil || *gotVer != anthropicSafeWebSearchType {
+				t.Fatalf("%s claude Responses version = %v, want %q", prov, gotVer, anthropicSafeWebSearchType)
+			}
+
+			// 3. Chat web_search_20260209 is pinned to web_search_20250305 as well.
+			ctxChat := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			chatReq := &schemas.BifrostRequest{
+				RequestType: schemas.ChatCompletionRequest,
+				ChatRequest: &schemas.BifrostChatRequest{
+					Provider: prov,
+					Model:    "claude-sonnet-4-6",
+					Params: &schemas.ChatParameters{
+						Tools: []schemas.ChatTool{{Type: schemas.ChatToolType("web_search_20260209")}},
+					},
+				},
+			}
+			outChat, sc, err := p.PreLLMHook(ctxChat, chatReq)
+			if err != nil || sc != nil {
+				t.Fatalf("%s claude chat pin failed: err=%v sc=%+v", prov, err, sc)
+			}
+			if string(outChat.ChatRequest.Params.Tools[0].Type) != anthropicSafeWebSearchType {
+				t.Fatalf("%s claude Chat tool type = %q, want %q", prov, outChat.ChatRequest.Params.Tools[0].Type, anthropicSafeWebSearchType)
+			}
+		}
+	})
+
+	t.Run("vpc_safe_and_require_private_alone_do_not_allow_non_loopback_http", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name    string
+			cfg     ProviderConfig
+			wantErr bool
+		}{
+			{
+				name:    "vpc_safe_http_rejected_without_allow_http",
+				cfg:     ProviderConfig{Type: "searxng", URL: "http://searx.internal.example", VPCSafe: true},
+				wantErr: true,
+			},
+			{
+				name:    "require_private_http_rejected_without_allow_http",
+				cfg:     ProviderConfig{Type: "searxng", URL: "http://10.0.0.5:8080", RequirePrivate: true},
+				wantErr: true,
+			},
+			{
+				name:    "explicit_allow_http_accepted",
+				cfg:     ProviderConfig{Type: "searxng", URL: "http://10.0.0.5:8080", RequirePrivate: true, AllowHTTP: true},
+				wantErr: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				_, err := New(Config{
+					Enabled:         true,
+					SearchProviders: map[string]ProviderConfig{"s": tc.cfg},
+				}, loopbackDeps())
+				if tc.wantErr && err == nil {
+					t.Fatalf("expected error for %+v", tc.cfg)
+				}
+				if !tc.wantErr && err != nil {
+					t.Fatalf("unexpected error for %+v: %v", tc.cfg, err)
+				}
+			})
+		}
+	})
+
+	t.Run("header_off_under_permissive_policy_preserves_unrelated_tools_and_params", func(t *testing.T) {
+		t.Parallel()
+		p, err := New(Config{
+			Enabled: true,
+			Mode:    ModeNativeWithFallback,
+		}, loopbackDeps())
+		if err != nil {
+			t.Fatal(err)
+		}
+		parent := context.WithValue(context.Background(), websearchctx.EdgeInputKey{}, websearchctx.EdgeInput{WebSearch: "off"})
+		ctx := schemas.NewBifrostContext(parent, schemas.NoDeadline)
+		req := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.OpenAI,
+				Model:    "gpt-4o-mini",
+				Params: &schemas.ResponsesParameters{
+					Tools:       []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeMCP}},
+					ExtraParams: map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": false}},
+				},
+			},
+		}
+		out, sc, err := p.PreLLMHook(ctx, req)
+		if err != nil || sc != nil {
+			t.Fatalf("PreLLMHook must not reject unrelated mcp/extra params under permissive off: err=%v sc=%+v", err, sc)
+		}
+		if _, sc := p.VerifyPostBuiltin(ctx, out); sc != nil {
+			t.Fatalf("VerifyPostBuiltin must not reject unrelated mcp/extra params under permissive off: sc=%+v", sc)
+		}
+
+		// A post-builtin prompt injecting a web_search tool on the same off request is still denied 403.
+		injected := cloneBifrostRequest(out)
+		injected.ResponsesRequest.Params.Tools = append(injected.ResponsesRequest.Params.Tools, schemas.ResponsesTool{Type: schemas.ResponsesToolTypeWebSearch})
+		if _, sc := p.VerifyPostBuiltin(ctx, injected); sc == nil || *sc.Error.StatusCode != http.StatusForbidden {
+			t.Fatalf("VerifyPostBuiltin must deny injected web_search when off, got %+v", sc)
+		}
+	})
+
+	t.Run("perplexity_array_web_search_options_allowed_and_malformed_non_perplexity_returns_400", func(t *testing.T) {
+		t.Parallel()
+		p, err := New(Config{
+			Enabled:        true,
+			Mode:           ModeNativeOnly,
+			AllowedDomains: []string{"docs.example.com"},
+		}, loopbackDeps())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Perplexity array-form ExtraParams["web_search_options"] succeeds and stays intact.
+		pplxCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		pplxReq := &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionRequest,
+			ChatRequest: &schemas.BifrostChatRequest{
+				Provider: schemas.Perplexity,
+				Model:    "sonar",
+				Params: &schemas.ChatParameters{
+					ExtraParams: map[string]any{
+						"web_search_options": []any{map[string]any{"search_context_size": "high"}},
+					},
+				},
+			},
+		}
+		outPplx, sc, err := p.PreLLMHook(pplxCtx, pplxReq)
+		if err != nil || sc != nil {
+			t.Fatalf("perplexity array web_search_options failed: err=%v sc=%+v", err, sc)
+		}
+		if _, ok := outPplx.ChatRequest.Params.ExtraParams["web_search_options"].([]any); !ok {
+			t.Fatalf("expected perplexity array web_search_options preserved, got %+v", outPplx.ChatRequest.Params.ExtraParams)
+		}
+		if sdf, _ := outPplx.ChatRequest.Params.ExtraParams["search_domain_filter"].([]string); len(sdf) != 1 || sdf[0] != "docs.example.com" {
+			t.Fatalf("expected search_domain_filter stamped, got %+v", outPplx.ChatRequest.Params.ExtraParams)
+		}
+
+		// Non-Perplexity malformed ExtraParams["web_search_options"] returns 400 invalid request (not 403 empty set).
+		badCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		badReq := &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionRequest,
+			ChatRequest: &schemas.BifrostChatRequest{
+				Provider: schemas.OpenAI,
+				Model:    "gpt-4o-mini",
+				Params: &schemas.ChatParameters{
+					ExtraParams: map[string]any{"web_search_options": "not-an-object"},
+				},
+			},
+		}
+		pPermissive, err := New(Config{Enabled: true, Mode: ModeNativeOnly}, loopbackDeps())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, badSC, _ := pPermissive.PreLLMHook(badCtx, badReq)
+		if badSC == nil || *badSC.Error.StatusCode != http.StatusBadRequest || *badSC.Error.Error.Code != "policy_websearch_invalid_request" {
+			t.Fatalf("expected 400 policy_websearch_invalid_request, got %+v", badSC)
+		}
+	})
+
+	t.Run("summary_call_under_restrictive_domain_filter_denies_native_search_and_suppresses_sonar", func(t *testing.T) {
+		t.Parallel()
+		p, err := New(Config{
+			Enabled:        true,
+			Mode:           ModeNativeOnly,
+			AllowedDomains: []string{"docs.example.com"},
+		}, loopbackDeps())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Native search tool on a summary call is denied 403 in PreLLMHook and VerifyPostBuiltin.
+		sumCtx := schemas.NewBifrostContext(context.WithValue(context.Background(), compactapi.SummaryCall{}, true), schemas.NoDeadline)
+		sumReq := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.OpenAI,
+				Model:    "gpt-4o-mini",
+				Params:   &schemas.ResponsesParameters{Tools: []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeWebSearch}}},
+			},
+		}
+		if _, sc, _ := p.PreLLMHook(sumCtx, sumReq); sc == nil || *sc.Error.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 on summary call with native web_search under domain filter, got %+v", sc)
+		}
+		if _, sc := p.VerifyPostBuiltin(sumCtx, sumReq); sc == nil || *sc.Error.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected VerifyPostBuiltin 403 on summary call with native web_search, got %+v", sc)
+		}
+
+		// Perplexity Sonar summary call suppresses built-in search with disable_search=true.
+		sonarReq := &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionRequest,
+			ChatRequest: &schemas.BifrostChatRequest{
+				Provider: schemas.Perplexity,
+				Model:    "sonar",
+			},
+		}
+		outSonar, sc, err := p.PreLLMHook(sumCtx, sonarReq)
+		if err != nil || sc != nil {
+			t.Fatalf("expected sonar summary call suppressed cleanly, got err=%v sc=%+v", err, sc)
+		}
+		if !hasPerplexityDisableSearch(outSonar) {
+			t.Fatal("expected disable_search=true on sonar summary call")
+		}
+	})
+
+	t.Run("mid_flight_budget_tightening_and_provider_revocation_block_results", func(t *testing.T) {
+		t.Parallel()
+		var bridgeRef *testLiveBridge
+		var known map[string]bool
+		var calls atomic.Int32
+		primary := funcBackend{
+			name: "primary",
+			fn: func(context.Context, SearchRequest) (SearchResponse, error) {
+				calls.Add(1)
+				// Mid-flight live policy tightens budget to 0 / removes primary from chain.
+				liveCP, _ := compilePolicy(PolicyConfig{
+					Mode:           ModeGatewayOnly,
+					DefaultChain:   []string{"secondary"},
+					GatewayMaxUses: 1,
+				}, known)
+				bridgeRef.setSnapshot(makeSnapshot(liveCP))
+				return SearchResponse{
+					Provider: "primary",
+					Results:  []SearchResult{{Title: "Revoked", URL: "https://example.com/revoked"}},
+				}, nil
+			},
+		}
+		p, err := New(Config{
+			Enabled:        true,
+			Mode:           ModeGatewayOnly,
+			GatewayMaxUses: 5,
+			DefaultChain:   []string{"primary", "secondary"},
+			SearchProviders: map[string]ProviderConfig{
+				"primary":   {Type: "sdk", VPCSafe: true},
+				"secondary": {Type: "sdk", VPCSafe: true},
+			},
+		}, loopbackDeps(), WithBackend("primary", primary), WithBackend("secondary", funcBackend{name: "secondary"}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		known = p.knownProviders
+		bridge := &testLiveBridge{}
+		bridge.setSnapshot(makeSnapshot(p.initialPolicy))
+		bridgeRef = bridge
+		p.SetBridge(bridge)
+
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		eff := p.initialPolicy.Evaluate(nil, "openai")
+		d := &attemptDecision{
+			authorizedTools: map[string]SyntheticToolSpec{CanonicalToolName: p.toolByName[CanonicalToolName]},
+			pinnedPolicy:    eff,
+			actualProvider:  "openai",
+			baseProvider:    "openai",
+		}
+		d.active.Store(true)
+		rawTool := websearchctx.ReservedMCPClientKey + "-" + CanonicalToolName
+		mcpReq := &schemas.BifrostMCPRequest{
+			RequestType: schemas.MCPRequestTypeChatToolCall,
+			ClientName:  websearchctx.ReservedMCPClientKey,
+			ChatAssistantMessageToolCall: &schemas.ChatAssistantMessageToolCall{
+				ID:       new("c1"),
+				Function: schemas.ChatAssistantMessageToolCallFunction{Name: new(rawTool), Arguments: `{"query":"q"}`},
+			},
+		}
+
+		// 1. Mid-flight provider revocation in finishSearchResult rejects results with IsError=true.
+		sc := p.executeBoundedSearch(ctx, mcpReq, d, rawTool, CanonicalToolName, SearchRequest{Query: "q", MaxResults: 2}, 1)
+		if sc.Response.ChatMessage.IsError == nil || !*sc.Response.ChatMessage.IsError {
+			t.Fatalf("expected mid-flight revoked provider rejected, got %s", *sc.Response.ChatMessage.Content.ContentStr)
+		}
+
+		// 2. Queued call whose used=2 now exceeds tightened live GatewayMaxUses=1 is rejected before backend invocation.
+		calls.Store(0)
+		sc2 := p.executeBoundedSearch(ctx, mcpReq, d, rawTool, CanonicalToolName, SearchRequest{Query: "q", MaxResults: 2}, 2)
+		if sc2.Response.ChatMessage.IsError == nil || !*sc2.Response.ChatMessage.IsError {
+			t.Fatalf("expected queued budget-exceeded call rejected, got %s", *sc2.Response.ChatMessage.Content.ContentStr)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("backend must not run when live budget was exceeded in queue, calls=%d", calls.Load())
+		}
+	})
+
+	t.Run("unrewritable_verbatim_item_fails_closed_403", func(t *testing.T) {
+		t.Parallel()
+		p, err := New(Config{
+			Enabled:        true,
+			Mode:           ModeNativeOnly,
+			AllowedDomains: []string{"docs.example.com"},
+		}, loopbackDeps())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var item schemas.ResponsesMessage
+		if err := json.Unmarshal([]byte(`{"type":"configuration_update","tools":[{"type":"web_search"}]}`), &item); err != nil {
+			t.Fatal(err)
+		}
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		req := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.OpenAI,
+				Model:    "gpt-4o-mini",
+				Input:    []schemas.ResponsesMessage{item},
+			},
+		}
+		if _, sc, _ := p.PreLLMHook(ctx, req); sc == nil || *sc.Error.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for unrewritable verbatim search item under domain filter, got %+v", sc)
+		}
+	})
 }

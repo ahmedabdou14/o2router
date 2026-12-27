@@ -66,3 +66,54 @@ func TestJWTSensitivityAndShadow(t *testing.T) {
 		t.Fatal("expected shadow suppressed")
 	}
 }
+
+func TestProtectedExtraParamsRebindAndRestore(t *testing.T) {
+	t.Parallel()
+
+	ctx := newMapCtx()
+	extra1 := map[string]any{}
+	SetProtectedExtraParam(ctx, extra1, "disable_search", true)
+	SetProtectedExtraParam(ctx, extra1, "search_domain_filter", []string{"docs.example.com"})
+
+	if !IsProtectedExtraParam(ctx, "disable_search", true) {
+		t.Fatal("expected disable_search=true to be protected")
+	}
+	if IsProtectedExtraParam(ctx, "disable_search", false) {
+		t.Fatal("spoofed disable_search=false must not match protected value")
+	}
+	if !IsProtectedExtraParam(ctx, "search_domain_filter", []string{"docs.example.com"}) {
+		t.Fatal("expected exact search_domain_filter slice to be protected")
+	}
+	if IsProtectedExtraParam(ctx, "search_domain_filter", []string{"evil.test"}) {
+		t.Fatal("spoofed search_domain_filter must not match protected value")
+	}
+
+	// Simulate cachesalt detaching ExtraParams into a new map.
+	extra2 := map[string]any{"cache_salt": "abc"}
+	RebindProtectedExtraParams(ctx, extra2)
+	if v, ok := extra2["disable_search"].(bool); !ok || !v {
+		t.Fatalf("expected RebindProtectedExtraParams to stamp disable_search on new map, got %+v", extra2)
+	}
+
+	// Simulate Perplexity converter deleting both keys in place on Turn 1.
+	delete(extra2, "disable_search")
+	delete(extra2, "search_domain_filter")
+	RestoreForRetry(ctx)
+	if v, ok := extra2["disable_search"].(bool); !ok || !v {
+		t.Fatalf("expected RestoreForRetry to restore disable_search on rebound map, got %+v", extra2)
+	}
+	if got, _ := extra2["search_domain_filter"].([]string); len(got) != 1 || got[0] != "docs.example.com" {
+		t.Fatalf("expected RestoreForRetry to restore search_domain_filter, got %+v", extra2)
+	}
+
+	DeleteProtectedExtraParam(ctx, "search_domain_filter")
+	if IsProtectedExtraParam(ctx, "search_domain_filter", []string{"docs.example.com"}) {
+		t.Fatal("deleted protected param must no longer match")
+	}
+
+	// Clearing retry restore clears protected extra params for next attempt.
+	SetRetryRestore(ctx, nil)
+	if IsProtectedExtraParam(ctx, "disable_search", true) {
+		t.Fatal("expected SetRetryRestore(ctx, nil) to clear protected extra params")
+	}
+}

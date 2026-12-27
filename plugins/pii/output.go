@@ -55,6 +55,7 @@ var (
 	errOutputStream      = errors.New("pii: stream cannot be held for inspection")
 	errOutputPanic       = errors.New("pii: panic during output inspection")
 	errOutputDropped     = errors.New("pii: output already withheld")
+	errOutputSkipChunk   = errors.New("pii: skip dropped annotation event")
 	errOutputTooLong     = errors.New("pii: held output is too long")
 	errOutputReopened    = errors.New("pii: stream went on after it closed a field")
 	errAnalyzerContract  = errors.New("pii: analyzer returned an invalid result")
@@ -282,6 +283,9 @@ func (p *Plugin) guardOutput(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 	}()
 	settle.ObservePrePII(ctx, resp, bifrostErr)
 	if resp == nil {
+		if isSkipStreamError(bifrostErr) {
+			return nil, bifrostErr
+		}
 		return nil, p.guardError(ctx, a, holder, bifrostErr)
 	}
 	if a == nil || holder == nil || holder.get() == nil {
@@ -291,6 +295,8 @@ func (p *Plugin) guardOutput(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 	switch {
 	case errors.Is(err, errOutputDropped):
 		return nil, droppedChunk()
+	case errors.Is(err, errOutputSkipChunk):
+		return nil, skipStreamChunk()
 	case err != nil:
 		return p.outputFailure(ctx, a, resp, bifrostErr, err)
 	case !g.enforces():

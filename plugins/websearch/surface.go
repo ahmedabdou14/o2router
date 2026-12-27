@@ -129,6 +129,7 @@ type surfaceReport struct {
 	hasCodeInterpreterOrShell  bool
 	hasContainerIDReplay       bool
 	hasAnthropicCodeExecSearch bool
+	hasUnrewritableRawSearch   bool
 	forcedSearch               bool
 	forcedChoice               bool
 	forcedSpecificFunc         bool
@@ -1203,7 +1204,44 @@ func scanItemEmbeddedRawTools(msg *schemas.ResponsesMessage, opts scanOptions, r
 				"Invalid tools array inside verbatim input item.")
 			return
 		}
-		scanRawToolsArrayJSON(toolsRaw, opts, rep)
+		var sub surfaceReport
+		scanRawToolsArrayJSON(toolsRaw, opts, &sub)
+		mergeSubSurfaceReport(rep, sub)
+		if sub.hasNativeToolSearch && !isRewritableEmbeddedToolsItem(msg) {
+			rep.hasUnrewritableRawSearch = true
+		}
+	}
+}
+
+func isRewritableEmbeddedToolsItem(msg *schemas.ResponsesMessage) bool {
+	if msg == nil || msg.Type == nil {
+		return false
+	}
+	switch *msg.Type {
+	case schemas.ResponsesMessageTypeAdditionalTools:
+		return len(msg.AdditionalTools) > 0
+	case schemas.ResponsesMessageTypeToolSearchOutput:
+		return len(msg.ToolSearchOutputTools) > 0
+	default:
+		return false
+	}
+}
+
+func mergeSubSurfaceReport(dst *surfaceReport, sub surfaceReport) {
+	dst.hasSearchSurface = dst.hasSearchSurface || sub.hasSearchSurface
+	dst.hasNativeToolSearch = dst.hasNativeToolSearch || sub.hasNativeToolSearch
+	dst.hasImplicitModelSearch = dst.hasImplicitModelSearch || sub.hasImplicitModelSearch
+	dst.hasColonOnline = dst.hasColonOnline || sub.hasColonOnline
+	dst.hasNova2History = dst.hasNova2History || sub.hasNova2History
+	dst.hasClientWebSearchFunc = dst.hasClientWebSearchFunc || sub.hasClientWebSearchFunc
+	dst.hasHostedWebSearchTool = dst.hasHostedWebSearchTool || sub.hasHostedWebSearchTool
+	dst.hasPreviewWebSearchTool = dst.hasPreviewWebSearchTool || sub.hasPreviewWebSearchTool
+	dst.hasCodeInterpreterOrShell = dst.hasCodeInterpreterOrShell || sub.hasCodeInterpreterOrShell
+	dst.hasContainerIDReplay = dst.hasContainerIDReplay || sub.hasContainerIDReplay
+	dst.hasAnthropicCodeExecSearch = dst.hasAnthropicCodeExecSearch || sub.hasAnthropicCodeExecSearch
+	dst.hasUnrewritableRawSearch = dst.hasUnrewritableRawSearch || sub.hasUnrewritableRawSearch
+	if sub.denied() {
+		dst.setDeny(sub.denyStatus, sub.denyCode, sub.denyMsg)
 	}
 }
 
@@ -1362,18 +1400,31 @@ func isSafeContextManagementEdit(typ string) bool {
 		strings.HasPrefix(t, "clear_thinking_")
 }
 
+func scanExtraParamsTools(extra map[string]any, opts scanOptions, rep *surfaceReport) {
+	toolsVal, ok := extra["tools"]
+	if !ok || toolsVal == nil {
+		return
+	}
+	raw, err := json.Marshal(toolsVal)
+	if err != nil {
+		return
+	}
+	var sub surfaceReport
+	scanRawToolsArrayJSON(raw, opts, &sub)
+	mergeSubSurfaceReport(rep, sub)
+	if sub.hasNativeToolSearch {
+		rep.hasUnrewritableRawSearch = true
+	}
+}
+
 func scanExtraParams(req *schemas.BifrostRequest, opts scanOptions, rep *surfaceReport) {
 	extra := requestExtraParams(req)
 	if len(extra) == 0 {
 		return
 	}
-	if toolsVal, ok := extra["tools"]; ok && toolsVal != nil {
-		if raw, err := json.Marshal(toolsVal); err == nil {
-			scanRawToolsArrayJSON(raw, opts, rep)
-			if rep.denied() {
-				return
-			}
-		}
+	scanExtraParamsTools(extra, opts, rep)
+	if rep.denied() {
+		return
 	}
 	if !opts.restrictive {
 		markNonRestrictiveExtraSearch(extra, rep)
@@ -1569,8 +1620,18 @@ func canSuppressImplicitSearch(baseProvider schemas.ModelProvider, isResponses b
 	return true
 }
 
-func resolveNativeCapabilities(baseProvider schemas.ModelProvider, isResponses bool, model string, hasPreviewTool bool) nativeSearchCaps {
-	switch baseProvider {
+// effectiveSearchWireProvider maps providers whose outbound wire format
+// switches to Anthropic Messages when targeting Claude models (Azure Foundry
+// Claude and Vertex AI Claude).
+func effectiveSearchWireProvider(ctx *schemas.BifrostContext, baseProvider schemas.ModelProvider, model string) schemas.ModelProvider {
+	if (baseProvider == schemas.Azure || baseProvider == schemas.Vertex) && schemas.IsAnthropicModelFamily(ctx, model) {
+		return schemas.Anthropic
+	}
+	return baseProvider
+}
+
+func resolveNativeCapabilities(ctx *schemas.BifrostContext, baseProvider schemas.ModelProvider, isResponses bool, model string, hasPreviewTool bool) nativeSearchCaps {
+	switch effectiveSearchWireProvider(ctx, baseProvider, model) {
 	case schemas.OpenAI, schemas.Azure:
 		return resolveOpenAINativeCaps(isResponses, hasPreviewTool)
 	case schemas.Anthropic:
@@ -1698,7 +1759,7 @@ func validateForcedChoice(
 		return true, ""
 	}
 	isResponses := req.ResponsesRequest != nil
-	switch baseProvider {
+	switch effectiveSearchWireProvider(ctx, baseProvider, model) {
 	case schemas.OpenAI, schemas.Azure:
 		if !forcedToolChoice(caps, schemas.DefaultSupportsForcedToolChoice(model)) {
 			return false, "Forced tool choice is not supported for this OpenAI/Azure model."

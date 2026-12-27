@@ -76,10 +76,40 @@ func clampInt(v, lo, hi int) int {
 	return v
 }
 
+func replKeyBounds(repl map[string]string) (maxKeyLen int, hasInnerLT bool) {
+	for k := range repl {
+		if len(k) > maxKeyLen {
+			maxKeyLen = len(k)
+		}
+		if len(k) > 1 && strings.IndexByte(k[1:], '<') >= 0 {
+			hasInnerLT = true
+		}
+	}
+	return maxKeyLen, hasInnerLT
+}
+
+func scanPlaceholderSpan(orig string, start, limit int, hasInnerLT bool) (end, nextStart int) {
+	for j := start + 1; j < limit; j++ {
+		switch orig[j] {
+		case '>':
+			return j + 1, -1
+		case '<':
+			if !hasInnerLT {
+				return -1, j
+			}
+		}
+	}
+	return -1, -1
+}
+
 // replaceWithEdits replaces every placeholder key present in repl and returns
-// the resulting string along with sorted UTF-8 byte edits.
+// the resulting string along with sorted UTF-8 byte edits in linear time.
 func replaceWithEdits(orig string, repl map[string]string) (string, []textEdit) {
 	if len(repl) == 0 || strings.IndexByte(orig, '<') < 0 {
+		return orig, nil
+	}
+	maxKeyLen, hasInnerLT := replKeyBounds(repl)
+	if maxKeyLen < 2 {
 		return orig, nil
 	}
 	var b strings.Builder
@@ -91,30 +121,36 @@ func replaceWithEdits(orig string, repl map[string]string) (string, []textEdit) 
 			break
 		}
 		start := i + lt
-		gt := strings.IndexByte(orig[start+1:], '>')
-		if gt < 0 {
-			break
-		}
-		end := start + 1 + gt + 1
-		if val, ok := repl[orig[start:end]]; ok {
-			if b.Len() == 0 {
-				b.Grow(len(orig))
+		limit := min(len(orig), start+maxKeyLen)
+		end, nextStart := scanPlaceholderSpan(orig, start, limit, hasInnerLT)
+		if end > 0 {
+			if val, ok := repl[orig[start:end]]; ok {
+				if b.Len() == 0 {
+					b.Grow(len(orig))
+				}
+				b.WriteString(orig[at:start])
+				newStart := b.Len()
+				b.WriteString(val)
+				edits = append(edits, textEdit{
+					origStart: start,
+					origEnd:   end,
+					newStart:  newStart,
+					newEnd:    b.Len(),
+				})
+				at, i = end, end
+				continue
 			}
-			b.WriteString(orig[at:start])
-			newStart := b.Len()
-			b.WriteString(val)
-			newEnd := b.Len()
-			edits = append(edits, textEdit{
-				origStart: start,
-				origEnd:   end,
-				newStart:  newStart,
-				newEnd:    newEnd,
-			})
-			at = end
-			i = end
-			continue
 		}
-		i = start + 1
+		switch {
+		case nextStart >= 0:
+			i = nextStart
+		case !hasInnerLT && end > 0:
+			i = end
+		case !hasInnerLT:
+			i = limit
+		default:
+			i = start + 1
+		}
 	}
 	if len(edits) == 0 {
 		return orig, nil

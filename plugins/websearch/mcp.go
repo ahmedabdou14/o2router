@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -70,7 +71,8 @@ func (p *Plugin) PreMCPHook(
 		return req, buildMCPToolResult(req, rawTool, deniedMsg, true), nil
 	}
 
-	if !p.consumeSearchBudget(ctx, decision, eff, toolSpec) {
+	used, ok := p.consumeSearchBudget(ctx, decision, eff, toolSpec)
+	if !ok {
 		p.recordBackendCall(modelTool, "", "budget_exceeded")
 		return req, buildMCPToolResult(req, rawTool, "search budget exceeded", true), nil
 	}
@@ -92,7 +94,7 @@ func (p *Plugin) PreMCPHook(
 		return req, buildMCPToolResult(req, rawTool, msg, true), nil
 	}
 
-	return req, p.executeBoundedSearch(ctx, req, decision, rawTool, modelTool, searchReq), nil
+	return req, p.executeBoundedSearch(ctx, req, decision, rawTool, modelTool, searchReq, used), nil
 }
 
 // PostMCPHook passes MCP responses through unchanged.
@@ -224,12 +226,7 @@ func applySpecDomainFilters(eff EffectivePolicy, spec SyntheticToolSpec) Effecti
 	return eff
 }
 
-func (p *Plugin) consumeSearchBudget(
-	ctx *schemas.BifrostContext,
-	decision *attemptDecision,
-	eff EffectivePolicy,
-	spec SyntheticToolSpec,
-) bool {
+func effectiveSearchBudget(decision *attemptDecision, eff EffectivePolicy, spec SyntheticToolSpec) int {
 	budget := eff.GatewayBudget()
 	if spec.MaxUses != nil && *spec.MaxUses < budget {
 		budget = *spec.MaxUses
@@ -237,13 +234,26 @@ func (p *Plugin) consumeSearchBudget(
 	if decision != nil && decision.clientOpts.maxUses != nil && *decision.clientOpts.maxUses < budget {
 		budget = *decision.clientOpts.maxUses
 	}
+	return budget
+}
+
+func (p *Plugin) consumeSearchBudget(
+	ctx *schemas.BifrostContext,
+	decision *attemptDecision,
+	eff EffectivePolicy,
+	spec SyntheticToolSpec,
+) (int, bool) {
+	budget := effectiveSearchBudget(decision, eff, spec)
 	if budget <= 0 {
-		return false
+		return 0, false
 	}
+	var used int
 	if state, _ := ctx.Value(requestStateKey{}).(*requestState); state != nil {
-		return int(state.usesCount.Add(1)) <= budget
+		used = int(state.usesCount.Add(1))
+	} else {
+		used = int(decision.fallbackUses.Add(1))
 	}
-	return int(decision.fallbackUses.Add(1)) <= budget
+	return used, used <= budget
 }
 
 func (p *Plugin) parseSearchToolArgs(
@@ -381,11 +391,16 @@ func (p *Plugin) recheckLiveBackends(
 	decision *attemptDecision,
 	rawTool, modelTool string,
 	searchReq SearchRequest,
+	used int,
 ) (EffectivePolicy, SearchRequest, []registeredBackend, *schemas.MCPPluginShortCircuit) {
 	liveEff, liveSpec, deniedMsg := p.tightenMidLoopPolicy(ctx, decision, modelTool)
 	if deniedMsg != "" {
 		p.recordBackendCall(modelTool, "", "policy_denied")
 		return liveEff, searchReq, nil, buildMCPToolResult(req, rawTool, deniedMsg, true)
+	}
+	if used > effectiveSearchBudget(decision, liveEff, liveSpec) {
+		p.recordBackendCall(modelTool, "", "budget_exceeded")
+		return liveEff, searchReq, nil, buildMCPToolResult(req, rawTool, "search budget exceeded under live policy", true)
 	}
 	var denyAll bool
 	searchReq, denyAll = narrowSearchRequestForPolicy(searchReq, liveEff)
@@ -411,6 +426,7 @@ func (p *Plugin) buildLiveChainDispatch(
 	decision *attemptDecision,
 	modelTool string,
 	backends []registeredBackend,
+	used int,
 	attemptRecorded *atomic.Bool,
 ) *chainDispatch {
 	return &chainDispatch{
@@ -419,6 +435,9 @@ func (p *Plugin) buildLiveChainDispatch(
 			curEff, curSpec, msg := p.tightenMidLoopPolicy(ctx, decision, modelTool)
 			if msg != "" {
 				return SearchRequest{}, false, errors.New(msg)
+			}
+			if used > effectiveSearchBudget(decision, curEff, curSpec) {
+				return SearchRequest{}, false, errors.New("search budget exceeded under live policy")
 			}
 			curChain := resolveToolChainFor(curEff.Chain, curSpec, decision.overrideChain)
 			if !slices.Contains(curChain, backendName) {
@@ -449,6 +468,7 @@ func (p *Plugin) executeBoundedSearch(
 	decision *attemptDecision,
 	rawTool, modelTool string,
 	searchReq SearchRequest,
+	used int,
 ) *schemas.MCPPluginShortCircuit {
 	start := p.now()
 	callCtx, cancel := context.WithTimeout(ctx, p.cfg.PerCallTimeout)
@@ -461,17 +481,24 @@ func (p *Plugin) executeBoundedSearch(
 		return buildMCPToolResult(req, rawTool, cancelledErrorText(callCtx.Err()), true)
 	}
 
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			p.recordInFlight(-1)
+			<-p.searchSem
+		})
+	}
+
 	handedOff := false
 	p.recordInFlight(1)
 	defer func() {
 		if !handedOff {
-			p.recordInFlight(-1)
-			<-p.searchSem
+			release()
 		}
 	}()
 
 	// Re-check live policy after semaphore wait before marking executed or launching work.
-	eff, searchReq, backends, denied := p.recheckLiveBackends(ctx, req, decision, rawTool, modelTool, searchReq)
+	eff, searchReq, backends, denied := p.recheckLiveBackends(ctx, req, decision, rawTool, modelTool, searchReq, used)
 	if denied != nil {
 		return denied
 	}
@@ -481,7 +508,7 @@ func (p *Plugin) executeBoundedSearch(
 	}
 
 	var attemptRecorded atomic.Bool
-	dispatch := p.buildLiveChainDispatch(ctx, decision, modelTool, backends, &attemptRecorded)
+	dispatch := p.buildLiveChainDispatch(ctx, decision, modelTool, backends, used, &attemptRecorded)
 	dispatchCtx := context.WithValue(callCtx, chainDispatchKey{}, dispatch)
 
 	ch := make(chan backendCallResult, 1)
@@ -492,20 +519,22 @@ func (p *Plugin) executeBoundedSearch(
 				p.logger.Error("websearch backend recovered panic",
 					"tool", modelTool,
 					"panic_type", fmt.Sprintf("%T", r))
+				release()
 				ch <- backendCallResult{err: errors.New("search backend panicked")}
+				return
 			}
 			// Hold the semaphore slot until the backend goroutine genuinely exits
 			// so misbehaving backends that ignore ctx.Done() cannot spawn unboundedly.
-			p.recordInFlight(-1)
-			<-p.searchSem
+			release()
 		}()
 		resp, err := p.chainExec.Search(dispatchCtx, searchReq)
+		release()
 		ch <- backendCallResult{resp: resp, err: err}
 	}()
 
 	select {
 	case res := <-ch:
-		return p.finishSearchResult(ctx, req, decision, rawTool, modelTool, eff, searchReq, res, p.now().Sub(start), attemptRecorded.Load())
+		return p.finishSearchResult(ctx, req, decision, rawTool, modelTool, eff, searchReq, used, res, p.now().Sub(start), attemptRecorded.Load())
 	case <-callCtx.Done():
 		p.abandonedCount.Add(1)
 		if p.metrics.backendAbandonedTotal != nil {
@@ -520,6 +549,46 @@ func (p *Plugin) executeBoundedSearch(
 	}
 }
 
+func (p *Plugin) failSearchResult(
+	req *schemas.BifrostMCPRequest,
+	decision *attemptDecision,
+	callID, rawTool, modelTool, provider, query, status, msg string,
+	latency time.Duration,
+	recordBackend bool,
+) *schemas.MCPPluginShortCircuit {
+	decision.recordSearchCall(callID, query, "failed", nil)
+	if recordBackend {
+		p.recordBackendCall(modelTool, provider, status)
+	}
+	p.logSearchAudit("gateway", provider, modelTool, 0, status, latency)
+	return buildMCPToolResult(req, rawTool, msg, true)
+}
+
+func (p *Plugin) validateLiveResultPolicy(
+	ctx *schemas.BifrostContext,
+	decision *attemptDecision,
+	modelTool, provider string,
+	searchReq SearchRequest,
+	used int,
+) (SearchRequest, string, string) {
+	liveEff, liveSpec, deniedMsg := p.tightenMidLoopPolicy(ctx, decision, modelTool)
+	if deniedMsg != "" {
+		return SearchRequest{}, "policy_denied", deniedMsg
+	}
+	if used > effectiveSearchBudget(decision, liveEff, liveSpec) {
+		return SearchRequest{}, "budget_exceeded", "search budget exceeded under live policy"
+	}
+	liveChain := resolveToolChainFor(liveEff.Chain, liveSpec, decision.overrideChain)
+	if entry, ok := p.backends[provider]; !ok || !slices.Contains(liveChain, provider) || (liveEff.VPCOnly && !entry.vpcSafe) {
+		return SearchRequest{}, "policy_denied", "search provider denied by live policy"
+	}
+	finalReq, denyAll := narrowSearchRequestForPolicy(searchReq, liveEff)
+	if denyAll {
+		return SearchRequest{}, "policy_denied", "search denied by live domain policy"
+	}
+	return finalReq, "", ""
+}
+
 func (p *Plugin) finishSearchResult(
 	ctx *schemas.BifrostContext,
 	req *schemas.BifrostMCPRequest,
@@ -527,10 +596,12 @@ func (p *Plugin) finishSearchResult(
 	rawTool, modelTool string,
 	eff EffectivePolicy,
 	searchReq SearchRequest,
+	used int,
 	res backendCallResult,
 	latency time.Duration,
 	attemptRecorded bool,
 ) *schemas.MCPPluginShortCircuit {
+	_ = eff
 	callID := ""
 	if ptr := extractToolCallID(req); ptr != nil {
 		callID = *ptr
@@ -548,37 +619,18 @@ func (p *Plugin) finishSearchResult(
 		case "cancelled":
 			msg = "search cancelled"
 		}
-		decision.recordSearchCall(callID, searchReq.Query, "failed", nil)
-		if !attemptRecorded {
-			p.recordBackendCall(modelTool, provider, status)
-		}
-		p.logSearchAudit("gateway", provider, modelTool, 0, status, latency)
-		return buildMCPToolResult(req, rawTool, msg, true)
+		return p.failSearchResult(req, decision, callID, rawTool, modelTool, provider, searchReq.Query, status, msg, latency, !attemptRecorded)
 	}
 	if provider == "" {
-		decision.recordSearchCall(callID, searchReq.Query, "failed", nil)
-		p.recordBackendCall(modelTool, "", "invalid_provider")
-		p.logSearchAudit("gateway", "", modelTool, 0, "invalid_provider", latency)
-		return buildMCPToolResult(req, rawTool, "web search backend returned unregistered provider", true)
+		return p.failSearchResult(req, decision, callID, rawTool, modelTool, "", searchReq.Query, "invalid_provider", "web search backend returned unregistered provider", latency, true)
 	}
 
-	// Re-tighten live policy before returning results so mid-flight revocations
-	// or domain tightening cannot leak disallowed URLs into model context.
-	liveEff, _, deniedMsg := p.tightenMidLoopPolicy(ctx, decision, modelTool)
-	if deniedMsg != "" {
-		decision.recordSearchCall(callID, searchReq.Query, "failed", nil)
-		p.recordBackendCall(modelTool, provider, "policy_denied")
-		p.logSearchAudit("gateway", provider, modelTool, 0, "policy_denied", latency)
-		return buildMCPToolResult(req, rawTool, deniedMsg, true)
+	// Re-tighten live policy, budget, and provider/VPC eligibility before returning
+	// results so mid-flight revocations cannot leak disallowed URLs or providers.
+	finalReq, failStatus, failMsg := p.validateLiveResultPolicy(ctx, decision, modelTool, provider, searchReq, used)
+	if failMsg != "" {
+		return p.failSearchResult(req, decision, callID, rawTool, modelTool, provider, searchReq.Query, failStatus, failMsg, latency, true)
 	}
-	finalReq, denyAll := narrowSearchRequestForPolicy(searchReq, liveEff)
-	if denyAll {
-		decision.recordSearchCall(callID, searchReq.Query, "failed", nil)
-		p.recordBackendCall(modelTool, provider, "policy_denied")
-		p.logSearchAudit("gateway", provider, modelTool, 0, "policy_denied", latency)
-		return buildMCPToolResult(req, rawTool, "search denied by live domain policy", true)
-	}
-	_ = eff
 
 	encoded, kept := sanitizeResultsDetailed(
 		res.resp,

@@ -1994,7 +1994,7 @@ func (lc *Lifecycle) isUnobservedNonFinalStreamChunk(ctx *schemas.BifrostContext
 	if !lc.isStream.Load() || !lc.EnteredWorker() || bifrost.IsFinalChunk(ctx) || prePIIErrSnap != nil {
 		return false
 	}
-	return bifrostErr == nil || (ctx.Err() == nil && isPIIOutputNonFinalChunk(bifrostErr))
+	return bifrostErr == nil || isDroppedChunk(bifrostErr) || (ctx.Err() == nil && isPIIOutputNonFinalChunk(bifrostErr))
 }
 
 func (lc *Lifecycle) resolveEffectivePostHookSnap(

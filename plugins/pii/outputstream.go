@@ -702,7 +702,7 @@ func (s *streamInspection) event(in *schemas.BifrostResponsesStreamResponse, fin
 		*text = out
 		s.windowed[*out] = true
 		if !final {
-			if err := s.remapEventAnnotation(&e); err != nil {
+			if _, err := s.remapEventAnnotation(&e); err != nil {
 				return nil, nil, err
 			}
 			return &e, nil, nil
@@ -716,8 +716,12 @@ func (s *streamInspection) event(in *schemas.BifrostResponsesStreamResponse, fin
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := s.remapEventAnnotation(&e); err != nil {
+	droppedAnn, err := s.remapEventAnnotation(&e)
+	if err != nil {
 		return nil, nil, err
+	}
+	if droppedAnn && !final && len(tails) == 0 && e.Type == schemas.ResponsesStreamResponseTypeOutputTextAnnotationAdded {
+		return nil, nil, errOutputSkipChunk
 	}
 	return &e, tails, nil
 }
@@ -758,14 +762,14 @@ func (s *streamInspection) resolveResponsesField(e *schemas.BifrostResponsesStre
 	return exact
 }
 
-func (s *streamInspection) remapEventAnnotation(e *schemas.BifrostResponsesStreamResponse) error {
+func (s *streamInspection) remapEventAnnotation(e *schemas.BifrostResponsesStreamResponse) (bool, error) {
 	if s.p.output.mode != OutputRedact || e.Annotation == nil || e.Annotation.Type != urlCitationType {
-		return nil
+		return false, nil
 	}
 	f := s.resolveResponsesField(e)
 	edits, newLen, pending, err := s.effectiveStreamEdits(f)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if pending != "" {
 		if s.pending == nil {
@@ -774,15 +778,17 @@ func (s *streamInspection) remapEventAnnotation(e *schemas.BifrostResponsesStrea
 		s.pending[carryKey{field: f.name}] = pending
 	}
 	if len(edits) == 0 {
-		return nil
+		return false, nil
 	}
 	remapped, changed, keep := remapResponsesAnnotation(e.Annotation, edits, newLen, true)
 	if !keep {
 		e.Annotation = nil
-	} else if changed {
+		return true, nil
+	}
+	if changed {
 		e.Annotation = remapped
 	}
-	return nil
+	return false, nil
 }
 
 // closeFields takes the rest of every field that e, the cleaned copy of in, ends.
@@ -971,4 +977,12 @@ func droppedChunk() *schemas.BifrostError {
 	err := outputError(http.StatusUnprocessableEntity, outputCodeBlocked, "The model response was withheld.")
 	err.StreamControl = &schemas.StreamControl{SkipStream: new(true)}
 	return err
+}
+
+func skipStreamChunk() *schemas.BifrostError {
+	return &schemas.BifrostError{StreamControl: &schemas.StreamControl{SkipStream: new(true)}}
+}
+
+func isSkipStreamError(err *schemas.BifrostError) bool {
+	return err != nil && err.StreamControl != nil && err.StreamControl.SkipStream != nil && *err.StreamControl.SkipStream
 }

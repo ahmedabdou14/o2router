@@ -105,3 +105,45 @@ func TestFallbacksContinue(t *testing.T) {
 		})
 	}
 }
+
+func TestReportedTracksWebSearchCallsAcrossChunks(t *testing.T) {
+	t.Parallel()
+	ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+	var r settle.Reported
+
+	// Two completed native web_search_call stream events without token usage.
+	for range 2 {
+		r.Observe(ctx, &schemas.BifrostResponse{
+			ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+				Type: schemas.ResponsesStreamResponseTypeWebSearchCallCompleted,
+			},
+		}, true)
+	}
+	if got := r.LastWebSearchCalls(); got != 2 {
+		t.Fatalf("LastWebSearchCalls after stream search events = %d, want 2", got)
+	}
+
+	// Explicit ToolUsage chunk with zero tokens raises the observed maximum.
+	r.Observe(ctx, &schemas.BifrostResponse{
+		ChatResponse: &schemas.BifrostChatResponse{
+			Usage: &schemas.BifrostLLMUsage{
+				ToolUsage: &schemas.ToolUsage{
+					WebSearch: &schemas.WebSearchToolUsage{NumRequests: 3},
+				},
+			},
+		},
+	}, true)
+	if got := r.LastWebSearchCalls(); got != 3 {
+		t.Fatalf("LastWebSearchCalls after ToolUsage chunk = %d, want 3", got)
+	}
+
+	// Later token-bearing chunk without search items must not erase the count.
+	r.Observe(ctx, &schemas.BifrostResponse{
+		ChatResponse: &schemas.BifrostChatResponse{
+			Usage: &schemas.BifrostLLMUsage{PromptTokens: 10, CompletionTokens: 5},
+		},
+	}, true)
+	if got := r.LastWebSearchCalls(); got != 3 {
+		t.Fatalf("LastWebSearchCalls after token chunk = %d, want 3", got)
+	}
+}

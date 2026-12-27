@@ -842,11 +842,20 @@ func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 	return req, nil, nil
 }
 
+func isSkipStreamControl(err *schemas.BifrostError) bool {
+	return err != nil && err.StreamControl != nil &&
+		err.StreamControl.SkipStream != nil && *err.StreamControl.SkipStream
+}
+
+func isUnscoredStreamDefer(att *attemptMeta, streamEnd bool, resp *schemas.BifrostResponse) bool {
+	return att.isStream && !streamEnd && !isRealStreamOutput(resp)
+}
+
 // PostLLMHook feeds observed attempt latency (or TTFT on first real stream output)
 // and upstream health outcomes into the adaptive EWMA tracker and circuit breaker,
 // and dispatches opt-in non-streaming shadow mirroring after a successful response.
 func (p *Plugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
-	if ctx == nil {
+	if ctx == nil || isSkipStreamControl(bifrostErr) {
 		return resp, bifrostErr, nil
 	}
 	st, _ := ctx.Value(routeCtxKey{}).(*routeState)
@@ -876,7 +885,7 @@ func (p *Plugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 	}
 
 	streamEnd, _ := ctx.Value(schemas.BifrostContextKeyStreamEndIndicator).(bool)
-	if att.isStream && !streamEnd && !isRealStreamOutput(resp) {
+	if isUnscoredStreamDefer(att, streamEnd, resp) {
 		att.mu.Unlock()
 		return resp, bifrostErr, nil
 	}

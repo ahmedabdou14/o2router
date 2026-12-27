@@ -993,9 +993,9 @@ func (p *Plugin) recordStreamChunkBody(ctx *schemas.BifrostContext, rec *usageRe
 	if p.getTokenCounter() != nil {
 		appendStreamDeltas(rec, resp, p.maxTextBytes)
 	}
+	rec.reported.Observe(ctx, resp, true)
 	pendingTTFT := settle.StreamFirstTokenPending(ctx)
 	if settle.HasOutput(resp) {
-		rec.reported.Observe(ctx, resp, true)
 		if pendingTTFT {
 			rec.sawOutputBeforeHandoff.Store(true)
 		} else {
@@ -1325,6 +1325,7 @@ type terminalPlan struct {
 	snap                 settle.AccountingSnapshot
 	reportedUsage        *schemas.BifrostLLMUsage
 	reportedCost         int64
+	reportedWebSearch    int
 	wastedIn             int
 	wastedOut            int
 	wastedCost           int64
@@ -1586,6 +1587,7 @@ func (p *Plugin) finalizePlanLocked(
 	plan.outcome = outcome
 	plan.snap = snap
 	plan.reportedUsage, plan.reportedCost = rec.reported.Last()
+	plan.reportedWebSearch = rec.reported.LastWebSearchCalls()
 	if !willEmit {
 		rec.wastedIn, rec.wastedOut, rec.wastedCost = 0, 0, 0
 		return plan
@@ -1665,7 +1667,11 @@ func resolveFailedAttemptBillingLocked(
 	if attemptSeq != 0 {
 		rec.foldedAttemptSeq = attemptSeq
 	}
-	return nil, effU, effCost, settle.WebSearchCalls(nil, bifrostErr), false
+	effWS := settle.WebSearchCalls(nil, bifrostErr)
+	if repWS := rec.reported.LastWebSearchCalls(); repWS > effWS {
+		effWS = repWS
+	}
+	return nil, effU, effCost, effWS, false
 }
 
 func consumeHeldFailedAttemptLocked(rec *usageRecord, attemptSeq uint64, lc *settle.Lifecycle) (*schemas.BifrostResponse, *schemas.BifrostLLMUsage, int64, int, bool) {
@@ -1783,10 +1789,11 @@ func (p *Plugin) finishRecordSnap(ctx *schemas.BifrostContext, rec *usageRecord,
 	ev.servedRoute(ctx, snap.Resp, snap.Err)
 	p.maybeTokenizeCancelled(ctx, rec, &ev, u)
 	ev.ImageCount = plan.termImgs
+	nativeWS := max(snapNativeWebSearchCalls(snap), plan.reportedWebSearch)
 	if !isStreamFailedOrCancelled {
-		ev.recordResponseUnits(snap.Resp, snap.Err, snap.WebSearchCalls)
-	} else if n := snapNativeWebSearchCalls(snap); n > 0 {
-		ev.WebSearchCalls += n
+		ev.recordResponseUnits(snap.Resp, snap.Err, nativeWS)
+	} else if nativeWS > 0 {
+		ev.WebSearchCalls += nativeWS
 	}
 	p.emit(ev)
 }

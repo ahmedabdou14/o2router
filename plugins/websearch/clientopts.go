@@ -66,8 +66,8 @@ func extractClientSearchOptions(req *schemas.BifrostRequest, wire wireProtocol, 
 	switch {
 	case req.ChatRequest != nil && req.ChatRequest.Params != nil:
 		err = opts.extractChat(req.ChatRequest.Params, nowFn)
-	case req.ResponsesRequest != nil && req.ResponsesRequest.Params != nil:
-		err = opts.extractResponses(req.ResponsesRequest.Params, nowFn)
+	case req.ResponsesRequest != nil:
+		err = opts.extractResponses(req.ResponsesRequest, nowFn)
 	}
 	return opts, err
 }
@@ -102,14 +102,38 @@ func (o *clientSearchOptions) extractChat(params *schemas.ChatParameters, nowFn 
 	return o.extractExtraParams(params.ExtraParams)
 }
 
-func (o *clientSearchOptions) extractResponses(params *schemas.ResponsesParameters, nowFn func() time.Time) error {
-	if slices.Contains(params.Include, includeWebSearchSourcesKey) {
-		o.includeSources = true
+func (o *clientSearchOptions) extractResponses(rr *schemas.BifrostResponsesRequest, nowFn func() time.Time) error {
+	if rr.Params != nil {
+		if slices.Contains(rr.Params.Include, includeWebSearchSourcesKey) {
+			o.includeSources = true
+		}
+		if err := o.extractResponsesTools(rr.Params.Tools, nowFn); err != nil {
+			return err
+		}
+		if err := o.extractExtraParams(rr.Params.ExtraParams); err != nil {
+			return err
+		}
 	}
-	if err := o.extractResponsesTools(params.Tools, nowFn); err != nil {
-		return err
+	return o.extractResponsesEmbeddedTools(rr.Input, nowFn)
+}
+
+func (o *clientSearchOptions) extractResponsesEmbeddedTools(input []schemas.ResponsesMessage, nowFn func() time.Time) error {
+	for i := range input {
+		msg := &input[i]
+		for _, raw := range []json.RawMessage{msg.AdditionalTools, msg.ToolSearchOutputTools} {
+			if len(raw) == 0 {
+				continue
+			}
+			var tools []schemas.ResponsesTool
+			if err := json.Unmarshal(raw, &tools); err != nil {
+				continue
+			}
+			if err := o.extractResponsesTools(tools, nowFn); err != nil {
+				return err
+			}
+		}
 	}
-	return o.extractExtraParams(params.ExtraParams)
+	return nil
 }
 
 func (o *clientSearchOptions) extractResponsesTools(tools []schemas.ResponsesTool, nowFn func() time.Time) error {

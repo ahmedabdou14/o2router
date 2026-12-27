@@ -5,6 +5,8 @@ package websearchctx
 
 import (
 	"context"
+	"slices"
+	"sync"
 	"sync/atomic"
 )
 
@@ -60,25 +62,147 @@ type (
 	shadowSuppressedKey struct{}
 	trackerKey          struct{}
 	retryRestoreKey     struct{}
+	protectedExtraKey   struct{}
 )
 
 type retryRestore struct {
 	fn func()
 }
 
-// SetRetryRestore registers a callback invoked before each same-attempt
-// provider retry so mutating provider converters cannot drop policy-enforced
-// ExtraParams across retries. Pass nil to clear any prior callback on ctx.
-func SetRetryRestore(ctx Setter, fn func()) {
-	if ctx != nil {
-		ctx.SetValue(retryRestoreKey{}, retryRestore{fn: fn})
+type protectedExtraState struct {
+	mu     sync.Mutex
+	target map[string]any
+	values map[string]any
+}
+
+func cloneProtectedValue(v any) any {
+	if ss, ok := v.([]string); ok {
+		return slices.Clone(ss)
+	}
+	return v
+}
+
+func protectedValuesEqual(a, b any) bool {
+	switch bv := b.(type) {
+	case bool:
+		av, ok := a.(bool)
+		return ok && av == bv
+	case string:
+		av, ok := a.(string)
+		return ok && av == bv
+	case []string:
+		av, ok := a.([]string)
+		return ok && slices.Equal(av, bv)
+	default:
+		return false
 	}
 }
 
-// RestoreForRetry invokes the active retry-restore callback on ctx, if any.
+// SetProtectedExtraParam records a gateway-enforced ExtraParams entry on ctx,
+// binds target as the active request ExtraParams map, and writes the entry.
+// Subsequent provider converter mutations (such as Perplexity's in-place delete)
+// are restored into the currently bound target map by RestoreForRetry.
+func SetProtectedExtraParam(ctx Setter, target map[string]any, key string, val any) {
+	if ctx == nil || key == "" {
+		return
+	}
+	var st *protectedExtraState
+	if rc, ok := ctx.(context.Context); ok {
+		st, _ = rc.Value(protectedExtraKey{}).(*protectedExtraState)
+	}
+	if st == nil {
+		st = &protectedExtraState{values: map[string]any{}}
+		ctx.SetValue(protectedExtraKey{}, st)
+	}
+	st.mu.Lock()
+	if st.values == nil {
+		st.values = map[string]any{}
+	}
+	st.values[key] = cloneProtectedValue(val)
+	if target != nil {
+		st.target = target
+		target[key] = cloneProtectedValue(val)
+	}
+	st.mu.Unlock()
+}
+
+// DeleteProtectedExtraParam removes key from the set of gateway-protected
+// ExtraParams on ctx without altering other protected entries.
+func DeleteProtectedExtraParam(ctx context.Context, key string) {
+	if ctx == nil || key == "" {
+		return
+	}
+	st, _ := ctx.Value(protectedExtraKey{}).(*protectedExtraState)
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	delete(st.values, key)
+	st.mu.Unlock()
+}
+
+// RebindProtectedExtraParams updates the active ExtraParams map targeted by
+// RestoreForRetry when a downstream plugin clones or detaches Params.ExtraParams,
+// ensuring every gateway-protected key is present in target.
+func RebindProtectedExtraParams(ctx context.Context, target map[string]any) {
+	if ctx == nil || target == nil {
+		return
+	}
+	st, _ := ctx.Value(protectedExtraKey{}).(*protectedExtraState)
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	st.target = target
+	for k, v := range st.values {
+		target[k] = cloneProtectedValue(v)
+	}
+	st.mu.Unlock()
+}
+
+// IsProtectedExtraParam reports whether key and val match an exact
+// gateway-enforced ExtraParams entry stamped for this attempt.
+func IsProtectedExtraParam(ctx context.Context, key string, val any) bool {
+	if ctx == nil || key == "" {
+		return false
+	}
+	st, _ := ctx.Value(protectedExtraKey{}).(*protectedExtraState)
+	if st == nil {
+		return false
+	}
+	st.mu.Lock()
+	want, ok := st.values[key]
+	st.mu.Unlock()
+	return ok && protectedValuesEqual(val, want)
+}
+
+// SetRetryRestore registers a callback invoked before each same-attempt
+// provider retry or continuation conversion so mutating provider converters
+// cannot drop policy-enforced ExtraParams. Pass nil to clear both any callback
+// and any protected ExtraParams state on ctx.
+func SetRetryRestore(ctx Setter, fn func()) {
+	if ctx != nil {
+		ctx.SetValue(retryRestoreKey{}, retryRestore{fn: fn})
+		if fn == nil {
+			ctx.SetValue(protectedExtraKey{}, (*protectedExtraState)(nil))
+		}
+	}
+}
+
+// RestoreForRetry re-applies all gateway-protected ExtraParams into the active
+// bound ExtraParams map and invokes any registered retry-restore callback.
 func RestoreForRetry(ctx context.Context) {
 	if ctx == nil {
 		return
+	}
+	if st, _ := ctx.Value(protectedExtraKey{}).(*protectedExtraState); st != nil {
+		st.mu.Lock()
+		if st.target != nil {
+			for k, v := range st.values {
+				st.target[k] = cloneProtectedValue(v)
+			}
+		}
+		st.mu.Unlock()
 	}
 	if r, ok := ctx.Value(retryRestoreKey{}).(retryRestore); ok && r.fn != nil {
 		r.fn()

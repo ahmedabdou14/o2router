@@ -19,6 +19,7 @@ import (
 
 	"github.com/ahmedabdou14/o2router/gateway"
 	"github.com/ahmedabdou14/o2router/internal/metrictest"
+	"github.com/ahmedabdou14/o2router/internal/websearchctx"
 	"github.com/ahmedabdou14/o2router/plugin"
 	"github.com/ahmedabdou14/o2router/plugins/cachesalt"
 	"github.com/ahmedabdou14/o2router/testkit"
@@ -1053,5 +1054,105 @@ func TestCacheSalt_EndToEndInBifrost(t *testing.T) {
 	}
 	if !isValidHexSalt(saltBeta) || saltBeta == saltAlpha1 {
 		t.Fatalf("expected distinct valid hex salt for beta, got %q (alpha=%q)", saltBeta, saltAlpha1)
+	}
+}
+
+func TestProtectedWebSearchExtraParams(t *testing.T) {
+	t.Parallel()
+
+	pReject, err := cachesalt.New(cachesalt.Config{
+		Enabled:            true,
+		HMACSecret:         "test-secret-key",
+		Providers:          []string{"perplexity"},
+		StrictExtraParams:  true,
+		AllowedExtraParams: []string{"safe_key"},
+		OnDisallowed:       "reject",
+	})
+	if err != nil {
+		t.Fatalf("New reject: %v", err)
+	}
+
+	// Protected disable_search=true and search_domain_filter survive strict mode
+	// AND rebind to the cloned ExtraParams map when cachesalt stamps cache_salt.
+	ctx := ctxWithIdentity("cust-1", "", "", "")
+	origExtra := map[string]any{
+		"disable_search":       true,
+		"search_domain_filter": []string{"docs.example.com"},
+	}
+	websearchctx.SetProtectedExtraParam(ctx, origExtra, "disable_search", true)
+	websearchctx.SetProtectedExtraParam(ctx, origExtra, "search_domain_filter", []string{"docs.example.com"})
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{
+			Provider: schemas.Perplexity,
+			Model:    "sonar",
+			Params:   &schemas.ChatParameters{ExtraParams: origExtra},
+		},
+	}
+	outReq, sc, err := pReject.PreLLMHook(ctx, req)
+	if err != nil || sc != nil {
+		t.Fatalf("expected protected websearch extra params exempted, got sc=%+v err=%v", sc, err)
+	}
+	outExtra := outReq.ChatRequest.Params.ExtraParams
+	if _, hasSalt := outExtra["cache_salt"]; !hasSalt {
+		t.Fatalf("expected cache_salt stamped on cloned ExtraParams: %+v", outExtra)
+	}
+	// Simulate Bifrost Perplexity converter deleting the protected keys from the detached map.
+	delete(outExtra, "disable_search")
+	delete(outExtra, "search_domain_filter")
+	websearchctx.RestoreForRetry(ctx)
+	if ds, _ := outExtra["disable_search"].(bool); !ds {
+		t.Fatalf("RestoreForRetry did not restore disable_search into detached map: %+v", outExtra)
+	}
+	if sdf, _ := outExtra["search_domain_filter"].([]string); len(sdf) != 1 || sdf[0] != "docs.example.com" {
+		t.Fatalf("RestoreForRetry did not restore search_domain_filter into detached map: %+v", outExtra)
+	}
+
+	// Client-spoofed disable_search=false is NOT protected and must still be rejected.
+	spoofCtx := ctxWithIdentity("cust-1", "", "", "")
+	spoofReq := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{
+			Provider: schemas.Perplexity,
+			Model:    "sonar",
+			Params:   &schemas.ChatParameters{ExtraParams: map[string]any{"disable_search": false}},
+		},
+	}
+	if _, sc, _ := pReject.PreLLMHook(spoofCtx, spoofReq); sc == nil || *sc.Error.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for client-spoofed disable_search=false, got %+v", sc)
+	}
+
+	// Under on_disallowed=strip, protected params survive while disallowed keys are stripped.
+	pStrip, err := cachesalt.New(cachesalt.Config{
+		Enabled:            true,
+		HMACSecret:         "test-secret-key",
+		Providers:          []string{"perplexity"},
+		StrictExtraParams:  true,
+		AllowedExtraParams: []string{"safe_key"},
+		OnDisallowed:       "strip",
+	})
+	if err != nil {
+		t.Fatalf("New strip: %v", err)
+	}
+	stripCtx := ctxWithIdentity("cust-1", "", "", "")
+	stripExtra := map[string]any{"disable_search": true, "rogue_key": 123}
+	websearchctx.SetProtectedExtraParam(stripCtx, stripExtra, "disable_search", true)
+	stripReq := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{
+			Provider: schemas.Perplexity,
+			Model:    "sonar",
+			Params:   &schemas.ChatParameters{ExtraParams: stripExtra},
+		},
+	}
+	outStrip, sc, err := pStrip.PreLLMHook(stripCtx, stripReq)
+	if err != nil || sc != nil {
+		t.Fatalf("strip mode failed: sc=%+v err=%v", sc, err)
+	}
+	if _, hasRogue := outStrip.ChatRequest.Params.ExtraParams["rogue_key"]; hasRogue {
+		t.Fatal("expected rogue_key stripped")
+	}
+	if ds, _ := outStrip.ChatRequest.Params.ExtraParams["disable_search"].(bool); !ds {
+		t.Fatal("expected protected disable_search preserved under strip mode")
 	}
 }

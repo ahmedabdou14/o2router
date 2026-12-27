@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
 
@@ -1102,4 +1103,183 @@ func TestStreamOutputRedactAndRestoreComposesCitationOffsets(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestReplaceWithEditsLinearWorstCase(t *testing.T) {
+	t.Parallel()
+	p, err := pii.New(pii.Config{
+		Enabled:  true,
+		Mode:     pii.ModeMaskRestore,
+		Entities: []pii.Entity{pii.EntityEmail},
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	if _, sc, err := p.PreLLMHook(ctx, &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{
+			Input: []schemas.ChatMessage{{
+				Role:    schemas.ChatMessageRoleUser,
+				Content: &schemas.ChatMessageContent{ContentStr: new("Contact alice@example.com")},
+			}},
+		},
+	}); err != nil || sc != nil {
+		t.Fatalf("PreLLMHook err=%v sc=%+v", err, sc)
+	}
+
+	// 256 KiB of repeated '<' followed by one real placeholder must run in linear time.
+	payload := strings.Repeat("<", 256*1024) + "<EMAIL_ADDRESS_1>"
+	start := time.Now()
+	out, berr, err := p.PostLLMHook(ctx, &schemas.BifrostResponse{
+		ChatResponse: &schemas.BifrostChatResponse{
+			Choices: []schemas.BifrostResponseChoice{{
+				ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{
+					Message: &schemas.ChatMessage{
+						Role:    schemas.ChatMessageRoleAssistant,
+						Content: &schemas.ChatMessageContent{ContentStr: new(payload)},
+					},
+				},
+			}},
+		},
+	}, nil)
+	elapsed := time.Since(start)
+	if err != nil || berr != nil {
+		t.Fatalf("PostLLMHook err=%v berr=%+v", err, berr)
+	}
+	got := *out.ChatResponse.Choices[0].Message.Content.ContentStr
+	if !strings.HasSuffix(got, "alice@example.com") {
+		t.Fatalf("placeholder was not restored at end of adversarial input")
+	}
+	if elapsed > 250*time.Millisecond {
+		t.Fatalf("adversarial 256 KiB '<' scan took %v, expected O(n) (<250ms)", elapsed)
+	}
+}
+
+type testGateTracer struct {
+	*schemas.NoOpTracer
+	paused bool
+	buf    []*schemas.BifrostStreamChunk
+}
+
+func (g *testGateTracer) PauseStream(string)         { g.paused = true }
+func (g *testGateTracer) ResumeStream(string)        { g.paused = false }
+func (g *testGateTracer) IsStreamPaused(string) bool { return g.paused }
+func (g *testGateTracer) ClearPausedStreamBuffer(string) error {
+	g.buf = nil
+	return nil
+}
+
+func (g *testGateTracer) TransformPausedStreamBuffer(_ string, fn schemas.PausedStreamBufferTransform) error {
+	res, err := fn(g.buf)
+	if err != nil {
+		return err
+	}
+	g.buf = res.Chunks[res.ReleaseCount:]
+	return nil
+}
+
+func TestStreamDroppedAnnotationReturnsSkipStreamAndPreservesAttempt(t *testing.T) {
+	t.Parallel()
+	p, err := pii.New(pii.Config{
+		Enabled:  true,
+		Mode:     pii.ModeMaskRestore,
+		Entities: []pii.Entity{pii.EntityEmail},
+		Output: pii.OutputConfig{
+			Mode:     pii.OutputRedact,
+			Entities: []pii.Entity{pii.EntityEmail},
+		},
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := &testGateTracer{NoOpTracer: schemas.DefaultTracer().(*schemas.NoOpTracer)}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyTracer, gate)
+	ctx.SetValue(schemas.BifrostContextKeyTraceID, "trace-drop-ann")
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ResponsesStreamRequest,
+		ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Input: []schemas.ResponsesMessage{{
+				Role:    new(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentStr: new("Check docs")},
+			}},
+		},
+	}
+	if _, err := p.HTTPTransportPreHook(ctx, nil); err != nil {
+		t.Fatalf("HTTPTransportPreHook: %v", err)
+	}
+	if err := p.PreRequestHook(ctx, req); err != nil {
+		t.Fatalf("PreRequestHook: %v", err)
+	}
+	if _, sc, err := p.PreLLMHook(ctx, req); err != nil || sc != nil {
+		t.Fatalf("PreLLMHook err=%v sc=%+v", err, sc)
+	}
+
+	fullText := "Email leak@corp.test and [Docs](https://docs.example.com/ok)."
+	okCite := "[Docs](https://docs.example.com/ok)"
+	okStart := strings.Index(fullText, okCite)
+
+	// 1. Emit text delta and text.done so output stream state is active.
+	for _, ev := range []*schemas.BifrostResponsesStreamResponse{
+		{Type: schemas.ResponsesStreamResponseTypeOutputTextDelta, ItemID: new("m1"), OutputIndex: new(0), ContentIndex: new(0), Delta: new(fullText)},
+		{Type: schemas.ResponsesStreamResponseTypeOutputTextDone, ItemID: new("m1"), OutputIndex: new(0), ContentIndex: new(0), Text: new(fullText)},
+	} {
+		out, berr, err := p.PostLLMHook(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: ev}, nil)
+		if err != nil || berr != nil {
+			t.Fatalf("setup chunk err=%v berr=%+v", err, berr)
+		}
+		if gate.paused && out != nil && out.ResponsesStreamResponse != nil {
+			gate.buf = append(gate.buf, &schemas.BifrostStreamChunk{BifrostResponsesStreamResponse: out.ResponsesStreamResponse})
+		}
+	}
+
+	// 2. An inner plugin (websearch) passes SkipStream=true; PII must pass it through without discarding outputAttempt.
+	innerSkip := &schemas.BifrostError{StreamControl: &schemas.StreamControl{SkipStream: new(true)}}
+	outResp, outErr, err := p.PostLLMHook(ctx, nil, innerSkip)
+	if err != nil || outResp != nil || outErr == nil || outErr.StreamControl == nil || outErr.StreamControl.SkipStream == nil || !*outErr.StreamControl.SkipStream {
+		t.Fatalf("expected inner SkipStream passed through, got resp=%+v err=%+v goErr=%v", outResp, outErr, err)
+	}
+
+	// 3. An annotation.added overlapping redacted PII must return SkipStream=true (never an empty annotation event).
+	dropEv := &schemas.BifrostResponsesStreamResponse{
+		Type:         schemas.ResponsesStreamResponseTypeOutputTextAnnotationAdded,
+		ItemID:       new("m1"),
+		OutputIndex:  new(0),
+		ContentIndex: new(0),
+		Annotation: &schemas.ResponsesOutputMessageContentTextAnnotation{
+			Type:       "url_citation",
+			URL:        new("https://docs.example.com/pii"),
+			StartIndex: new(strings.Index(fullText, "leak@corp.test")),
+			EndIndex:   new(strings.Index(fullText, "leak@corp.test") + len("leak@corp.test")),
+		},
+	}
+	dropResp, dropErr, err := p.PostLLMHook(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: dropEv}, nil)
+	if err != nil || dropResp != nil || dropErr == nil || dropErr.StreamControl == nil || dropErr.StreamControl.SkipStream == nil || !*dropErr.StreamControl.SkipStream {
+		t.Fatalf("expected SkipStream=true when sole annotation is dropped, got resp=%+v berr=%+v err=%v", dropResp, dropErr, err)
+	}
+
+	// 4. Subsequent non-overlapping annotation.added still remaps cleanly because attempt state survived step 2 & 3.
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	keepEv := &schemas.BifrostResponsesStreamResponse{
+		Type:         schemas.ResponsesStreamResponseTypeOutputTextAnnotationAdded,
+		ItemID:       new("m1"),
+		OutputIndex:  new(0),
+		ContentIndex: new(0),
+		Annotation: &schemas.ResponsesOutputMessageContentTextAnnotation{
+			Type:       "url_citation",
+			URL:        new("https://docs.example.com/ok"),
+			StartIndex: new(okStart),
+			EndIndex:   new(okStart + len(okCite)),
+		},
+	}
+	keepResp, keepErr, err := p.PostLLMHook(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: keepEv}, nil)
+	if err != nil || keepErr != nil || keepResp == nil || keepResp.ResponsesStreamResponse.Annotation == nil {
+		t.Fatalf("expected surviving annotation after SkipStream chunks, got resp=%+v berr=%+v err=%v", keepResp, keepErr, err)
+	}
+	wantText := "Email [REDACTED_EMAIL_ADDRESS] and [Docs](https://docs.example.com/ok)."
+	ann := keepResp.ResponsesStreamResponse.Annotation
+	if wantText[*ann.StartIndex:*ann.EndIndex] != okCite {
+		t.Fatalf("remapped slice [%d:%d] = %q, want %q", *ann.StartIndex, *ann.EndIndex, wantText[*ann.StartIndex:*ann.EndIndex], okCite)
+	}
 }

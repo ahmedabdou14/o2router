@@ -464,8 +464,7 @@ func resolveAndCheckBackendURL(raw, defaultURL string, pc ProviderConfig) (strin
 	if target == "" {
 		target = defaultURL
 	}
-	allowHTTP := pc.AllowHTTP || pc.RequirePrivate || pc.VPCSafe
-	if err := egress.CheckEndpointURL(target, allowHTTP); err != nil {
+	if err := egress.CheckEndpointURL(target, pc.AllowHTTP); err != nil {
 		return "", err
 	}
 	return target, nil

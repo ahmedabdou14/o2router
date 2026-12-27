@@ -164,14 +164,15 @@ func TestOpenRouterWebSearchAndClientOptionForwarding(t *testing.T) {
 			},
 		}
 		toolSpec := d.authorizedTools[CanonicalToolName]
-		if !p.consumeSearchBudget(ctx, d, d.pinnedPolicy, toolSpec) {
+		used, ok := p.consumeSearchBudget(ctx, d, d.pinnedPolicy, toolSpec)
+		if !ok {
 			t.Fatal("expected first search call within client max_uses=1 budget")
 		}
 		searchReq, err := p.parseSearchToolArgs(mcpReq, d, d.pinnedPolicy, toolSpec)
 		if err != nil {
 			t.Fatalf("parseSearchToolArgs: %v", err)
 		}
-		scExec := p.executeBoundedSearch(ctx, mcpReq, d, "bifrostInternal-"+CanonicalToolName, CanonicalToolName, searchReq)
+		scExec := p.executeBoundedSearch(ctx, mcpReq, d, "bifrostInternal-"+CanonicalToolName, CanonicalToolName, searchReq, used)
 		if scExec == nil || scExec.Response == nil {
 			t.Fatalf("executeBoundedSearch failed: %+v", scExec)
 		}
@@ -180,7 +181,7 @@ func TestOpenRouterWebSearchAndClientOptionForwarding(t *testing.T) {
 		}
 
 		// Second call must respect client max_uses=1 budget clamp.
-		if p.consumeSearchBudget(ctx, d, d.pinnedPolicy, toolSpec) {
+		if _, ok := p.consumeSearchBudget(ctx, d, d.pinnedPolicy, toolSpec); ok {
 			t.Fatal("expected second search call blocked by client max_uses=1")
 		}
 	})
