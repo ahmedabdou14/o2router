@@ -20,7 +20,6 @@ import (
 	"github.com/ahmedabdou14/o2router/plugins/routing"
 	"github.com/ahmedabdou14/o2router/plugins/scrub"
 	"github.com/ahmedabdou14/o2router/plugins/usage"
-	"github.com/ahmedabdou14/o2router/plugins/websearch"
 )
 
 type (
@@ -67,7 +66,6 @@ func Factories() []plugin.Factory {
 		apikeys.Factory(),
 		routing.Factory(),
 		pii.Factory(),
-		websearch.Factory(),
 		compaction.Factory(),
 		limits.Factory(),
 		cachesalt.Factory(),
