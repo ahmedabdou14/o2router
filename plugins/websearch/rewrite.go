@@ -535,7 +535,7 @@ func applyChatNativeFilters(params *schemas.ChatParameters, spec nativeFilterSpe
 		return nativeFilterResult{malformed: true}
 	}
 	res := nativeFilterResult{modified: extraMod}
-	if wsRes := applyChatWebSearchOptionsFilters(params.WebSearchOptions, spec.eff); wsRes.hasError() {
+	if wsRes := applyChatWebSearchOptionsFilters(params.WebSearchOptions, spec); wsRes.hasError() {
 		return wsRes
 	} else if wsRes.modified {
 		res.modified = true
@@ -555,18 +555,24 @@ func applyChatNativeFilters(params *schemas.ChatParameters, spec nativeFilterSpe
 	return res
 }
 
-func applyChatWebSearchOptionsFilters(ws *schemas.ChatWebSearchOptions, eff EffectivePolicy) nativeFilterResult {
-	if ws == nil || (len(eff.AllowedDomains) == 0 && len(eff.BlockedDomains) == 0) {
+func applyChatWebSearchOptionsFilters(ws *schemas.ChatWebSearchOptions, spec nativeFilterSpec) nativeFilterResult {
+	if ws == nil || (len(spec.eff.AllowedDomains) == 0 && len(spec.eff.BlockedDomains) == 0) {
 		return nativeFilterResult{}
+	}
+	var curA, curB []string
+	if ws.Filters != nil {
+		curA, curB = ws.Filters.AllowedDomains, ws.Filters.BlockedDomains
+	}
+	isAnthropicWire := effectiveSearchWireProvider(spec.baseProvider, spec.model, spec.aliases) == schemas.Anthropic
+	nextA, nextB, dr := mergeToolDomainFilters(curA, curB, spec.eff, isAnthropicWire)
+	if dr.hasError() || !dr.modified {
+		return dr
 	}
 	if ws.Filters == nil {
 		ws.Filters = &schemas.ChatWebSearchOptionsFilters{}
 	}
-	modified, empty := applySearchDomainsInPlace(&ws.Filters.AllowedDomains, &ws.Filters.BlockedDomains, eff)
-	if empty {
-		return nativeFilterResult{denyAll: true}
-	}
-	return nativeFilterResult{modified: modified}
+	ws.Filters.AllowedDomains, ws.Filters.BlockedDomains = nextA, nextB
+	return nativeFilterResult{modified: true}
 }
 
 func clampMaxUses(cur **int, limit *int) bool {
@@ -588,20 +594,12 @@ func applyChatSearchToolFilters(t *schemas.ChatTool, isFetch bool, spec nativeFi
 	}
 	isAnthropicWire := effectiveSearchWireProvider(spec.baseProvider, spec.model, spec.aliases) == schemas.Anthropic
 	modified := pinAnthropicChatTool(t, isFetch, isAnthropicWire, eff.AllowCodeExecSearch)
-	if isFetch {
-		nextA, nextB, dr := mergeToolDomainFilters(t.AllowedDomains, t.BlockedDomains, eff, isAnthropicWire)
-		if dr.hasError() {
-			return dr
-		}
-		if dr.modified {
-			t.AllowedDomains, t.BlockedDomains, modified = nextA, nextB, true
-		}
-	} else {
-		m, empty := applySearchDomainsInPlace(&t.AllowedDomains, &t.BlockedDomains, eff)
-		if empty {
-			return nativeFilterResult{denyAll: true}
-		}
-		modified = modified || m
+	nextA, nextB, dr := mergeToolDomainFilters(t.AllowedDomains, t.BlockedDomains, eff, isAnthropicWire)
+	if dr.hasError() {
+		return dr
+	}
+	if dr.modified {
+		t.AllowedDomains, t.BlockedDomains, modified = nextA, nextB, true
 	}
 	modified = clampMaxUses(&t.MaxUses, eff.ExplicitMaxUses) || modified
 	if modified {
@@ -626,22 +624,6 @@ func pinAnthropicChatTool(t *schemas.ChatTool, isFetch, isAnthropicWire, allowCo
 		t.UseCache, modified = nil, true
 	}
 	return modified
-}
-
-func applySearchDomainsInPlace(allowed, blocked *[]string, eff EffectivePolicy) (modified, denyAll bool) {
-	if len(eff.AllowedDomains) > 0 {
-		next, empty := intersectDomainLists(normalizeDomainList(*allowed), false, eff.AllowedDomains)
-		if empty {
-			return false, true
-		}
-		*allowed = next
-		modified = true
-	}
-	if len(eff.BlockedDomains) > 0 {
-		*blocked = unionDomainLists(*blocked, eff.BlockedDomains)
-		modified = true
-	}
-	return modified, false
 }
 
 func applyResponsesNativeFilters(rr *schemas.BifrostResponsesRequest, spec nativeFilterSpec) nativeFilterResult {
@@ -708,6 +690,22 @@ func applyOneResponsesToolFilters(t *schemas.ResponsesTool, spec nativeFilterSpe
 	return nativeFilterResult{}
 }
 
+func applyResponsesToolDomainFilters(filters **schemas.ResponsesToolWebSearchFilters, eff EffectivePolicy, disallowBoth bool) nativeFilterResult {
+	var curA, curB []string
+	if *filters != nil {
+		curA, curB = (*filters).AllowedDomains, (*filters).BlockedDomains
+	}
+	nextA, nextB, dr := mergeToolDomainFilters(curA, curB, eff, disallowBoth)
+	if dr.hasError() || !dr.modified {
+		return dr
+	}
+	if *filters == nil {
+		*filters = &schemas.ResponsesToolWebSearchFilters{}
+	}
+	(*filters).AllowedDomains, (*filters).BlockedDomains = nextA, nextB
+	return nativeFilterResult{modified: true}
+}
+
 func applyResponsesWebFetchFilters(wf *schemas.ResponsesToolWebFetch, spec nativeFilterSpec) nativeFilterResult {
 	var res nativeFilterResult
 	eff := spec.fetchEff
@@ -724,43 +722,28 @@ func applyResponsesWebFetchFilters(wf *schemas.ResponsesToolWebFetch, spec nativ
 			wf.ResponseInclusion, res.modified = nil, true
 		}
 	}
-	var curA, curB []string
-	if wf.Filters != nil {
-		curA, curB = wf.Filters.AllowedDomains, wf.Filters.BlockedDomains
-	}
-	nextA, nextB, dr := mergeToolDomainFilters(curA, curB, eff, isAnthropicWire)
+	dr := applyResponsesToolDomainFilters(&wf.Filters, eff, isAnthropicWire)
 	if dr.hasError() {
 		return dr
 	}
-	if dr.modified {
-		if wf.Filters == nil {
-			wf.Filters = &schemas.ResponsesToolWebSearchFilters{}
-		}
-		wf.Filters.AllowedDomains, wf.Filters.BlockedDomains, res.modified = nextA, nextB, true
-	}
-	res.modified = clampMaxUses(&wf.MaxUses, eff.ExplicitMaxUses) || res.modified
+	res.modified = clampMaxUses(&wf.MaxUses, eff.ExplicitMaxUses) || dr.modified || res.modified
 	return res
 }
 
 func applyResponsesWebSearchFilters(ws *schemas.ResponsesToolWebSearch, spec nativeFilterSpec) nativeFilterResult {
 	var res nativeFilterResult
 	eff := spec.eff
-	if effectiveSearchWireProvider(spec.baseProvider, spec.model, spec.aliases) == schemas.Anthropic && !eff.AllowCodeExecSearch {
+	isAnthropicWire := effectiveSearchWireProvider(spec.baseProvider, spec.model, spec.aliases) == schemas.Anthropic
+	if isAnthropicWire && !eff.AllowCodeExecSearch {
 		if ws.Version == nil || *ws.Version != anthropicSafeWebSearchType {
 			ws.Version, res.modified = new(anthropicSafeWebSearchType), true
 		}
 	}
-	if len(eff.AllowedDomains) > 0 || len(eff.BlockedDomains) > 0 {
-		if ws.Filters == nil {
-			ws.Filters = &schemas.ResponsesToolWebSearchFilters{}
-		}
-		m, empty := applySearchDomainsInPlace(&ws.Filters.AllowedDomains, &ws.Filters.BlockedDomains, eff)
-		if empty {
-			return nativeFilterResult{denyAll: true}
-		}
-		res.modified = res.modified || m
+	dr := applyResponsesToolDomainFilters(&ws.Filters, eff, isAnthropicWire)
+	if dr.hasError() {
+		return dr
 	}
-	res.modified = clampMaxUses(&ws.MaxUses, eff.ExplicitMaxUses) || res.modified
+	res.modified = clampMaxUses(&ws.MaxUses, eff.ExplicitMaxUses) || dr.modified || res.modified
 	return res
 }
 
@@ -784,6 +767,9 @@ func mergeToolDomainFilters(curAllowed, curBlocked []string, eff EffectivePolicy
 	var denyAll bool
 	if allowed, denyAll, blocked = pruneDomainFilters(allowed, false, blocked); denyAll {
 		return nil, nil, nativeFilterResult{denyAll: true}
+	}
+	if len(blocked) == 0 {
+		blocked = nil
 	}
 	if disallowBoth && len(allowed) > 0 && len(blocked) > 0 {
 		return nil, nil, nativeFilterResult{unsupported: true}
