@@ -822,13 +822,58 @@ func applyResponsesDomainFilters(ws *schemas.ResponsesToolWebSearch, eff Effecti
 }
 
 func deleteSearchExtraParams(extra map[string]any) {
-	for k := range extra {
+	for k, val := range extra {
 		lk := strings.ToLower(strings.TrimSpace(k))
 		if lk == extraParamWebSearchOptions || lk == extraParamSearchParameters ||
 			lk == extraParamSearchDomainFilter || lk == extraParamSearchRecencyFilter {
 			delete(extra, k)
+			continue
+		}
+		if lk == "plugins" && val != nil {
+			kept, changed := stripLegacyWebPlugins(val)
+			if !changed {
+				continue
+			}
+			if len(kept) == 0 {
+				delete(extra, k)
+			} else {
+				extra[k] = kept
+			}
 		}
 	}
+}
+
+func stripLegacyWebPlugins(val any) ([]map[string]any, bool) {
+	raw, err := json.Marshal(val)
+	if err != nil {
+		return nil, false
+	}
+	var entries []map[string]any
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return nil, false
+	}
+	kept := make([]map[string]any, 0, len(entries))
+	changed := false
+	for _, entry := range entries {
+		if isLegacyWebPluginEntry(entry) {
+			changed = true
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	return kept, changed
+}
+
+func isLegacyWebPluginEntry(entry map[string]any) bool {
+	for k, v := range entry {
+		if !strings.EqualFold(strings.TrimSpace(k), "id") {
+			continue
+		}
+		if id, ok := v.(string); ok && strings.EqualFold(strings.TrimSpace(id), "web") {
+			return true
+		}
+	}
+	return false
 }
 
 func consumeChatExtraWebSearchOptions(params *schemas.ChatParameters, baseProvider schemas.ModelProvider) (modified, malformed bool) {

@@ -59,9 +59,15 @@ func (b *stubBridge) BaseProvider(_ *schemas.BifrostContext, p schemas.ModelProv
 	return p
 }
 
-func (b *stubBridge) BootAliases(_ schemas.ModelProvider, _ string) []websearchbridge.BootAlias {
+func (b *stubBridge) BootAliases(_ *schemas.BifrostContext, _ schemas.ModelProvider, _ string) []websearchbridge.BootAlias {
 	return b.aliases
 }
+
+func (b *stubBridge) PinReviewedBootAliases(_ *schemas.BifrostContext, _ schemas.ModelProvider, _ string) []websearchbridge.BootAlias {
+	return b.aliases
+}
+
+func (b *stubBridge) RestoreReviewedBootKeys(*schemas.BifrostContext) {}
 
 func (b *stubBridge) ModelCaps(_ *schemas.BifrostContext, _ schemas.ModelProvider, _ string) ModelCapabilities {
 	return ModelCapabilities{}

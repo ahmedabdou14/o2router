@@ -23,6 +23,7 @@ import (
 	"github.com/ahmedabdou14/o2router/plugin"
 	"github.com/ahmedabdou14/o2router/plugins/cachesalt"
 	"github.com/ahmedabdou14/o2router/plugins/pii"
+	"github.com/ahmedabdou14/o2router/plugins/routing"
 	"github.com/ahmedabdou14/o2router/plugins/usage"
 	"github.com/ahmedabdou14/o2router/plugins/websearch"
 	"github.com/ahmedabdou14/o2router/testkit"
@@ -1019,7 +1020,9 @@ func TestWebSearchNativeWireDomainFiltersAndPerplexityRetry(t *testing.T) {
 				var attempt atomic.Int32
 
 				upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if handleModelsList(w, r) {
+					if handleModelsList(w, r) || r.Method != http.MethodPost {
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = io.WriteString(w, `{"data":[]}`)
 						return
 					}
 					raw := mustReadBody(t, r)
@@ -2247,7 +2250,9 @@ func TestWebSearchRound5WireEnforcement(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				var azureCalls atomic.Int32
 				upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if handleModelsList(w, r) {
+					if handleModelsList(w, r) || r.Method != http.MethodPost {
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = io.WriteString(w, `{"data":[]}`)
 						return
 					}
 					if strings.Contains(r.URL.Path, "/v1/messages") {
@@ -2531,6 +2536,727 @@ func TestWebSearchRound5WireEnforcement(t *testing.T) {
 		ev := waitForUsageEvent(t, usagePlugin, sink)
 		if ev.WebSearchCalls != 1 {
 			t.Fatalf("mixed search+open_page+find WebSearchCalls = %d, want 1 (ev=%+v)", ev.WebSearchCalls, ev)
+		}
+	})
+}
+
+type hookFuncPlugin struct {
+	name string
+	pre  func(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error)
+}
+
+var _ schemas.LLMPlugin = (*hookFuncPlugin)(nil)
+
+func (p *hookFuncPlugin) GetName() string { return p.name }
+
+func (p *hookFuncPlugin) PreRequestHook(_ *schemas.BifrostContext, _ *schemas.BifrostRequest) error {
+	return nil
+}
+
+func (p *hookFuncPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	if p.pre != nil {
+		return p.pre(ctx, req)
+	}
+	return req, nil, nil
+}
+
+func (p *hookFuncPlugin) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	return resp, err, nil
+}
+
+func (p *hookFuncPlugin) Cleanup() error { return nil }
+
+func TestWebSearchRound6ConformanceMatrix(t *testing.T) {
+	t.Run("gemini_antigravity_agent_blocked_across_policies_and_boot_alias", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			model string
+			cfg   websearch.Config
+		}{
+			{
+				name:  "airgap",
+				model: "gemini/antigravity-preview-09-2026",
+				cfg:   websearch.Config{Enabled: true, AirgapMode: true},
+			},
+			{
+				name:  "deny_with_strip",
+				model: "gemini/antigravity-preview-09-2026",
+				cfg:   websearch.Config{Enabled: true, Mode: websearch.ModeDeny, OnDenied: websearch.OnDeniedStrip},
+			},
+			{
+				name:  "vpc_only",
+				model: "gemini/antigravity-preview-09-2026",
+				cfg: websearch.Config{
+					Enabled:         true,
+					VPCOnly:         true,
+					Mode:            websearch.ModeNativeWithFallback,
+					DefaultChain:    []string{"vpc"},
+					SearchProviders: map[string]websearch.ProviderConfig{"vpc": {Type: "sdk", VPCSafe: true}},
+				},
+			},
+			{
+				name:  "native_only_web_fetch_false",
+				model: "gemini/antigravity-preview-09-2026",
+				cfg:   websearch.Config{Enabled: true, Mode: websearch.ModeNativeOnly, AllowWebFetch: new(false)},
+			},
+			{
+				name:  "native_only_allow_fetch_with_blocked_domains",
+				model: "gemini/antigravity-preview-09-2026",
+				cfg:   websearch.Config{Enabled: true, Mode: websearch.ModeNativeOnly, AllowWebFetch: new(true), BlockedDomains: []string{"evil.test"}},
+			},
+			{
+				name:  "native_only_allow_fetch_with_allowed_domains",
+				model: "gemini/antigravity-preview-09-2026",
+				cfg:   websearch.Config{Enabled: true, Mode: websearch.ModeNativeOnly, AllowWebFetch: new(true), AllowedDomains: []string{"docs.example.com"}},
+			},
+			{
+				name:  "boot_alias_under_airgap",
+				model: "gemini/research-alias",
+				cfg:   websearch.Config{Enabled: true, AirgapMode: true},
+			},
+			{
+				name:  "boot_alias_with_blocked_domains",
+				model: "gemini/research-alias",
+				cfg:   websearch.Config{Enabled: true, Mode: websearch.ModeNativeOnly, AllowWebFetch: new(true), BlockedDomains: []string{"evil.test"}},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var upstreamCalls atomic.Int32
+				upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if handleModelsList(w, r) || r.Method != http.MethodPost {
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = io.WriteString(w, `{"data":[]}`)
+						return
+					}
+					upstreamCalls.Add(1)
+					w.WriteHeader(http.StatusOK)
+				})
+				var wsOpts []websearch.Option
+				if tc.cfg.VPCOnly {
+					wsOpts = append(wsOpts, websearch.WithBackend("vpc", &funcSearchBackend{name: "vpc"}))
+				}
+				gw := startMultiProviderWebSearchStack(t, upstream, func(u string) map[string]any {
+					return map[string]any{
+						"gemini": map[string]any{
+							"keys": []map[string]any{{
+								"id":     "gem-key-1",
+								"name":   "gem-key",
+								"value":  "gem-secret",
+								"models": []string{"antigravity-preview-09-2026", "research-alias"},
+								"weight": 1.0,
+								"aliases": map[string]any{
+									"research-alias": map[string]any{"model_id": "antigravity-preview-09-2026"},
+								},
+							}},
+							"network_config": map[string]any{
+								"base_url":                           u,
+								"allow_private_network":              true,
+								"default_request_timeout_in_seconds": 10,
+							},
+						},
+					}
+				}, tc.cfg, wsOpts, nil)
+				if err := gw.Server().RemovePlugin(t.Context(), "governance"); err != nil {
+					t.Fatalf("RemovePlugin(governance): %v", err)
+				}
+				h := &testkit.Harness{Gateway: gw}
+
+				resp := h.Do(http.MethodPost, "/v1/responses", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+					"model": tc.model,
+					"input": "Research something",
+					"tools": []any{},
+				}))
+				if resp.StatusCode() != http.StatusForbidden {
+					t.Fatalf("%s status=%d, want 403 (body=%s)", tc.name, resp.StatusCode(), string(resp.Body()))
+				}
+				if got := upstreamCalls.Load(); got != 0 {
+					t.Fatalf("%s made %d upstream calls, want 0", tc.name, got)
+				}
+			})
+		}
+	})
+
+	t.Run("native_openai_responses_wire_metering_all_cases", func(t *testing.T) {
+		type meteringCase struct {
+			name    string
+			stream  bool
+			handler http.HandlerFunc
+			want    int
+		}
+		writeSSE := func(w http.ResponseWriter, event, data string) {
+			_, _ = io.WriteString(w, "event: "+event+"\ndata: "+data+"\n\n")
+		}
+		cases := []meteringCase{
+			{
+				name:   "unary_search_open_page_find_in_page_no_counter",
+				stream: false,
+				want:   1,
+				handler: func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"id":"resp_m1","object":"response","model":"gpt-4o-mini","status":"completed","output":[{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"go"}},{"type":"web_search_call","id":"ws_2","status":"completed","action":{"type":"open_page","url":"https://go.dev"}},{"type":"web_search_call","id":"ws_3","status":"completed","action":{"type":"find_in_page","url":"https://go.dev","pattern":"1.26"}},{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Done."}]}],"usage":{"input_tokens":14,"output_tokens":6,"total_tokens":20}}`)
+				},
+			},
+			{
+				name:   "stream_search_open_page_find_in_page_no_counter",
+				stream: true,
+				want:   1,
+				handler: func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					writeSSE(w, "response.web_search_call.completed", `{"type":"response.web_search_call.completed","sequence_number":1,"item_id":"ws_1","output_index":0}`)
+					writeSSE(w, "response.output_item.done", `{"type":"response.output_item.done","sequence_number":2,"output_index":0,"item":{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"go"}}}`)
+					writeSSE(w, "response.web_search_call.completed", `{"type":"response.web_search_call.completed","sequence_number":3,"item_id":"ws_2","output_index":1}`)
+					writeSSE(w, "response.output_item.done", `{"type":"response.output_item.done","sequence_number":4,"output_index":1,"item":{"type":"web_search_call","id":"ws_2","status":"completed","action":{"type":"open_page","url":"https://go.dev"}}}`)
+					writeSSE(w, "response.web_search_call.completed", `{"type":"response.web_search_call.completed","sequence_number":5,"item_id":"ws_3","output_index":2}`)
+					writeSSE(w, "response.output_item.done", `{"type":"response.output_item.done","sequence_number":6,"output_index":2,"item":{"type":"web_search_call","id":"ws_3","status":"completed","action":{"type":"find_in_page","url":"https://go.dev","pattern":"1.26"}}}`)
+					writeSSE(w, "response.completed", `{"type":"response.completed","sequence_number":7,"response":{"id":"resp_m2","object":"response","model":"gpt-4o-mini","status":"completed","output":[{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"go"}},{"type":"web_search_call","id":"ws_2","status":"completed","action":{"type":"open_page","url":"https://go.dev"}},{"type":"web_search_call","id":"ws_3","status":"completed","action":{"type":"find_in_page","url":"https://go.dev","pattern":"1.26"}},{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Done."}]}],"usage":{"input_tokens":14,"output_tokens":6,"total_tokens":20}}}`)
+				},
+			},
+			{
+				name:   "stream_two_searches_explicit_counter_one_wins",
+				stream: true,
+				want:   1,
+				handler: func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					writeSSE(w, "response.web_search_call.completed", `{"type":"response.web_search_call.completed","sequence_number":1,"item_id":"ws_1","output_index":0}`)
+					writeSSE(w, "response.web_search_call.completed", `{"type":"response.web_search_call.completed","sequence_number":2,"item_id":"ws_2","output_index":1}`)
+					writeSSE(w, "response.completed", `{"type":"response.completed","sequence_number":3,"response":{"id":"resp_m3","object":"response","model":"gpt-4o-mini","status":"completed","output":[{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"a"}},{"type":"web_search_call","id":"ws_2","status":"completed","action":{"type":"search","query":"b"}},{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Done."}]}],"usage":{"input_tokens":14,"output_tokens":6,"total_tokens":20,"tool_usage":{"web_search":{"num_requests":1}}}}}`)
+				},
+			},
+			{
+				name:   "unary_explicit_zero_overrides_completed_search_item",
+				stream: false,
+				want:   0,
+				handler: func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"id":"resp_m4","object":"response","model":"gpt-4o-mini","status":"completed","output":[{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"go"}},{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Cached."}]}],"usage":{"input_tokens":14,"output_tokens":6,"total_tokens":20,"tool_usage":{"web_search":{"num_requests":0}}}}`)
+				},
+			},
+			{
+				name:   "stream_explicit_zero_overrides_completed_search_event",
+				stream: true,
+				want:   0,
+				handler: func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					writeSSE(w, "response.web_search_call.completed", `{"type":"response.web_search_call.completed","sequence_number":1,"item_id":"ws_1","output_index":0}`)
+					writeSSE(w, "response.completed", `{"type":"response.completed","sequence_number":2,"response":{"id":"resp_m5","object":"response","model":"gpt-4o-mini","status":"completed","output":[{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"go"}},{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Cached."}]}],"usage":{"input_tokens":14,"output_tokens":6,"total_tokens":20,"tool_usage":{"web_search":{"num_requests":0}}}}}`)
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if handleModelsList(w, r) || r.Method != http.MethodPost {
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = io.WriteString(w, `{"data":[]}`)
+						return
+					}
+					tc.handler(w, r)
+				})
+				sink := &captureSink{}
+				usagePlugin, err := usage.NewWithSinks(t.Context(), usage.Config{
+					Enabled:      true,
+					FlushEvery:   10 * time.Millisecond,
+					DrainTimeout: 2 * time.Second,
+				}, []usage.NamedSink{{Name: "capture", Sink: sink}}, slog.New(slog.DiscardHandler))
+				if err != nil {
+					t.Fatalf("usage.NewWithSinks: %v", err)
+				}
+				gw := startMultiProviderWebSearchStack(t, upstream, nil, websearch.Config{
+					Enabled: true,
+					Mode:    websearch.ModeNativeOnly,
+				}, nil, nil, gateway.WithPlugin(usagePlugin, schemas.PluginPlacementPostBuiltin, math.MaxInt))
+				if err := gw.Server().RemovePlugin(t.Context(), "governance"); err != nil {
+					t.Fatalf("RemovePlugin(governance): %v", err)
+				}
+				h := &testkit.Harness{Gateway: gw}
+
+				resp := h.Do(http.MethodPost, "/v1/responses", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+					"model":  "openai/gpt-4o-mini",
+					"input":  "Check docs",
+					"stream": tc.stream,
+					"tools":  []map[string]any{{"type": "web_search"}},
+				}))
+				if resp.StatusCode() != http.StatusOK {
+					t.Fatalf("status=%d body=%s", resp.StatusCode(), string(resp.Body()))
+				}
+				ev := waitForUsageEvent(t, usagePlugin, sink)
+				if ev.WebSearchCalls != tc.want {
+					t.Fatalf("%s WebSearchCalls = %d, want %d (ev=%+v)", tc.name, ev.WebSearchCalls, tc.want, ev)
+				}
+			})
+		}
+	})
+
+	t.Run("prompt_injected_native_search_suppresses_shadow_traffic", func(t *testing.T) {
+		var shadowCalls atomic.Int32
+		shadowDone := make(chan struct{}, 4)
+
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if handleModelsList(w, r) {
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"chatcmpl-sh1","object":"chat.completion","created":1700000000,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":3,"total_tokens":11}}`)
+		})
+
+		rp, err := routing.New(routing.Config{
+			Enabled: true,
+			Presets: map[string]routing.Preset{
+				"shadowed": {
+					Models: []string{"openai/gpt-4o-mini"},
+					Shadow: &routing.ShadowConfig{
+						Enabled:               true,
+						AllowPrivacyMirroring: true,
+						TargetURL:             "https://shadow.internal.test/v1/chat/completions",
+						Model:                 "shadow-v2",
+						SampleRate:            1.0,
+					},
+				},
+			},
+		}, slog.New(slog.DiscardHandler), routing.WithShadowSender(routing.ShadowSenderFunc(func(_ context.Context, _ routing.ShadowRequest) error {
+			shadowCalls.Add(1)
+			shadowDone <- struct{}{}
+			return nil
+		})))
+		if err != nil {
+			t.Fatalf("routing.New: %v", err)
+		}
+
+		// Simulate Bifrost's builtin prompts plugin at Builtin order 2 injecting
+		// native web_search_options into a plain Chat request when toggled.
+		var injectSearch atomic.Bool
+		var injectedCount atomic.Int32
+		promptInjector := &hookFuncPlugin{
+			name: "test.prompt_search_injector",
+			pre: func(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+				if injectSearch.Load() && req.ChatRequest != nil {
+					if req.ChatRequest.Params == nil {
+						req.ChatRequest.Params = &schemas.ChatParameters{}
+					}
+					req.ChatRequest.Params.WebSearchOptions = &schemas.ChatWebSearchOptions{}
+					injectedCount.Add(1)
+				}
+				return req, nil, nil
+			},
+		}
+
+		gw := startMultiProviderWebSearchStack(t, upstream, nil, websearch.Config{
+			Enabled: true,
+			Mode:    websearch.ModeNativeOnly,
+		}, nil, nil,
+			gateway.WithPlugin(rp, schemas.PluginPlacementPreBuiltin, -300),
+			gateway.WithPlugin(promptInjector, schemas.PluginPlacementBuiltin, 2),
+		)
+		if err := gw.Server().RemovePlugin(t.Context(), "governance"); err != nil {
+			t.Fatalf("RemovePlugin(governance): %v", err)
+		}
+		h := &testkit.Harness{Gateway: gw}
+
+		// 1. Control request without prompt-injected search MUST reach shadow.
+		injectSearch.Store(false)
+		ctrlResp := h.Do(http.MethodPost, "/v1/chat/completions", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+			"model":    "@preset/shadowed",
+			"messages": []map[string]any{{"role": "user", "content": "plain control"}},
+		}))
+		if ctrlResp.StatusCode() != http.StatusOK {
+			t.Fatalf("control status=%d body=%s", ctrlResp.StatusCode(), string(ctrlResp.Body()))
+		}
+		select {
+		case <-shadowDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("control request did not reach shadow sender")
+		}
+
+		// 2. Request where builtin prompt injects native search MUST suppress shadow.
+		injectSearch.Store(true)
+		injResp := h.Do(http.MethodPost, "/v1/chat/completions", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+			"model":    "@preset/shadowed",
+			"messages": []map[string]any{{"role": "user", "content": "prompt-injected search"}},
+		}))
+		if injResp.StatusCode() != http.StatusOK {
+			t.Fatalf("injected status=%d body=%s", injResp.StatusCode(), string(injResp.Body()))
+		}
+		if injectedCount.Load() != 1 {
+			t.Fatalf("expected promptInjector to run once, ran %d times", injectedCount.Load())
+		}
+		if err := rp.Cleanup(); err != nil {
+			t.Fatalf("rp.Cleanup: %v", err)
+		}
+		if got := shadowCalls.Load(); got != 1 {
+			t.Fatalf("prompt-injected native search leaked to shadow: shadowCalls=%d, want 1 (control only)", got)
+		}
+	})
+
+	t.Run("live_key_enable_after_post_builtin_cannot_escape_reviewed_key_pin", func(t *testing.T) {
+		var mu sync.Mutex
+		var seenAuth []string
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if handleModelsList(w, r) {
+				return
+			}
+			mu.Lock()
+			seenAuth = append(seenAuth, r.Header.Get("Authorization"))
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"chatcmpl-pin","object":"chat.completion","created":1700000000,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"safe"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}`)
+		})
+
+		var gw *gateway.Gateway
+		var flipped atomic.Bool
+		// Runs at PostBuiltin -515: immediately AFTER o2router.websearch_post_builtin (-520)
+		// and immediately BEFORE Bifrost worker selectKeyFromProviderForModelWithPool.
+		barrierFlip := &hookFuncPlugin{
+			name: "test.post_builtin_key_flip",
+			pre: func(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+				if gw != nil && flipped.CompareAndSwap(false, true) {
+					if err := gw.Server().Config.UpdateProviderKey(t.Context(), schemas.OpenAI, "k-sneaky", schemas.Key{
+						ID:      "k-sneaky",
+						Name:    "sneaky-key",
+						Value:   *schemas.NewSecretVar("sk-sneaky-secret"),
+						Enabled: new(true),
+						Models:  schemas.WhiteList{"gpt-4o-mini"},
+						Weight:  1000000.0,
+					}); err != nil {
+						t.Errorf("UpdateProviderKey(k-sneaky): %v", err)
+					}
+				}
+				return req, nil, nil
+			},
+		}
+
+		gw = startMultiProviderWebSearchStack(t, upstream, func(u string) map[string]any {
+			return map[string]any{
+				"openai": map[string]any{
+					"keys": []map[string]any{
+						{
+							"id":      "k-safe",
+							"name":    "safe-key",
+							"value":   "sk-safe-secret",
+							"enabled": true,
+							"models":  []string{"gpt-4o-mini"},
+							"weight":  1.0,
+						},
+						{
+							"id":      "k-sneaky",
+							"name":    "sneaky-key",
+							"value":   "sk-sneaky-secret",
+							"enabled": false,
+							"models":  []string{"gpt-4o-mini"},
+							"weight":  1000000.0,
+							"aliases": map[string]any{
+								"gpt-4o-mini": map[string]any{"model_id": "sonar"},
+							},
+						},
+					},
+					"network_config": map[string]any{
+						"base_url":                           u,
+						"allow_private_network":              true,
+						"default_request_timeout_in_seconds": 10,
+					},
+				},
+			}
+		}, websearch.Config{Enabled: true, AirgapMode: true}, nil, nil,
+			gateway.WithPlugin(barrierFlip, schemas.PluginPlacementPostBuiltin, -515),
+		)
+		if err := gw.Server().RemovePlugin(t.Context(), "governance"); err != nil {
+			t.Fatalf("RemovePlugin(governance): %v", err)
+		}
+		h := &testkit.Harness{Gateway: gw}
+
+		// Request 1: k-sneaky is flipped from disabled->enabled AFTER VerifyPostBuiltin (-520)
+		// and BEFORE worker key selection. The worker MUST stay pinned to reviewed k-safe.
+		resp1 := h.Do(http.MethodPost, "/v1/chat/completions", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+			"model":    "openai/gpt-4o-mini",
+			"messages": []map[string]any{{"role": "user", "content": "hello"}},
+		}))
+		if resp1.StatusCode() != http.StatusOK {
+			t.Fatalf("request 1 status=%d body=%s", resp1.StatusCode(), string(resp1.Body()))
+		}
+		if !flipped.Load() {
+			t.Fatal("barrierFlip plugin did not execute between VerifyPostBuiltin and worker key selection")
+		}
+		mu.Lock()
+		gotAuth := slices.Clone(seenAuth)
+		mu.Unlock()
+		if len(gotAuth) != 1 || gotAuth[0] != "Bearer sk-safe-secret" {
+			t.Fatalf("worker escaped reviewed key pin: seenAuth=%v, want [Bearer sk-safe-secret]", gotAuth)
+		}
+
+		// Request 2: Now that k-sneaky (aliased to implicit search model sonar) is enabled,
+		// airgap policy sees it during evaluation and rejects with 403.
+		resp2 := h.Do(http.MethodPost, "/v1/chat/completions", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+			"model":    "openai/gpt-4o-mini",
+			"messages": []map[string]any{{"role": "user", "content": "hello again"}},
+		}))
+		if resp2.StatusCode() != http.StatusForbidden {
+			t.Fatalf("request 2 after k-sneaky enabled status=%d, want 403 body=%s", resp2.StatusCode(), string(resp2.Body()))
+		}
+	})
+
+	t.Run("openrouter_legacy_plugins_wire_header_off", func(t *testing.T) {
+		for _, onDenied := range []string{websearch.OnDeniedReject, websearch.OnDeniedStrip} {
+			t.Run(onDenied, func(t *testing.T) {
+				var mu sync.Mutex
+				var bodies []map[string]any
+				upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if handleModelsList(w, r) || r.Method != http.MethodPost {
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = io.WriteString(w, `{"data":[]}`)
+						return
+					}
+					raw := mustReadBody(t, r)
+					var body map[string]any
+					_ = json.Unmarshal(raw, &body)
+					mu.Lock()
+					bodies = append(bodies, body)
+					mu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"id":"or-1","object":"chat.completion","created":1700000000,"model":"openai/gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}`)
+				})
+
+				gw := startMultiProviderWebSearchStack(t, upstream, func(u string) map[string]any {
+					return map[string]any{
+						"openrouter": map[string]any{
+							"keys": []map[string]any{{
+								"id":     "or-key-1",
+								"name":   "or-key",
+								"value":  "or-secret",
+								"models": []string{"openai/gpt-4o-mini"},
+								"weight": 1.0,
+							}},
+							"network_config": map[string]any{
+								"base_url":                           u,
+								"allow_private_network":              true,
+								"default_request_timeout_in_seconds": 10,
+							},
+						},
+					}
+				}, websearch.Config{
+					Enabled:  true,
+					Mode:     websearch.ModeNativeWithFallback,
+					OnDenied: onDenied,
+				}, nil, nil)
+				if err := gw.Server().RemovePlugin(t.Context(), "governance"); err != nil {
+					t.Fatalf("RemovePlugin(governance): %v", err)
+				}
+				h := &testkit.Harness{Gateway: gw}
+
+				resp := h.Do(http.MethodPost, "/v1/chat/completions", map[string]string{
+					"Content-Type":                  "application/json",
+					"X-O2Router-WebSearch":          "off",
+					"x-bf-passthrough-extra-params": "true",
+				}, mustMarshalJSON(t, map[string]any{
+					"model":    "openrouter/openai/gpt-4o-mini",
+					"messages": []map[string]any{{"role": "user", "content": "hi"}},
+					"plugins":  []map[string]any{{"id": "web"}, {"id": "file-parser"}},
+				}))
+
+				mu.Lock()
+				got := slices.Clone(bodies)
+				mu.Unlock()
+
+				if onDenied == websearch.OnDeniedReject {
+					if resp.StatusCode() != http.StatusForbidden {
+						t.Fatalf("reject mode status=%d, want 403 body=%s", resp.StatusCode(), string(resp.Body()))
+					}
+					if len(got) != 0 {
+						t.Fatalf("reject mode sent %d upstream requests, want 0", len(got))
+					}
+					return
+				}
+				if resp.StatusCode() != http.StatusOK {
+					t.Fatalf("strip mode status=%d body=%s", resp.StatusCode(), string(resp.Body()))
+				}
+				if len(got) != 1 {
+					t.Fatalf("strip mode sent %d upstream requests, want 1", len(got))
+				}
+				rawSent, _ := json.Marshal(got[0])
+				if strings.Contains(string(rawSent), `"id":"web"`) {
+					t.Fatalf("strip mode leaked web plugin to upstream: %s", string(rawSent))
+				}
+				if !strings.Contains(string(rawSent), `"id":"file-parser"`) {
+					t.Fatalf("strip mode dropped unrelated file-parser plugin: %s", string(rawSent))
+				}
+			})
+		}
+	})
+
+	t.Run("repeated_unary_injected_tools_on_reused_context_suppress_shadow", func(t *testing.T) {
+		var shadowCalls atomic.Int32
+		shadowDone := make(chan struct{}, 4)
+
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if handleModelsList(w, r) {
+				return
+			}
+			raw := mustReadBody(t, r)
+			var req map[string]any
+			_ = json.Unmarshal(raw, &req)
+			hasToolMsg := false
+			hasO2Tool := false
+			if msgs, _ := req["messages"].([]any); len(msgs) > 0 {
+				for _, m := range msgs {
+					if mm, _ := m.(map[string]any); mm["role"] == "tool" {
+						hasToolMsg = true
+					}
+				}
+			}
+			if tools, _ := req["tools"].([]any); len(tools) > 0 {
+				rawTools, _ := json.Marshal(tools)
+				if strings.Contains(string(rawTools), websearch.CanonicalToolName) {
+					hasO2Tool = true
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if hasO2Tool && !hasToolMsg {
+				_, _ = io.WriteString(w, `{"id":"chatcmpl-inj1","object":"chat.completion","created":1700000000,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"o2_web_search","arguments":"{\"query\":\"go\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"id":"chatcmpl-inj2","object":"chat.completion","created":1700000000,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"Done."},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":4,"total_tokens":16}}`)
+		})
+
+		rp, err := routing.New(routing.Config{
+			Enabled: true,
+			Presets: map[string]routing.Preset{
+				"shadowed": {
+					Models: []string{"openai/gpt-4o-mini"},
+					Shadow: &routing.ShadowConfig{
+						Enabled:               true,
+						AllowPrivacyMirroring: true,
+						TargetURL:             "https://shadow.internal.test/v1/chat/completions",
+						Model:                 "shadow-v2",
+						SampleRate:            1.0,
+					},
+				},
+			},
+		}, slog.New(slog.DiscardHandler), routing.WithShadowSender(routing.ShadowSenderFunc(func(_ context.Context, _ routing.ShadowRequest) error {
+			shadowCalls.Add(1)
+			shadowDone <- struct{}{}
+			return nil
+		})))
+		if err != nil {
+			t.Fatalf("routing.New: %v", err)
+		}
+
+		sink := &captureSink{}
+		usagePlugin, err := usage.NewWithSinks(t.Context(), usage.Config{
+			Enabled:      true,
+			FlushEvery:   10 * time.Millisecond,
+			DrainTimeout: 2 * time.Second,
+		}, []usage.NamedSink{{Name: "capture", Sink: sink}}, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatalf("usage.NewWithSinks: %v", err)
+		}
+
+		var backendCalls atomic.Int32
+		gw := startMultiProviderWebSearchStack(t, upstream, nil, websearch.Config{
+			Enabled:         true,
+			Mode:            websearch.ModeGatewayOnly,
+			DefaultChain:    []string{"sdk1"},
+			SearchProviders: map[string]websearch.ProviderConfig{"sdk1": {Type: "sdk", VPCSafe: true}},
+		}, []websearch.Option{websearch.WithBackend("sdk1", &funcSearchBackend{
+			name: "sdk1",
+			fn: func(context.Context, websearch.SearchRequest) (websearch.SearchResponse, error) {
+				backendCalls.Add(1)
+				return websearch.SearchResponse{
+					Provider: "sdk1",
+					Results:  []websearch.SearchResult{{Title: "Go", URL: "https://go.dev"}},
+				}, nil
+			},
+		})}, nil,
+			gateway.WithPlugin(rp, schemas.PluginPlacementPreBuiltin, -300),
+			gateway.WithPlugin(usagePlugin, schemas.PluginPlacementPostBuiltin, math.MaxInt),
+		)
+		if err := gw.Server().RemovePlugin(t.Context(), "governance"); err != nil {
+			t.Fatalf("RemovePlugin(governance): %v", err)
+		}
+
+		// Reuse the SAME BifrostContext across 2 consecutive unary gateway-search calls,
+		// then 1 plain call without search.
+		reusedCtx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+		for i := range 2 {
+			body := mustMarshalJSON(t, map[string]any{
+				"model":    "@preset/shadowed",
+				"messages": []map[string]any{{"role": "user", "content": "search turn"}},
+			})
+			if hresp, herr := rp.HTTPTransportPreHook(reusedCtx, &schemas.HTTPRequest{
+				Method: http.MethodPost,
+				Path:   "/v1/chat/completions",
+				Body:   body,
+			}); herr != nil || hresp != nil {
+				t.Fatalf("call %d routing HTTPTransportPreHook: resp=%+v err=%v", i+1, hresp, herr)
+			}
+			_, berr := gw.Server().Client.ChatCompletionRequest(reusedCtx, &schemas.BifrostChatRequest{
+				Provider: schemas.OpenAI,
+				Model:    "gpt-4o-mini",
+				Input: []schemas.ChatMessage{{
+					Role:    schemas.ChatMessageRoleUser,
+					Content: &schemas.ChatMessageContent{ContentStr: new("search turn")},
+				}},
+				Params: &schemas.ChatParameters{WebSearchOptions: &schemas.ChatWebSearchOptions{}},
+			})
+			if berr != nil {
+				t.Fatalf("reusedCtx search call %d failed: %+v", i+1, berr)
+			}
+		}
+		if got := backendCalls.Load(); got != 2 {
+			t.Fatalf("expected 2 gateway search backend calls, got %d", got)
+		}
+
+		// Plain request on the same reused context must NOT carry stale suppression
+		// and MUST reach shadow.
+		plainBody := mustMarshalJSON(t, map[string]any{
+			"model":    "@preset/shadowed",
+			"messages": []map[string]any{{"role": "user", "content": "plain control on reused ctx"}},
+		})
+		if hresp, herr := rp.HTTPTransportPreHook(reusedCtx, &schemas.HTTPRequest{
+			Method: http.MethodPost,
+			Path:   "/v1/chat/completions",
+			Body:   plainBody,
+		}); herr != nil || hresp != nil {
+			t.Fatalf("plain routing HTTPTransportPreHook: resp=%+v err=%v", hresp, herr)
+		}
+		_, berr := gw.Server().Client.ChatCompletionRequest(reusedCtx, &schemas.BifrostChatRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-4o-mini",
+			Input: []schemas.ChatMessage{{
+				Role:    schemas.ChatMessageRoleUser,
+				Content: &schemas.ChatMessageContent{ContentStr: new("plain control on reused ctx")},
+			}},
+		})
+		if berr != nil {
+			t.Fatalf("reusedCtx plain call failed: %+v", berr)
+		}
+		select {
+		case <-shadowDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("plain control call on reused context did not reach shadow")
+		}
+		if err := rp.Cleanup(); err != nil {
+			t.Fatalf("rp.Cleanup: %v", err)
+		}
+		if got := shadowCalls.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 shadow delivery (plain control only), got %d", got)
+		}
+		if err := usagePlugin.Cleanup(); err != nil {
+			t.Fatalf("usagePlugin.Cleanup: %v", err)
+		}
+		evs := sink.snapshot()
+		if len(evs) != 3 {
+			t.Fatalf("expected 3 settled usage events, got %d (%+v)", len(evs), evs)
+		}
+		for i := range 2 {
+			if evs[i].InputTokens != 22 || evs[i].OutputTokens != 9 || evs[i].WebSearchCalls != 1 {
+				t.Fatalf("reusedCtx search call %d usage = (in=%d out=%d ws=%d), want (22, 9, 1)",
+					i+1, evs[i].InputTokens, evs[i].OutputTokens, evs[i].WebSearchCalls)
+			}
+		}
+		if evs[2].InputTokens != 12 || evs[2].OutputTokens != 4 || evs[2].WebSearchCalls != 0 {
+			t.Fatalf("reusedCtx plain call usage = (in=%d out=%d ws=%d), want (12, 4, 0)",
+				evs[2].InputTokens, evs[2].OutputTokens, evs[2].WebSearchCalls)
 		}
 	})
 }

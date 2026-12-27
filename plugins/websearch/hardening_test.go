@@ -45,9 +45,15 @@ func (b *testLiveBridge) BaseProvider(_ *schemas.BifrostContext, p schemas.Model
 	return p
 }
 
-func (b *testLiveBridge) BootAliases(schemas.ModelProvider, string) []websearchbridge.BootAlias {
+func (b *testLiveBridge) BootAliases(*schemas.BifrostContext, schemas.ModelProvider, string) []websearchbridge.BootAlias {
 	return nil
 }
+
+func (b *testLiveBridge) PinReviewedBootAliases(*schemas.BifrostContext, schemas.ModelProvider, string) []websearchbridge.BootAlias {
+	return nil
+}
+
+func (b *testLiveBridge) RestoreReviewedBootKeys(*schemas.BifrostContext) {}
 
 func (b *testLiveBridge) ModelCaps(*schemas.BifrostContext, schemas.ModelProvider, string) ModelCapabilities {
 	return ModelCapabilities{}
@@ -2342,6 +2348,290 @@ func TestRound5HardeningRegressionMatrix(t *testing.T) {
 		anns := finalResp.ResponsesResponse.Output[0].Content.ContentBlocks[0].Annotations
 		if len(anns) != 1 || anns[0].URL == nil || *anns[0].URL != "https://docs.example.com/a" {
 			t.Fatalf("expected allowed native citation preserved and disallowed stripped, got %+v", anns)
+		}
+	})
+}
+
+func TestRound6HardeningRegressionMatrix(t *testing.T) {
+	t.Parallel()
+
+	t.Run("tighten_never_widens_nil_restrictive_allowances", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name   string
+			pinned EffectivePolicy
+		}{
+			{"airgap_nil", EffectivePolicy{Mode: ModeNativeWithFallback, AirgapMode: true}},
+			{"deny_nil", EffectivePolicy{Mode: ModeDeny, Denied: true}},
+			{"vpc_nil", EffectivePolicy{Mode: ModeNativeWithFallback, VPCOnly: true}},
+			{"gateway_only_nil", EffectivePolicy{Mode: ModeGatewayOnly}},
+			{"domain_filtered_nil", EffectivePolicy{Mode: ModeNativeWithFallback, AllowedDomains: []string{"docs.example.com"}}},
+			{"max_uses_nil", EffectivePolicy{Mode: ModeNativeWithFallback, ExplicitMaxUses: new(2)}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				live := EffectivePolicy{
+					Mode:                ModeNativeWithFallback,
+					AllowWebFetch:       new(true),
+					AllowXSearch:        new(true),
+					AllowCodeExecSearch: true,
+				}
+				got := Tighten(tc.pinned, live)
+				if got.AllowWebFetchEffective() {
+					t.Fatalf("Tighten widened AllowWebFetch from nil pinned %+v with live true: %+v", tc.pinned, got)
+				}
+				if got.AllowXSearchEffective() {
+					t.Fatalf("Tighten widened AllowXSearch from nil pinned %+v with live true: %+v", tc.pinned, got)
+				}
+				if got.AllowCodeExecSearch {
+					t.Fatalf("Tighten widened AllowCodeExecSearch: %+v", got)
+				}
+			})
+		}
+	})
+
+	t.Run("openrouter_legacy_plugins_under_header_off_and_domain_filters", func(t *testing.T) {
+		t.Parallel()
+		pBlock, err := New(Config{Enabled: true, Mode: ModeNativeWithFallback, OnDenied: OnDeniedReject}, loopbackDeps())
+		if err != nil {
+			t.Fatal(err)
+		}
+		pStrip, err := New(Config{Enabled: true, Mode: ModeNativeWithFallback, OnDenied: OnDeniedStrip}, loopbackDeps())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		makeOffCtx := func() *schemas.BifrostContext {
+			parent := context.WithValue(context.Background(), websearchctx.EdgeInputKey{}, websearchctx.EdgeInput{WebSearch: "off"})
+			return schemas.NewBifrostContext(parent, schemas.NoDeadline)
+		}
+		makeReq := func(plugins any) *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{
+				RequestType: schemas.ChatCompletionRequest,
+				ChatRequest: &schemas.BifrostChatRequest{
+					Provider: schemas.OpenRouter,
+					Model:    "openai/gpt-4o-mini",
+					Params:   &schemas.ChatParameters{ExtraParams: map[string]any{"plugins": plugins}},
+				},
+			}
+		}
+
+		// 1. Block mode denies {"id":"web"}.
+		if _, sc, err := pBlock.PreLLMHook(makeOffCtx(), makeReq([]map[string]any{{"id": "web"}})); err != nil || sc == nil || *sc.Error.StatusCode != http.StatusForbidden {
+			t.Fatalf("off+block plugins:[{id:web}] want 403, got sc=%+v err=%v", sc, err)
+		}
+
+		// 2. Strip mode removes {"id":"web"} and keeps {"id":"file-parser"}.
+		out, sc, err := pStrip.PreLLMHook(makeOffCtx(), makeReq([]map[string]any{{"id": "web"}, {"id": "file-parser"}}))
+		if err != nil || sc != nil {
+			t.Fatalf("off+strip plugins:[web,file-parser] want 200, got sc=%+v err=%v", sc, err)
+		}
+		kept, _ := out.ChatRequest.Params.ExtraParams["plugins"].([]map[string]any)
+		if len(kept) != 1 || kept[0]["id"] != "file-parser" {
+			t.Fatalf("stripped plugins = %#v, want only file-parser", out.ChatRequest.Params.ExtraParams["plugins"])
+		}
+
+		// 3. Malformed plugins fails closed even under strip.
+		if _, sc, err := pStrip.PreLLMHook(makeOffCtx(), makeReq("web")); err != nil || sc == nil || *sc.Error.StatusCode != http.StatusForbidden {
+			t.Fatalf("off+strip malformed plugins want 403, got sc=%+v err=%v", sc, err)
+		}
+
+		// 4. Unrelated plugins pass through untouched.
+		outOK, sc, err := pBlock.PreLLMHook(makeOffCtx(), makeReq([]map[string]any{{"id": "file-parser"}}))
+		if err != nil || sc != nil {
+			t.Fatalf("off+block unrelated plugins want 200, got sc=%+v err=%v", sc, err)
+		}
+		if outOK.ChatRequest.Params.ExtraParams["plugins"] == nil {
+			t.Fatal("unrelated plugins entry was unexpectedly removed")
+		}
+
+		// 5. Legacy plugins on OpenAI-base custom provider cannot satisfy native_only domain filters.
+		pNative, err := New(Config{Enabled: true, Mode: ModeNativeOnly, AllowedDomains: []string{"docs.example.com"}}, loopbackDeps())
+		if err != nil {
+			t.Fatal(err)
+		}
+		openaiReq := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.OpenAI,
+				Model:    "gpt-4o-mini",
+				Params:   &schemas.ResponsesParameters{ExtraParams: map[string]any{"plugins": []map[string]any{{"id": "web"}}}},
+			},
+		}
+		if _, sc, err := pNative.PreLLMHook(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), openaiReq); err != nil || sc == nil || *sc.Error.StatusCode != http.StatusForbidden {
+			t.Fatalf("native_only+allowed_domains+legacy plugins want 403, got sc=%+v err=%v", sc, err)
+		}
+	})
+
+	t.Run("secondary_search_urls_filtered_across_responses_and_chat", func(t *testing.T) {
+		t.Parallel()
+		allowed := []string{"docs.example.com"}
+
+		respUnary := &schemas.BifrostResponse{
+			ResponsesResponse: &schemas.BifrostResponsesResponse{
+				Output: []schemas.ResponsesMessage{
+					{
+						Type: new(schemas.ResponsesMessageTypeWebSearchCall),
+						ResponsesToolMessage: &schemas.ResponsesToolMessage{
+							Action: &schemas.ResponsesToolMessageActionStruct{
+								ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{
+									Type: "open_page",
+									URL:  new("https://evil.test/secret"),
+									Sources: []schemas.ResponsesWebSearchToolCallActionSearchSource{
+										{
+											Type:     "url",
+											URL:      "https://docs.example.com/page",
+											ImageURL: new("https://cdn.evil.test/img.png"),
+										},
+										{
+											Type:     "url",
+											URL:      "https://evil.test/bad",
+											ImageURL: new("https://docs.example.com/ok.png"),
+										},
+									},
+								},
+							},
+						},
+					},
+					{
+						Type: new(schemas.ResponsesMessageTypeWebFetchCall),
+						ResponsesToolMessage: &schemas.ResponsesToolMessage{
+							Action: &schemas.ResponsesToolMessageActionStruct{
+								ResponsesWebFetchToolCallAction: &schemas.ResponsesWebFetchToolCallAction{
+									Type: "fetch",
+									URL:  "https://evil.test/fetched",
+								},
+							},
+						},
+					},
+				},
+				Videos: []schemas.VideoResult{
+					{URL: "https://docs.example.com/v1", ThumbnailURL: new("https://cdn.evil.test/t1.jpg")},
+					{URL: "https://evil.test/v2", ThumbnailURL: new("https://docs.example.com/t2.jpg")},
+				},
+			},
+		}
+
+		filtered := filterNativeResponseCitations(respUnary, allowed, false, nil)
+		wsAct := filtered.ResponsesResponse.Output[0].Action.ResponsesWebSearchToolCallAction
+		if wsAct.URL != nil {
+			t.Fatalf("blocked open_page Action.URL was not cleared: %q", *wsAct.URL)
+		}
+		if len(wsAct.Sources) != 1 || wsAct.Sources[0].URL != "https://docs.example.com/page" {
+			t.Fatalf("unexpected filtered sources: %+v", wsAct.Sources)
+		}
+		if wsAct.Sources[0].ImageURL != nil {
+			t.Fatalf("blocked source ImageURL was not cleared: %q", *wsAct.Sources[0].ImageURL)
+		}
+		wfAct := filtered.ResponsesResponse.Output[1].Action.ResponsesWebFetchToolCallAction
+		if wfAct.URL != "" {
+			t.Fatalf("blocked web_fetch Action.URL was not cleared: %q", wfAct.URL)
+		}
+		if len(filtered.ResponsesResponse.Videos) != 1 || filtered.ResponsesResponse.Videos[0].URL != "https://docs.example.com/v1" || filtered.ResponsesResponse.Videos[0].ThumbnailURL != nil {
+			t.Fatalf("unexpected filtered Responses Videos: %+v", filtered.ResponsesResponse.Videos)
+		}
+
+		chatResp := &schemas.BifrostResponse{
+			ChatResponse: &schemas.BifrostChatResponse{
+				Videos: []schemas.VideoResult{
+					{URL: "https://docs.example.com/v1", ThumbnailURL: new("https://cdn.evil.test/t1.jpg")},
+					{URL: "https://evil.test/v2"},
+				},
+			},
+		}
+		filteredChat := filterNativeResponseCitations(chatResp, allowed, false, nil)
+		if len(filteredChat.ChatResponse.Videos) != 1 || filteredChat.ChatResponse.Videos[0].ThumbnailURL != nil {
+			t.Fatalf("unexpected filtered Chat Videos: %+v", filteredChat.ChatResponse.Videos)
+		}
+	})
+
+	t.Run("streaming_responses_completed_appends_synthetic_web_search_call_preserving_output_index", func(t *testing.T) {
+		t.Parallel()
+		d := &attemptDecision{
+			useGateway: true,
+		}
+		d.active.Store(true)
+		d.recordSearchCall("ws_c1", "golang", "completed", []SearchResult{{Title: "Go", URL: "https://go.dev"}})
+		msg := schemas.ResponsesMessage{
+			ID:   new("msg_0"),
+			Type: new(schemas.ResponsesMessageTypeMessage),
+			Content: &schemas.ResponsesMessageContent{
+				ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+					Type: schemas.ResponsesOutputMessageContentTypeText,
+					Text: new("See https://go.dev"),
+				}},
+			},
+		}
+		streamResp := &schemas.BifrostResponse{
+			ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+				Type: schemas.ResponsesStreamResponseTypeCompleted,
+				Response: &schemas.BifrostResponsesResponse{
+					Output: []schemas.ResponsesMessage{msg},
+				},
+			},
+		}
+		out := applyResponsesStreamCitations(streamResp, d)
+		gotOut := out.ResponsesStreamResponse.Response.Output
+		if len(gotOut) != 2 {
+			t.Fatalf("expected 2 output items (msg + appended web_search_call), got %d", len(gotOut))
+		}
+		if gotOut[0].Type == nil || *gotOut[0].Type != schemas.ResponsesMessageTypeMessage {
+			t.Fatalf("streaming Output[0] shifted from message to %v", gotOut[0].Type)
+		}
+		if gotOut[1].Type == nil || *gotOut[1].Type != schemas.ResponsesMessageTypeWebSearchCall {
+			t.Fatalf("expected appended web_search_call at Output[1], got %v", gotOut[1].Type)
+		}
+	})
+
+	t.Run("post_builtin_native_reconciliation_updates_outcome_headers_and_counters", func(t *testing.T) {
+		t.Parallel()
+		p, err := New(Config{
+			Enabled:      true,
+			Mode:         ModeNativeWithFallback,
+			DefaultChain: []string{"sdk1"},
+			SearchProviders: map[string]ProviderConfig{
+				"sdk1": {Type: "sdk", VPCSafe: true},
+			},
+			Tools: []ToolConfig{{Name: "internal_kb_search", Description: "Search internal KB"}},
+		}, loopbackDeps(), WithBackend("sdk1", funcBackend{name: "sdk1"}))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		state := &requestState{}
+		ctx.SetValue(requestStateKey{}, state)
+		req := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.OpenAI,
+				Model:    "gpt-4o-mini",
+			},
+		}
+		out, sc, err := p.PreLLMHook(ctx, req)
+		if err != nil || sc != nil {
+			t.Fatalf("PreLLMHook: err=%v sc=%+v", err, sc)
+		}
+		out.ResponsesRequest.Params = &schemas.ResponsesParameters{
+			Tools: []schemas.ResponsesTool{{
+				Type: schemas.ResponsesToolTypeWebSearch,
+				ResponsesToolWebSearch: &schemas.ResponsesToolWebSearch{
+					ExternalWebAccess: new(false),
+				},
+			}},
+		}
+		if _, postSC := p.VerifyPostBuiltin(ctx, out); postSC != nil {
+			t.Fatalf("VerifyPostBuiltin: %+v", postSC)
+		}
+		mode, prov, _ := state.outcome()
+		if mode != "native" || prov != "openai" {
+			t.Fatalf("reconciled outcome = (%q, %q), want (native, openai)", mode, prov)
+		}
+		if p.gatewayCount.Load() != 0 || p.nativeCount.Load() != 1 {
+			t.Fatalf("reconciled counters gateway=%d native=%d, want 0, 1", p.gatewayCount.Load(), p.nativeCount.Load())
+		}
+		if !websearchctx.ShadowSuppressed(ctx) {
+			t.Fatal("expected post-builtin native search to suppress shadow traffic")
 		}
 	})
 }

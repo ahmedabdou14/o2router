@@ -10,15 +10,16 @@ import (
 // attempt. No live Core *BifrostResponse or *BifrostError pointer and no prompt,
 // completion, image, audio, or raw body payload is retained.
 type AccountingSnapshot struct {
-	Resp            *schemas.BifrostResponse
-	Err             *schemas.BifrostError
-	CostMicroUSD    int64
-	CostComputed    bool
-	TotalTokens     int
-	WebSearchCalls  int
-	HadBilledUsage  bool
-	ErrCancelled    bool
-	ErrFailureClass schemas.FailureClass
+	Resp                   *schemas.BifrostResponse
+	Err                    *schemas.BifrostError
+	CostMicroUSD           int64
+	CostComputed           bool
+	TotalTokens            int
+	WebSearchCalls         int
+	WebSearchCallsExplicit bool
+	HadBilledUsage         bool
+	ErrCancelled           bool
+	ErrFailureClass        schemas.FailureClass
 }
 
 // HasBilledUsage reports whether the captured error carried provider-billed usage.
@@ -34,7 +35,7 @@ func CaptureAccounting(ctx *schemas.BifrostContext, resp *schemas.BifrostRespons
 
 	snap.CostMicroUSD, snap.CostComputed = calculateCost(ctx, resp, err)
 	snap.TotalTokens = safeTotalTokens(resp, err)
-	snap.WebSearchCalls = safeWebSearchCalls(resp, err)
+	snap.WebSearchCalls, snap.WebSearchCallsExplicit = safeWebSearchCalls(resp, err)
 
 	if err != nil {
 		snap.HadBilledUsage, snap.ErrCancelled, snap.ErrFailureClass = safeClassifyError(err)
@@ -54,14 +55,15 @@ func safeTotalTokens(resp *schemas.BifrostResponse, err *schemas.BifrostError) (
 	return TotalTokens(resp, err)
 }
 
-func safeWebSearchCalls(resp *schemas.BifrostResponse, err *schemas.BifrostError) (calls int) {
+func safeWebSearchCalls(resp *schemas.BifrostResponse, err *schemas.BifrostError) (calls int, explicit bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			recordAccountingPanic("WebSearchCalls", r)
 			calls = 0
+			explicit = false
 		}
 	}()
-	return WebSearchCalls(resp, err)
+	return WebSearchCallsWithExplicit(resp, err)
 }
 
 func safeClassifyError(err *schemas.BifrostError) (hadBilled, cancelled bool, fc schemas.FailureClass) {

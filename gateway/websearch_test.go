@@ -1068,7 +1068,7 @@ func TestBootAliasesIncludesIdentityForMixedUnaliasedKeys(t *testing.T) {
 			},
 		},
 	})
-	got := ws.bridge.BootAliases(schemas.Azure, "my-deploy")
+	got := ws.bridge.BootAliases(nil, schemas.Azure, "my-deploy")
 	if len(got) != 1 || got[0].ModelID != "opaque-claude" || got[0].ModelFamily != schemas.ModelFamilyAnthropic {
 		t.Fatalf("single aliased key BootAliases = %+v, want only opaque-claude", got)
 	}
@@ -1083,7 +1083,7 @@ func TestBootAliasesIncludesIdentityForMixedUnaliasedKeys(t *testing.T) {
 			Models: schemas.WhiteList{"my-deploy"},
 		},
 	})
-	gotMixed := ws.bridge.BootAliases(schemas.Azure, "my-deploy")
+	gotMixed := ws.bridge.BootAliases(nil, schemas.Azure, "my-deploy")
 	if len(gotMixed) != 2 {
 		t.Fatalf("mixed aliased+unaliased BootAliases = %+v, want 2 targets", gotMixed)
 	}
@@ -1114,5 +1114,65 @@ func TestBootAliasesIncludesIdentityForMixedUnaliasedKeys(t *testing.T) {
 			gotStale.ToolChoiceStructSupported(def) != gotFresh.ToolChoiceStructSupported(def) {
 			t.Fatalf("ModelCaps with stale alias differed from fresh for default=%v", def)
 		}
+	}
+}
+
+func TestBootAliasesHonorGovernanceAndExplicitKeyFilters(t *testing.T) {
+	t.Parallel()
+
+	ws := newWebSearchRuntime(newFakeWebSearchHost(), nil, nil, nil, slog.New(slog.DiscardHandler))
+	ws.internProviderKey(&registry.ProviderKey{
+		Provider: schemas.Azure,
+		Key: schemas.Key{
+			ID:     "k-claude",
+			Name:   "claude-key",
+			Models: schemas.WhiteList{"my-deploy"},
+			Aliases: schemas.KeyAliases{
+				"my-deploy": {ModelID: "opaque-claude", ModelFamily: new(schemas.ModelFamilyAnthropic)},
+			},
+		},
+	})
+	ws.internProviderKey(&registry.ProviderKey{
+		Provider: schemas.Azure,
+		Key: schemas.Key{
+			ID:     "k-openai",
+			Name:   "openai-key",
+			Models: schemas.WhiteList{"my-deploy"},
+		},
+	})
+
+	// Governance IncludeOnlyKeys restricts BootAliases to k-openai only (unaliased -> nil aliases).
+	govOpenAI := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	govOpenAI.SetValue(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys, []string{"k-openai"})
+	if got := ws.bridge.BootAliases(govOpenAI, schemas.Azure, "my-deploy"); len(got) != 0 {
+		t.Fatalf("governance-restricted k-openai BootAliases = %+v, want empty", got)
+	}
+
+	// Governance IncludeOnlyKeys restricts to k-claude only -> returns only opaque-claude.
+	govClaude := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	govClaude.SetValue(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys, []string{"k-claude"})
+	gotClaude := ws.bridge.BootAliases(govClaude, schemas.Azure, "my-deploy")
+	if len(gotClaude) != 1 || gotClaude[0].ModelID != "opaque-claude" {
+		t.Fatalf("governance-restricted k-claude BootAliases = %+v, want only opaque-claude", gotClaude)
+	}
+
+	// Empty Governance IncludeOnlyKeys means no keys allowed.
+	govEmpty := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	govEmpty.SetValue(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys, []string{})
+	if got := ws.bridge.BootAliases(govEmpty, schemas.Azure, "my-deploy"); len(got) != 0 {
+		t.Fatalf("empty governance IncludeOnlyKeys BootAliases = %+v, want empty", got)
+	}
+
+	// Explicit key ID and key name headers narrow BootAliases.
+	explicitID := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	explicitID.SetValue(schemas.BifrostContextKeyAPIKeyID, "k-openai")
+	if got := ws.bridge.BootAliases(explicitID, schemas.Azure, "my-deploy"); len(got) != 0 {
+		t.Fatalf("explicit key ID k-openai BootAliases = %+v, want empty", got)
+	}
+	explicitName := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	explicitName.SetValue(schemas.BifrostContextKeyAPIKeyName, "claude-key")
+	gotName := ws.bridge.BootAliases(explicitName, schemas.Azure, "my-deploy")
+	if len(gotName) != 1 || gotName[0].ModelID != "opaque-claude" {
+		t.Fatalf("explicit key name claude-key BootAliases = %+v, want only opaque-claude", gotName)
 	}
 }

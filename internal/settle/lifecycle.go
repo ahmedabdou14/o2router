@@ -553,6 +553,28 @@ func (lc *Lifecycle) WaitAccountingPublish() {
 	}
 }
 
+// ObserveInjectedToolsFlag records live injected-tool context transitions during
+// the active attempt. Observing BifrostContextKeyInjectedToolsExecuted == false
+// (after Bifrost resets it at unary attempt start) clears the stale-prior latch
+// so a subsequent false->true transition is attributed to this attempt.
+func (lc *Lifecycle) ObserveInjectedToolsFlag(ctx context.Context) {
+	if lc == nil || ctx == nil {
+		return
+	}
+	if pending, _ := ctx.Value(schemas.BifrostContextKeyStreamTurnPending).(bool); pending {
+		lc.sawInjectedInAttempt.Store(true)
+		return
+	}
+	exec, _ := ctx.Value(schemas.BifrostContextKeyInjectedToolsExecuted).(bool)
+	if !exec {
+		lc.priorInjectedToolsExecuted.Store(false)
+		return
+	}
+	if !lc.priorInjectedToolsExecuted.Load() {
+		lc.sawInjectedInAttempt.Store(true)
+	}
+}
+
 // ExecutedInjectedToolsThisAttempt reports whether the active attempt executed
 // an injected tool (isolated from stale prior-request context values on reused
 // Go contexts).
@@ -569,13 +591,15 @@ func (lc *Lifecycle) ExecutedInjectedToolsThisAttempt(ctx context.Context) bool 
 	if ctx == nil {
 		return false
 	}
-	pending, _ := ctx.Value(schemas.BifrostContextKeyStreamTurnPending).(bool)
-	exec, _ := ctx.Value(schemas.BifrostContextKeyInjectedToolsExecuted).(bool)
-	hit := pending || websearchctx.Executed(ctx) || (!lc.priorInjectedToolsExecuted.Load() && exec)
-	if hit {
-		lc.sawInjectedInAttempt.Store(true)
+	lc.ObserveInjectedToolsFlag(ctx)
+	if lc.sawInjectedInAttempt.Load() {
+		return true
 	}
-	return hit
+	if websearchctx.Executed(ctx) {
+		lc.sawInjectedInAttempt.Store(true)
+		return true
+	}
+	return false
 }
 
 func (lc *Lifecycle) isStreamTurnPendingLocked() bool {
@@ -2146,6 +2170,7 @@ func (lc *Lifecycle) carryForwardPendingBillingLocked(attemptSeq uint64, effSnap
 		effSnap.CostComputed = lc.pendingStreamResp.CostComputed
 		effSnap.TotalTokens = lc.pendingStreamResp.TotalTokens
 		effSnap.WebSearchCalls = lc.pendingStreamResp.WebSearchCalls
+		effSnap.WebSearchCallsExplicit = lc.pendingStreamResp.WebSearchCallsExplicit
 	case lc.silentEOFMultiTurn && lc.silentEOFMultiTurnSnap != nil && lc.silentEOFMultiTurnSnap.HasBilledUsage():
 		copyBilledFields(effSnap, lc.silentEOFMultiTurnSnap)
 		lc.silentEOFMultiTurnSnap = nil
@@ -2157,6 +2182,7 @@ func copyBilledFields(dst, src *AccountingSnapshot) {
 	dst.CostComputed = src.CostComputed
 	dst.TotalTokens = src.TotalTokens
 	dst.WebSearchCalls = src.WebSearchCalls
+	dst.WebSearchCallsExplicit = src.WebSearchCallsExplicit
 	dst.HadBilledUsage = src.HadBilledUsage
 	if src.Err != nil && src.Err.ExtraFields.BilledUsage != nil {
 		dst.Err.ExtraFields.BilledUsage = CloneLLMUsage(src.Err.ExtraFields.BilledUsage)

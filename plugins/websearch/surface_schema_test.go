@@ -2,8 +2,15 @@ package websearch
 
 import (
 	"context"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
+	"os/exec"
+	"path/filepath"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -97,4 +104,110 @@ func plantExtraParams(elemType reflect.Type) reflect.Value {
 		}
 	}
 	return reflect.Value{}
+}
+
+// TestGeminiInteractionsAgentPrefixesDriftGuard parses Bifrost's
+// geminiInteractionsAgentPrefixes from the pinned module source and verifies
+// every agent prefix is classified as an implicit search model and denied
+// fail-closed under airgap mode (catching new Bifrost Interactions agents).
+func TestGeminiInteractionsAgentPrefixesDriftGuard(t *testing.T) {
+	t.Parallel()
+
+	out, err := exec.CommandContext(t.Context(), "go", "list", "-m", "-f", "{{.Dir}}", "github.com/maximhq/bifrost/core").Output()
+	if err != nil {
+		t.Fatalf("resolve bifrost/core dir: %v", err)
+	}
+	srcPath := filepath.Join(strings.TrimSpace(string(out)), "providers", "gemini", "interactions.go")
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, srcPath, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", srcPath, err)
+	}
+
+	consts := make(map[string]string)
+	var prefixes []string
+	for _, decl := range file.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for i, name := range vs.Names {
+				if i >= len(vs.Values) {
+					continue
+				}
+				if gd.Tok == token.CONST {
+					if lit, ok := vs.Values[i].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						if s, err := strconv.Unquote(lit.Value); err == nil {
+							consts[name.Name] = s
+						}
+					}
+				}
+				if gd.Tok == token.VAR && name.Name == "geminiInteractionsAgentPrefixes" {
+					cl, ok := vs.Values[i].(*ast.CompositeLit)
+					if !ok {
+						t.Fatalf("geminiInteractionsAgentPrefixes is %T, want CompositeLit", vs.Values[i])
+					}
+					for _, elt := range cl.Elts {
+						switch e := elt.(type) {
+						case *ast.BasicLit:
+							if e.Kind == token.STRING {
+								if s, err := strconv.Unquote(e.Value); err == nil {
+									prefixes = append(prefixes, s)
+								}
+							}
+						case *ast.Ident:
+							if s, ok := consts[e.Name]; ok {
+								prefixes = append(prefixes, s)
+							} else {
+								prefixes = append(prefixes, "__UNRESOLVED__:"+e.Name)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	for i, pfx := range prefixes {
+		if name, ok := strings.CutPrefix(pfx, "__UNRESOLVED__:"); ok {
+			if s, exists := consts[name]; exists {
+				prefixes[i] = s
+			} else {
+				t.Fatalf("unresolved const %q in geminiInteractionsAgentPrefixes", name)
+			}
+		}
+	}
+	if len(prefixes) < 2 {
+		t.Fatalf("expected >= 2 Gemini Interactions agent prefixes in %s, got %v", srcPath, prefixes)
+	}
+
+	p, err := New(Config{Enabled: true, AirgapMode: true}, loopbackDeps())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pfx := range prefixes {
+		model := pfx + "preview-09-2026"
+		if !isImplicitSearchModel(model, nil) {
+			t.Errorf("Gemini Interactions agent model %q (prefix %q) is not classified as implicit search model", model, pfx)
+		}
+		if !isGeminiInteractionsAgentModel(model) {
+			t.Errorf("Gemini Interactions agent model %q (prefix %q) is not matched by isGeminiInteractionsAgentModel", model, pfx)
+		}
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		req := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.Gemini,
+				Model:    model,
+			},
+		}
+		_, sc, hookErr := p.PreLLMHook(ctx, req)
+		if hookErr != nil || sc == nil || sc.Error == nil || sc.Error.StatusCode == nil || *sc.Error.StatusCode != http.StatusForbidden {
+			t.Errorf("airgap PreLLMHook(%q) = (sc=%+v, err=%v), want 403", model, sc, hookErr)
+		}
+	}
 }

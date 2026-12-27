@@ -1012,15 +1012,17 @@ func (p *Plugin) recordStreamChunkBody(ctx *schemas.BifrostContext, rec *usageRe
 
 func captureLiveSnapshot(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) settle.AccountingSnapshot {
 	cost, costOK := settle.CalculateCostWithFlag(ctx, resp, bifrostErr)
+	wsCalls, wsExplicit := settle.WebSearchCallsWithExplicit(resp, bifrostErr)
 	return settle.AccountingSnapshot{
-		Resp:           resp,
-		Err:            bifrostErr,
-		CostMicroUSD:   cost,
-		CostComputed:   costOK,
-		TotalTokens:    settle.TotalTokens(resp, bifrostErr),
-		WebSearchCalls: settle.WebSearchCalls(resp, bifrostErr),
-		HadBilledUsage: bifrostErr != nil && bifrostErr.ExtraFields.BilledUsage != nil,
-		ErrCancelled:   settle.Cancelled(bifrostErr),
+		Resp:                   resp,
+		Err:                    bifrostErr,
+		CostMicroUSD:           cost,
+		CostComputed:           costOK,
+		TotalTokens:            settle.TotalTokens(resp, bifrostErr),
+		WebSearchCalls:         wsCalls,
+		WebSearchCallsExplicit: wsExplicit,
+		HadBilledUsage:         bifrostErr != nil && bifrostErr.ExtraFields.BilledUsage != nil,
+		ErrCancelled:           settle.Cancelled(bifrostErr),
 	}
 }
 
@@ -1315,21 +1317,22 @@ func callSiteID(raw string) string {
 }
 
 type terminalPlan struct {
-	willEmitTerminal     bool
-	willEmitOlderPending bool
-	provider             schemas.ModelProvider
-	model                string
-	attemptIdx           int
-	eventID              string
-	outcome              string
-	snap                 settle.AccountingSnapshot
-	reportedUsage        *schemas.BifrostLLMUsage
-	reportedCost         int64
-	reportedWebSearch    int
-	wastedIn             int
-	wastedOut            int
-	wastedCost           int64
-	termImgs             int
+	willEmitTerminal       bool
+	willEmitOlderPending   bool
+	provider               schemas.ModelProvider
+	model                  string
+	attemptIdx             int
+	eventID                string
+	outcome                string
+	snap                   settle.AccountingSnapshot
+	reportedUsage          *schemas.BifrostLLMUsage
+	reportedCost           int64
+	reportedWebSearch      int
+	reportedWebSearchKnown bool
+	wastedIn               int
+	wastedOut              int
+	wastedCost             int64
+	termImgs               int
 
 	olderProvider   schemas.ModelProvider
 	olderModel      string
@@ -1473,7 +1476,7 @@ func (p *Plugin) emitOlderPending(ctx *schemas.BifrostContext, rec *usageRecord,
 	ev.ID = plan.olderEventID
 	ev.CostMicroUSD = plan.olderSnap.CostMicroUSD
 	ev.ImageCount = plan.olderImgs
-	if n := snapNativeWebSearchCalls(plan.olderSnap); n > 0 {
+	if n, _ := snapNativeWebSearchCalls(plan.olderSnap); n > 0 {
 		ev.WebSearchCalls += n
 	}
 	ev.servedRoute(ctx, plan.olderSnap.Resp, plan.olderSnap.Err)
@@ -1587,7 +1590,7 @@ func (p *Plugin) finalizePlanLocked(
 	plan.outcome = outcome
 	plan.snap = snap
 	plan.reportedUsage, plan.reportedCost = rec.reported.Last()
-	plan.reportedWebSearch = rec.reported.LastWebSearchCalls()
+	plan.reportedWebSearch, plan.reportedWebSearchKnown = rec.reported.LastWebSearchCallsWithExplicit()
 	if !willEmit {
 		rec.wastedIn, rec.wastedOut, rec.wastedCost = 0, 0, 0
 		return plan
@@ -1667,14 +1670,14 @@ func resolveFailedAttemptBillingLocked(
 	if attemptSeq != 0 {
 		rec.foldedAttemptSeq = attemptSeq
 	}
-	effWS := settle.WebSearchCalls(nil, bifrostErr)
-	if repWS := rec.reported.LastWebSearchCalls(); repWS > effWS {
-		effWS = repWS
-	}
+	effWS, effWSExplicit := settle.WebSearchCallsWithExplicit(nil, bifrostErr)
+	repWS, repWSExplicit := rec.reported.LastWebSearchCallsWithExplicit()
+	effWS = resolveNativeWebSearchCalls(effWS, effWSExplicit, repWS, repWSExplicit)
 	return nil, effU, effCost, effWS, false
 }
 
 func consumeHeldFailedAttemptLocked(rec *usageRecord, attemptSeq uint64, lc *settle.Lifecycle) (*schemas.BifrostResponse, *schemas.BifrostLLMUsage, int64, int, bool) {
+	repWS, repWSExplicit := rec.reported.LastWebSearchCallsWithExplicit()
 	if snap, isResp, ok := rec.pending.Match(attemptSeq); ok {
 		var resp *schemas.BifrostResponse
 		if isResp {
@@ -1684,7 +1687,8 @@ func consumeHeldFailedAttemptLocked(rec *usageRecord, attemptSeq uint64, lc *set
 		u := usageOf(resp, snap.Err)
 		rec.pending.Clear()
 		rec.foldedAttemptSeq = attemptSeq
-		return resp, u, snap.CostMicroUSD, snapNativeWebSearchCalls(snap), true
+		snapWS, snapWSExplicit := snapNativeWebSearchCalls(snap)
+		return resp, u, snap.CostMicroUSD, resolveNativeWebSearchCalls(snapWS, snapWSExplicit, repWS, repWSExplicit), true
 	}
 	if lc != nil {
 		if captured := lc.LatestCapturedAccounting(); captured != nil && captured.AttemptSeq == attemptSeq && captured.Snap.HasBilledUsage() {
@@ -1692,7 +1696,8 @@ func consumeHeldFailedAttemptLocked(rec *usageRecord, attemptSeq uint64, lc *set
 			u := usageOf(resp, captured.Snap.Err)
 			rec.pending.Clear()
 			rec.foldedAttemptSeq = attemptSeq
-			return resp, u, captured.Snap.CostMicroUSD, snapNativeWebSearchCalls(captured.Snap), true
+			snapWS, snapWSExplicit := snapNativeWebSearchCalls(captured.Snap)
+			return resp, u, captured.Snap.CostMicroUSD, resolveNativeWebSearchCalls(snapWS, snapWSExplicit, repWS, repWSExplicit), true
 		}
 	}
 	return nil, nil, 0, 0, false
@@ -1751,11 +1756,25 @@ func (p *Plugin) emitFailedAttemptFromLock(
 	p.emit(ev)
 }
 
-func snapNativeWebSearchCalls(snap settle.AccountingSnapshot) int {
-	if snap.WebSearchCalls > 0 {
-		return snap.WebSearchCalls
+func snapNativeWebSearchCalls(snap settle.AccountingSnapshot) (int, bool) {
+	if snap.WebSearchCallsExplicit {
+		return snap.WebSearchCalls, true
 	}
-	return settle.WebSearchCalls(snap.Resp, snap.Err)
+	n, explicit := settle.WebSearchCallsWithExplicit(snap.Resp, snap.Err)
+	if explicit {
+		return n, true
+	}
+	return max(snap.WebSearchCalls, n), false
+}
+
+func resolveNativeWebSearchCalls(snapCount int, snapExplicit bool, repCount int, repExplicit bool) int {
+	if snapExplicit {
+		return snapCount
+	}
+	if repExplicit {
+		return repCount
+	}
+	return max(snapCount, repCount)
 }
 
 func (p *Plugin) finishRecordSnap(ctx *schemas.BifrostContext, rec *usageRecord, plan terminalPlan) {
@@ -1789,9 +1808,11 @@ func (p *Plugin) finishRecordSnap(ctx *schemas.BifrostContext, rec *usageRecord,
 	ev.servedRoute(ctx, snap.Resp, snap.Err)
 	p.maybeTokenizeCancelled(ctx, rec, &ev, u)
 	ev.ImageCount = plan.termImgs
-	nativeWS := max(snapNativeWebSearchCalls(snap), plan.reportedWebSearch)
+	snapWS, snapWSExplicit := snapNativeWebSearchCalls(snap)
+	nativeWS := resolveNativeWebSearchCalls(snapWS, snapWSExplicit, plan.reportedWebSearch, plan.reportedWebSearchKnown)
+	nativeWSKnown := snapWSExplicit || plan.reportedWebSearchKnown
 	if !isStreamFailedOrCancelled {
-		ev.recordResponseUnits(snap.Resp, snap.Err, nativeWS)
+		ev.recordResponseUnits(snap.Resp, snap.Err, nativeWS, nativeWSKnown)
 	} else if nativeWS > 0 {
 		ev.WebSearchCalls += nativeWS
 	}
@@ -1897,6 +1918,7 @@ func (p *Plugin) flushHeldPendingFromLock(
 		rec.observeFinalImageLocked(pendingSeq, pending.Resp)
 	}
 	imgs := int(rec.imagesDone.Swap(0))
+	repWS, repWSExplicit := rec.reported.LastWebSearchCallsWithExplicit()
 	finishPendingClearLocked(rec, pendingSeq)
 	rec.mu.Unlock()
 	if tracked {
@@ -1913,7 +1935,8 @@ func (p *Plugin) flushHeldPendingFromLock(
 		ev.CostMicroUSD = pending.CostMicroUSD
 	}
 	ev.ImageCount = imgs
-	if n := snapNativeWebSearchCalls(pending); n > 0 {
+	snapWS, snapWSExplicit := snapNativeWebSearchCalls(pending)
+	if n := resolveNativeWebSearchCalls(snapWS, snapWSExplicit, repWS, repWSExplicit); n > 0 {
 		ev.WebSearchCalls += n
 	}
 	ev.servedRoute(ctx, pending.Resp, pending.Err)
@@ -2062,6 +2085,7 @@ func (p *Plugin) emitSkippedFailureFromLock(
 	tracked := p.open.beginEmit()
 	idx, evID, prov, mod, ok := rec.claimAttemptLocked()
 	imgs := int(rec.imagesDone.Swap(0))
+	repWS, repWSExplicit := rec.reported.LastWebSearchCallsWithExplicit()
 	if resetOut {
 		rec.resetAttemptOutputLocked()
 	}
@@ -2083,7 +2107,8 @@ func (p *Plugin) emitSkippedFailureFromLock(
 		ev.CostMicroUSD = effSnap.CostMicroUSD
 	}
 	ev.ImageCount = imgs
-	if n := snapNativeWebSearchCalls(effSnap); n > 0 {
+	snapWS, snapWSExplicit := snapNativeWebSearchCalls(effSnap)
+	if n := resolveNativeWebSearchCalls(snapWS, snapWSExplicit, repWS, repWSExplicit); n > 0 {
 		ev.WebSearchCalls += n
 	}
 	if fromPending {

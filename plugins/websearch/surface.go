@@ -44,6 +44,7 @@ var (
 		extraParamSearchParameters,
 		"plugins",
 		"compound_custom",
+		"agent",
 		"cachedContent",
 		"cached_content",
 		"prompt",
@@ -131,6 +132,7 @@ type surfaceReport struct {
 	hasContainerIDReplay       bool
 	hasAnthropicCodeExecSearch bool
 	hasUnrewritableRawSearch   bool
+	hasLegacyWebPlugins        bool
 	forcedSearch               bool
 	forcedChoice               bool
 	forcedSpecificFunc         bool
@@ -233,6 +235,29 @@ func stripColonOnlineToken(model string) (string, bool) {
 	return strings.Join(kept, ":"), stripped
 }
 
+func modelBaseName(model string) string {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	if lower == "" {
+		return ""
+	}
+	if idx := strings.LastIndex(lower, "/"); idx >= 0 {
+		lower = lower[idx+1:]
+	}
+	if idx := strings.Index(lower, ":"); idx >= 0 {
+		lower = lower[:idx]
+	}
+	return lower
+}
+
+func isAntigravityAgentModel(model string) bool {
+	return strings.HasPrefix(modelBaseName(model), "antigravity-")
+}
+
+func isGeminiInteractionsAgentModel(model string) bool {
+	base := modelBaseName(model)
+	return strings.HasPrefix(base, "deep-research-") || strings.HasPrefix(base, "antigravity-")
+}
+
 func matchesBuiltinImplicitModel(baseName string) bool {
 	switch {
 	case strings.HasPrefix(baseName, "sonar"):
@@ -244,6 +269,8 @@ func matchesBuiltinImplicitModel(baseName string) bool {
 	case strings.Contains(baseName, "-search-preview"):
 		return true
 	case strings.Contains(baseName, "deep-research"):
+		return true
+	case strings.HasPrefix(baseName, "antigravity-"):
 		return true
 	default:
 		return false
@@ -336,6 +363,16 @@ func scanRequestSurface(ctx *schemas.BifrostContext, req *schemas.BifrostRequest
 	return rep
 }
 
+func aliasTargetsImplicitModel(alias websearchbridge.BootAlias, extra []string) bool {
+	return (alias.ModelID != "" && isImplicitSearchModel(alias.ModelID, extra)) ||
+		(alias.ModelName != "" && isImplicitSearchModel(alias.ModelName, extra))
+}
+
+func aliasTargetsAntigravityAgent(alias websearchbridge.BootAlias) bool {
+	return (alias.ModelID != "" && isAntigravityAgentModel(alias.ModelID)) ||
+		(alias.ModelName != "" && isAntigravityAgentModel(alias.ModelName))
+}
+
 func checkImplicitModels(opts scanOptions, rep *surfaceReport) {
 	if hasColonOnlineToken(strings.ToLower(strings.TrimSpace(opts.model))) {
 		rep.hasColonOnline = true
@@ -346,13 +383,19 @@ func checkImplicitModels(opts scanOptions, rep *surfaceReport) {
 		rep.hasSearchSurface = true
 		rep.hasImplicitModelSearch = true
 	}
+	hasFetchAgent := isAntigravityAgentModel(opts.model)
 	for _, alias := range opts.aliases {
-		if (alias.ModelID != "" && isImplicitSearchModel(alias.ModelID, opts.eff.AdditionalImplicit)) ||
-			(alias.ModelName != "" && isImplicitSearchModel(alias.ModelName, opts.eff.AdditionalImplicit)) {
+		if aliasTargetsImplicitModel(alias, opts.eff.AdditionalImplicit) {
 			rep.hasSearchSurface = true
 			rep.hasImplicitModelSearch = true
-			break
 		}
+		if aliasTargetsAntigravityAgent(alias) {
+			hasFetchAgent = true
+		}
+	}
+	if hasFetchAgent && !opts.eff.SearchDenied() && !opts.eff.VPCOnly && !opts.eff.AllowWebFetchEffective() {
+		rep.setDeny(http.StatusForbidden, "policy_websearch_egress_tool_denied",
+			"Hosted URL fetch agent model is denied by websearch policy.")
 	}
 }
 
@@ -437,9 +480,12 @@ func scanRawRequestJSON(raw []byte, opts scanOptions, rep *surfaceReport) {
 			rep.hasSearchSurface = true
 			rep.hasNativeToolSearch = true
 		}
-	} else if gjson.GetBytes(raw, extraParamSearchParameters).Exists() || gjson.GetBytes(raw, extraParamWebSearchOptions).Exists() {
-		rep.hasSearchSurface = true
-		rep.hasNativeToolSearch = true
+	} else {
+		if gjson.GetBytes(raw, extraParamSearchParameters).Exists() || gjson.GetBytes(raw, extraParamWebSearchOptions).Exists() {
+			rep.hasSearchSurface = true
+			rep.hasNativeToolSearch = true
+		}
+		scanRawLegacySearchTopKeys(raw, rep)
 	}
 
 	tools := gjson.GetBytes(raw, "tools")
@@ -1437,11 +1483,103 @@ func scanExtraParams(req *schemas.BifrostRequest, opts scanOptions, rep *surface
 	if rep.denied() {
 		return
 	}
+	scanExtraLegacySearchParams(extra, rep)
 	if !opts.restrictive {
 		markNonRestrictiveExtraSearch(extra, rep)
 		return
 	}
 	scanRestrictiveExtraParams(extra, req.ChatRequest != nil, opts, rep)
+}
+
+func scanRawLegacySearchTopKeys(raw []byte, rep *surfaceReport) {
+	if p := gjson.GetBytes(raw, "plugins"); p.Exists() && p.Type != gjson.Null {
+		hasWeb, malformed := inspectLegacyPluginsJSON([]byte(p.Raw))
+		if malformed {
+			rep.hasSearchSurface = true
+			rep.hasNativeToolSearch = true
+			rep.hasUnrewritableRawSearch = true
+		} else if hasWeb {
+			rep.hasSearchSurface = true
+			rep.hasNativeToolSearch = true
+			rep.hasLegacyWebPlugins = true
+		}
+	}
+	if a := gjson.GetBytes(raw, "agent"); a.Exists() && a.Type != gjson.Null {
+		if a.Type != gjson.String || strings.TrimSpace(a.String()) != "" {
+			rep.hasSearchSurface = true
+			rep.hasImplicitModelSearch = true
+			rep.hasUnrewritableRawSearch = true
+		}
+	}
+	if cc := gjson.GetBytes(raw, "compound_custom"); cc.Exists() && cc.Type != gjson.Null {
+		rep.hasSearchSurface = true
+		rep.hasNativeToolSearch = true
+		rep.hasUnrewritableRawSearch = true
+	}
+}
+
+func scanExtraLegacySearchParams(extra map[string]any, rep *surfaceReport) {
+	for k, val := range extra {
+		if val == nil {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "plugins":
+			hasWeb, malformed := inspectLegacyPluginsValue(val)
+			if malformed {
+				rep.hasSearchSurface = true
+				rep.hasNativeToolSearch = true
+				rep.hasUnrewritableRawSearch = true
+			} else if hasWeb {
+				rep.hasSearchSurface = true
+				rep.hasNativeToolSearch = true
+				rep.hasLegacyWebPlugins = true
+			}
+		case "agent":
+			if s, ok := val.(string); !ok || strings.TrimSpace(s) != "" {
+				rep.hasSearchSurface = true
+				rep.hasImplicitModelSearch = true
+				rep.hasUnrewritableRawSearch = true
+			}
+		case "compound_custom":
+			rep.hasSearchSurface = true
+			rep.hasNativeToolSearch = true
+			rep.hasUnrewritableRawSearch = true
+		}
+	}
+}
+
+func inspectLegacyPluginsValue(val any) (hasWeb, malformed bool) {
+	raw, err := json.Marshal(val)
+	if err != nil {
+		return true, true
+	}
+	return inspectLegacyPluginsJSON(raw)
+}
+
+func inspectLegacyPluginsJSON(raw []byte) (hasWeb, malformed bool) {
+	var entries []map[string]any
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return true, true
+	}
+	for _, entry := range entries {
+		if entry == nil {
+			return true, true
+		}
+		for k, v := range entry {
+			if !strings.EqualFold(strings.TrimSpace(k), "id") {
+				continue
+			}
+			id, ok := v.(string)
+			if !ok {
+				return true, true
+			}
+			if strings.EqualFold(strings.TrimSpace(id), "web") {
+				hasWeb = true
+			}
+		}
+	}
+	return hasWeb, false
 }
 
 func markNonRestrictiveExtraSearch(extra map[string]any, rep *surfaceReport) {
@@ -1753,7 +1891,10 @@ func resolveNativeCapabilitiesForWire(
 	case schemas.BedrockMantle:
 		return nativeSearchCaps{supported: isResponses}
 	case schemas.Gemini, schemas.Vertex:
-		return nativeSearchCaps{supported: true, supportsBlockedDomains: !isResponses || !hasPreviewTool}
+		return nativeSearchCaps{
+			supported:              true,
+			supportsBlockedDomains: (!isResponses || !hasPreviewTool) && !isGeminiInteractionsAgentModel(model),
+		}
 	case schemas.Perplexity:
 		return resolvePerplexityNativeCaps(isResponses, model)
 	case schemas.XAI:

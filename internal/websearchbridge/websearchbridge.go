@@ -37,7 +37,9 @@ type BootAlias struct {
 type Bridge interface {
 	CurrentPolicySnapshot() *livepolicy.Snapshot
 	BaseProvider(ctx *schemas.BifrostContext, p schemas.ModelProvider) schemas.ModelProvider
-	BootAliases(p schemas.ModelProvider, model string) []BootAlias
+	BootAliases(ctx *schemas.BifrostContext, p schemas.ModelProvider, model string) []BootAlias
+	PinReviewedBootAliases(ctx *schemas.BifrostContext, p schemas.ModelProvider, model string) []BootAlias
+	RestoreReviewedBootKeys(ctx *schemas.BifrostContext)
 	ModelCaps(ctx *schemas.BifrostContext, p schemas.ModelProvider, model string) ModelCapabilities
 	HasPIIOutputGate() bool
 	HasExpectedBodySHA256(ctx *schemas.BifrostContext) bool

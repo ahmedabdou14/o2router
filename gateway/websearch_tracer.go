@@ -148,9 +148,7 @@ func observePendingTurn(ctx context.Context, lc *settle.Lifecycle) {
 	if lc == nil || ctx == nil {
 		return
 	}
-	if pending, _ := ctx.Value(schemas.BifrostContextKeyStreamTurnPending).(bool); pending {
-		lc.MarkSawInjectedInAttempt()
-	}
+	lc.ObserveInjectedToolsFlag(ctx)
 }
 
 func (t *settleTracer) StartSpan(ctx context.Context, name string, kind schemas.SpanKind) (context.Context, schemas.SpanHandle) {

@@ -49,14 +49,21 @@ func (e *Event) tokenizerModel() string {
 	return e.Model
 }
 
-func (e *Event) recordResponseUnits(r *schemas.BifrostResponse, failure *schemas.BifrostError, snapWebSearchCalls int) {
+func (e *Event) recordResponseUnits(r *schemas.BifrostResponse, failure *schemas.BifrostError, snapWebSearchCalls int, snapWebSearchKnown bool) {
 	if r != nil && failure == nil {
 		e.recordTypedResponseUnits(r)
 	}
-	if n := snapWebSearchCalls; n > 0 {
-		e.WebSearchCalls += n
-	} else if n := settle.WebSearchCalls(r, failure); n > 0 {
-		e.WebSearchCalls += n
+	switch {
+	case snapWebSearchKnown:
+		if snapWebSearchCalls > 0 {
+			e.WebSearchCalls += snapWebSearchCalls
+		}
+	case snapWebSearchCalls > 0:
+		e.WebSearchCalls += snapWebSearchCalls
+	default:
+		if n := settle.WebSearchCalls(r, failure); n > 0 {
+			e.WebSearchCalls += n
+		}
 	}
 	if failure == nil && e.Outcome == OutcomeUnknown && e.hasResponseUnits() {
 		e.Outcome = OutcomeSuccess

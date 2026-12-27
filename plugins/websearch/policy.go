@@ -266,7 +266,7 @@ func (cp *CompiledPolicy) computeGatewayRestrictive() bool {
 		return false
 	}
 	if isPolicyRestrictiveFields(
-		cp.airgapMode, cp.mode, cp.onDenied, cp.vpcOnly, cp.maxSensitivity,
+		cp.airgapMode, cp.mode, cp.vpcOnly, cp.maxSensitivity,
 		len(cp.allowedDomains) > 0, len(cp.blockedDomains) > 0, cp.explicitMaxUses,
 		cp.allowWebFetch, cp.allowXSearch,
 	) {
@@ -307,7 +307,7 @@ func (cp *CompiledPolicy) computeAllowsGatewayExecution() bool {
 
 func (r compiledRule) isRestrictive() bool {
 	return r.deny || isPolicyRestrictiveFields(
-		r.airgapMode, r.mode, r.onDenied, r.vpcOnly, r.maxSensitivity,
+		r.airgapMode, r.mode, r.vpcOnly, r.maxSensitivity,
 		len(r.allowedDomains) > 0, len(r.blockedDomains) > 0, r.maxUses,
 		r.allowWebFetch, r.allowXSearch,
 	)
@@ -316,7 +316,7 @@ func (r compiledRule) isRestrictive() bool {
 // IsRestrictive returns the canonical non-circular restrictiveness predicate.
 func (e EffectivePolicy) IsRestrictive() bool {
 	return e.Denied || isPolicyRestrictiveFields(
-		e.AirgapMode, e.Mode, e.OnDenied, e.VPCOnly, e.MaxSensitivity,
+		e.AirgapMode, e.Mode, e.VPCOnly, e.MaxSensitivity,
 		len(e.AllowedDomains) > 0 || e.AllowedDomainsDenyAll, len(e.BlockedDomains) > 0,
 		e.ExplicitMaxUses, e.AllowWebFetch, e.AllowXSearch,
 	)
@@ -324,7 +324,7 @@ func (e EffectivePolicy) IsRestrictive() bool {
 
 func isPolicyRestrictiveFields(
 	airgap bool,
-	mode, onDenied string,
+	mode string,
 	vpcOnly bool,
 	maxSens string,
 	hasAllowed, hasBlocked bool,
@@ -334,7 +334,7 @@ func isPolicyRestrictiveFields(
 	if airgap || vpcOnly || maxSens != "" || hasAllowed || hasBlocked || maxUses != nil {
 		return true
 	}
-	if mode == ModeDeny || mode == ModeGatewayOnly || onDenied == OnDeniedStrip {
+	if mode == ModeDeny || mode == ModeGatewayOnly {
 		return true
 	}
 	if allowFetch != nil && !*allowFetch {
@@ -657,6 +657,14 @@ func intersectModes(a, b string, vpcOnly bool) string {
 // Tighten monotonically narrows a pinned request policy against a live reload snapshot.
 func Tighten(pinned, live EffectivePolicy) EffectivePolicy {
 	out := pinned
+	tightenModeAndFlags(&out, pinned, live)
+	tightenSensitivityAndLimits(&out, pinned, live)
+	tightenDomainsAndChain(&out, pinned, live)
+	tightenHostedAllowances(&out, pinned, live)
+	return out
+}
+
+func tightenModeAndFlags(out *EffectivePolicy, pinned, live EffectivePolicy) {
 	out.AirgapMode = pinned.AirgapMode || live.AirgapMode
 	out.VPCOnly = pinned.VPCOnly || live.VPCOnly
 	out.Denied = pinned.Denied || live.Denied || out.AirgapMode || live.Mode == ModeDeny
@@ -668,12 +676,16 @@ func Tighten(pinned, live EffectivePolicy) EffectivePolicy {
 			out.Denied = true
 		}
 	}
-	out.AllowWebFetch = combineOptionalBoolStrict(pinned.AllowWebFetch, live.AllowWebFetch)
-	out.AllowXSearch = combineOptionalBoolStrict(pinned.AllowXSearch, live.AllowXSearch)
 	out.AllowCodeExecSearch = pinned.AllowCodeExecSearch && live.AllowCodeExecSearch
-	tightenSensitivityAndLimits(&out, pinned, live)
-	tightenDomainsAndChain(&out, pinned, live)
-	return out
+}
+
+func tightenHostedAllowances(out *EffectivePolicy, pinned, live EffectivePolicy) {
+	allowFetch := pinned.AllowWebFetchEffective() && live.AllowWebFetchEffective() &&
+		!out.AirgapMode && !out.VPCOnly && !out.SearchDenied()
+	out.AllowWebFetch = new(allowFetch)
+	allowX := pinned.AllowXSearchEffective() && live.AllowXSearchEffective() &&
+		!out.AirgapMode && !out.VPCOnly && !out.SearchDenied() && out.Mode != ModeGatewayOnly
+	out.AllowXSearch = new(allowX)
 }
 
 func tightenSensitivityAndLimits(out *EffectivePolicy, pinned, live EffectivePolicy) {

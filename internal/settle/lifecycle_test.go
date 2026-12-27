@@ -2,6 +2,7 @@ package settle_test
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -703,4 +704,182 @@ func TestShouldDeferStreamStartupErrorIgnoresPriorInjectedToolsFlag(t *testing.T
 	if !settle.ShouldDeferStreamStartupError(ctx, false, billedErr) {
 		t.Fatal("expected ShouldDeferStreamStartupError to ignore stale prior BifrostContextKeyInjectedToolsExecuted on reused context")
 	}
+}
+
+func TestRound6NativeWebSearchMeteringAndReusedContextInjectedTools(t *testing.T) {
+	t.Parallel()
+
+	unmarshalItem := func(t *testing.T, raw string) schemas.ResponsesMessage {
+		t.Helper()
+		var item schemas.ResponsesMessage
+		if err := json.Unmarshal([]byte(raw), &item); err != nil {
+			t.Fatalf("unmarshal ResponsesMessage: %v", err)
+		}
+		return item
+	}
+
+	t.Run("unary_find_in_page_and_explicit_zero", func(t *testing.T) {
+		t.Parallel()
+		searchItem := unmarshalItem(t, `{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"go"}}`)
+		openPageItem := unmarshalItem(t, `{"type":"web_search_call","id":"ws_2","status":"completed","action":{"type":"open_page","url":"https://go.dev"}}`)
+		findInPageItem := unmarshalItem(t, `{"type":"web_search_call","id":"ws_3","status":"completed","action":{"type":"find_in_page","url":"https://go.dev","pattern":"1.26"}}`)
+
+		mixed := &schemas.BifrostResponse{
+			ResponsesResponse: &schemas.BifrostResponsesResponse{
+				Output: []schemas.ResponsesMessage{searchItem, openPageItem, findInPageItem},
+			},
+		}
+		if got, explicit := settle.WebSearchCallsWithExplicit(mixed, nil); got != 1 || explicit {
+			t.Fatalf("unary search+open_page+find_in_page = (%d, %v), want (1, false)", got, explicit)
+		}
+
+		explicitZero := &schemas.BifrostResponse{
+			ResponsesResponse: &schemas.BifrostResponsesResponse{
+				ToolUsage: &schemas.ToolUsage{WebSearch: &schemas.WebSearchToolUsage{NumRequests: 0}},
+				Output:    []schemas.ResponsesMessage{searchItem},
+			},
+		}
+		if got, explicit := settle.WebSearchCallsWithExplicit(explicitZero, nil); got != 0 || !explicit {
+			t.Fatalf("explicit zero ToolUsage = (%d, %v), want (0, true)", got, explicit)
+		}
+
+		xaiZero := &schemas.BifrostResponse{
+			ResponsesResponse: &schemas.BifrostResponsesResponse{
+				Usage: &schemas.ResponsesResponseUsage{
+					ServerSideToolUsageDetails: &schemas.ResponsesServerSideToolUsageDetails{WebSearchCalls: 0, XSearchCalls: 2},
+				},
+				Output: []schemas.ResponsesMessage{searchItem},
+			},
+		}
+		if got, explicit := settle.WebSearchCallsWithExplicit(xaiZero, nil); got != 0 || !explicit {
+			t.Fatalf("explicit zero ServerSideToolUsageDetails = (%d, %v), want (0, true)", got, explicit)
+		}
+	})
+
+	t.Run("stream_reported_per_item_reconciliation_and_explicit_precedence", func(t *testing.T) {
+		t.Parallel()
+		root := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		searchItem := unmarshalItem(t, `{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"go"}}`)
+		openPageItem := unmarshalItem(t, `{"type":"web_search_call","id":"ws_2","status":"completed","action":{"type":"open_page","url":"https://go.dev"}}`)
+		findInPageItem := unmarshalItem(t, `{"type":"web_search_call","id":"ws_3","status":"completed","action":{"type":"find_in_page","url":"https://go.dev","pattern":"1.26"}}`)
+
+		// 1. Keyed search + open_page + find_in_page -> (1, false).
+		var rep settle.Reported
+		for i, id := range []string{"ws_1", "ws_2", "ws_3"} {
+			rep.Observe(root, &schemas.BifrostResponse{
+				ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+					Type:        schemas.ResponsesStreamResponseTypeWebSearchCallCompleted,
+					ItemID:      new(id),
+					OutputIndex: new(i),
+				},
+			}, false)
+		}
+		for i, item := range []schemas.ResponsesMessage{searchItem, openPageItem, findInPageItem} {
+			cp := item
+			rep.Observe(root, &schemas.BifrostResponse{
+				ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+					Type:        schemas.ResponsesStreamResponseTypeOutputItemDone,
+					OutputIndex: new(i),
+					Item:        &cp,
+				},
+			}, false)
+		}
+		if got, explicit := rep.LastWebSearchCallsWithExplicit(); got != 1 || explicit {
+			t.Fatalf("stream search+open_page+find_in_page = (%d, %v), want (1, false)", got, explicit)
+		}
+
+		// 2. Interrupted stream: ws_1 got completed (never done) + ws_2 got open_page done -> 1 (no cross-item subtraction).
+		var interrupted settle.Reported
+		interrupted.Observe(root, &schemas.BifrostResponse{
+			ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+				Type:        schemas.ResponsesStreamResponseTypeWebSearchCallCompleted,
+				ItemID:      new("ws_1"),
+				OutputIndex: new(0),
+			},
+		}, false)
+		interrupted.Observe(root, &schemas.BifrostResponse{
+			ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+				Type:        schemas.ResponsesStreamResponseTypeOutputItemDone,
+				OutputIndex: new(1),
+				Item:        &openPageItem,
+			},
+		}, false)
+		if got, explicit := interrupted.LastWebSearchCallsWithExplicit(); got != 1 || explicit {
+			t.Fatalf("interrupted stream with unrelated non-search done = (%d, %v), want (1, false)", got, explicit)
+		}
+
+		// 3. Explicit terminal counter (1 or 0) overrides higher inferred stream completions.
+		for _, wantExplicit := range []int{1, 0} {
+			var expRep settle.Reported
+			for i, id := range []string{"ws_1", "ws_2"} {
+				expRep.Observe(root, &schemas.BifrostResponse{
+					ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+						Type:        schemas.ResponsesStreamResponseTypeWebSearchCallCompleted,
+						ItemID:      new(id),
+						OutputIndex: new(i),
+					},
+				}, false)
+			}
+			expRep.Observe(root, &schemas.BifrostResponse{
+				ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+					Type: schemas.ResponsesStreamResponseTypeCompleted,
+					Response: &schemas.BifrostResponsesResponse{
+						ToolUsage: &schemas.ToolUsage{WebSearch: &schemas.WebSearchToolUsage{NumRequests: wantExplicit}},
+						Output:    []schemas.ResponsesMessage{searchItem},
+					},
+				},
+			}, false)
+			if got, explicit := expRep.LastWebSearchCallsWithExplicit(); got != wantExplicit || !explicit {
+				t.Fatalf("explicit terminal %d = (%d, %v), want (%d, true)", wantExplicit, got, explicit, wantExplicit)
+			}
+		}
+
+		// 4. Omitted output_item.done reconciled against response.completed Output items.
+		var noDoneRep settle.Reported
+		for i, id := range []string{"ws_1", "ws_3"} {
+			noDoneRep.Observe(root, &schemas.BifrostResponse{
+				ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+					Type:        schemas.ResponsesStreamResponseTypeWebSearchCallCompleted,
+					ItemID:      new(id),
+					OutputIndex: new(i),
+				},
+			}, false)
+		}
+		noDoneRep.Observe(root, &schemas.BifrostResponse{
+			ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+				Type: schemas.ResponsesStreamResponseTypeCompleted,
+				Response: &schemas.BifrostResponsesResponse{
+					Output: []schemas.ResponsesMessage{searchItem, findInPageItem},
+				},
+			},
+		}, false)
+		if got, explicit := noDoneRep.LastWebSearchCallsWithExplicit(); got != 1 || explicit {
+			t.Fatalf("omitted output_item.done reconciled with response.completed = (%d, %v), want (1, false)", got, explicit)
+		}
+	})
+
+	t.Run("reused_context_observes_unary_injected_tools_reset_and_new_execution", func(t *testing.T) {
+		t.Parallel()
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		// Stale flag left from previous request on reused Go context.
+		ctx.SetValue(schemas.BifrostContextKeyInjectedToolsExecuted, true)
+		lc := settle.ResetRequestLifecycle(ctx, nil)
+		lc.BeginAttempt(ctx, &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest})
+
+		// Before Bifrost clears the flag, stale prior flag must NOT report execution in this attempt.
+		if lc.ExecutedInjectedToolsThisAttempt(ctx) {
+			t.Fatal("stale prior InjectedToolsExecuted must not report execution before reset")
+		}
+		// Bifrost clears the flag to false at start of unary retry/attempt before opening Turn 1 spans.
+		ctx.SetValue(schemas.BifrostContextKeyInjectedToolsExecuted, false)
+		lc.ObserveInjectedToolsFlag(ctx)
+		if lc.ExecutedInjectedToolsThisAttempt(ctx) {
+			t.Fatal("reset InjectedToolsExecuted=false must report false")
+		}
+		// Turn 1 triggers an injected tool and Bifrost sets the flag back to true.
+		ctx.SetValue(schemas.BifrostContextKeyInjectedToolsExecuted, true)
+		if !lc.ExecutedInjectedToolsThisAttempt(ctx) {
+			t.Fatal("same-attempt InjectedToolsExecuted transition false->true must be detected")
+		}
+	})
 }

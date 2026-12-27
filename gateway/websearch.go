@@ -43,10 +43,19 @@ const (
 )
 
 type bootKeyInfo struct {
-	enabled     *bool
-	aliases     schemas.KeyAliases
-	models      schemas.WhiteList
-	blacklisted schemas.BlackList
+	name          string
+	enabled       *bool
+	aliases       schemas.KeyAliases
+	models        schemas.WhiteList
+	blacklisted   schemas.BlackList
+	vllmModelName string
+}
+
+type pinnedReviewedKeysKey struct{}
+
+type pinnedReviewedKeysState struct {
+	hadPrev bool
+	prev    any
 }
 
 type webSearchRuntime struct {
@@ -260,11 +269,17 @@ func (ws *webSearchRuntime) recordProviderKeyLocked(
 	if key.Enabled != nil {
 		enabled = new(*key.Enabled)
 	}
+	vllmModel := ""
+	if key.VLLMKeyConfig != nil {
+		vllmModel = key.VLLMKeyConfig.ModelName
+	}
 	byKey[key.ID] = bootKeyInfo{
-		enabled:     enabled,
-		aliases:     aliases,
-		models:      slices.Clone(key.Models),
-		blacklisted: slices.Clone(key.BlacklistedModels),
+		name:          key.Name,
+		enabled:       enabled,
+		aliases:       aliases,
+		models:        slices.Clone(key.Models),
+		blacklisted:   slices.Clone(key.BlacklistedModels),
+		vllmModelName: vllmModel,
 	}
 }
 
@@ -533,11 +548,47 @@ func (b *webSearchBridge) BaseProvider(_ *schemas.BifrostContext, p schemas.Mode
 	return p
 }
 
-func (b *webSearchBridge) BootAliases(p schemas.ModelProvider, model string) []websearchbridge.BootAlias {
+func (b *webSearchBridge) BootAliases(ctx *schemas.BifrostContext, p schemas.ModelProvider, model string) []websearchbridge.BootAlias {
 	if b == nil || b.ws == nil || p == "" || model == "" {
 		return nil
 	}
-	keys := b.ws.eligibleProviderKeys(p, model)
+	keys, _, _ := b.ws.eligibleProviderKeys(ctx, p, b.BaseProvider(ctx, p), model)
+	return bootAliasesFromKeys(keys, model)
+}
+
+func (b *webSearchBridge) PinReviewedBootAliases(ctx *schemas.BifrostContext, p schemas.ModelProvider, model string) []websearchbridge.BootAlias {
+	if b == nil || b.ws == nil || p == "" || model == "" {
+		return nil
+	}
+	keys, keyIDs, fromLiveStore := b.ws.eligibleProviderKeys(ctx, p, b.BaseProvider(ctx, p), model)
+	if ctx != nil && fromLiveStore {
+		if _, already := ctx.Value(pinnedReviewedKeysKey{}).(pinnedReviewedKeysState); !already {
+			prev := ctx.Value(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys)
+			ctx.SetValue(pinnedReviewedKeysKey{}, pinnedReviewedKeysState{
+				hadPrev: prev != nil,
+				prev:    prev,
+			})
+		}
+		ctx.SetValue(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys, keyIDs)
+	}
+	return bootAliasesFromKeys(keys, model)
+}
+
+func (b *webSearchBridge) RestoreReviewedBootKeys(ctx *schemas.BifrostContext) {
+	if ctx == nil {
+		return
+	}
+	if st, ok := ctx.Value(pinnedReviewedKeysKey{}).(pinnedReviewedKeysState); ok {
+		ctx.ClearValue(pinnedReviewedKeysKey{})
+		if st.hadPrev {
+			ctx.SetValue(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys, st.prev)
+		} else {
+			ctx.ClearValue(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys)
+		}
+	}
+}
+
+func bootAliasesFromKeys(keys []bootKeyInfo, model string) []websearchbridge.BootAlias {
 	if len(keys) == 0 {
 		return nil
 	}
@@ -566,45 +617,155 @@ func (b *webSearchBridge) BootAliases(p schemas.ModelProvider, model string) []w
 	return out
 }
 
-func (ws *webSearchRuntime) eligibleProviderKeys(p schemas.ModelProvider, model string) []bootKeyInfo {
-	if ws.srv != nil && ws.srv.Config != nil && ws.srv.Config.LiveStore != nil {
-		list, ok := ws.srv.Config.LiveStore.Views.ProviderKeyLists.Get(string(p))
-		if !ok || list == nil {
-			return nil
-		}
-		ws.mu.Lock()
-		defer ws.mu.Unlock()
-		keys := make([]bootKeyInfo, 0, len(*list))
-		for _, k := range *list {
-			ki := bootKeyInfo{
-				enabled:     k.Enabled,
-				aliases:     ws.bootKeyAliases[bootAliasKey(p, k.ID)],
-				models:      k.Models,
-				blacklisted: k.BlacklistedModels,
-			}
-			if ki.canServeModel(model) {
-				keys = append(keys, ki)
-			}
-		}
-		return keys
+func governanceIncludeOnlySet(ctx *schemas.BifrostContext) (map[string]struct{}, bool) {
+	if ctx == nil {
+		return nil, false
 	}
+	v := ctx.Value(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys)
+	if v == nil {
+		return nil, false
+	}
+	ids, ok := v.([]string)
+	if !ok {
+		return nil, false
+	}
+	set := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		set[id] = struct{}{}
+	}
+	return set, true
+}
+
+func explicitKeyFilter(ctx *schemas.BifrostContext) (keyID, keyName string) {
+	if ctx == nil {
+		return "", ""
+	}
+	if id, ok := ctx.Value(schemas.BifrostContextKeyAPIKeyID).(string); ok {
+		if id = strings.TrimSpace(id); id != "" {
+			return id, ""
+		}
+	}
+	if name, ok := ctx.Value(schemas.BifrostContextKeyAPIKeyName).(string); ok {
+		if name = strings.TrimSpace(name); name != "" {
+			return "", name
+		}
+	}
+	return "", ""
+}
+
+type keyEligibilityFilter struct {
+	govSet       map[string]struct{}
+	govActive    bool
+	explicitID   string
+	explicitName string
+}
+
+func (f keyEligibilityFilter) matches(id, name string) bool {
+	if f.govActive {
+		if _, allowed := f.govSet[id]; !allowed {
+			return false
+		}
+	}
+	if f.explicitID != "" && id != f.explicitID {
+		return false
+	}
+	return f.explicitName == "" || name == f.explicitName
+}
+
+func (ws *webSearchRuntime) eligibleProviderKeys(
+	ctx *schemas.BifrostContext,
+	p, baseProvider schemas.ModelProvider,
+	model string,
+) (keys []bootKeyInfo, keyIDs []string, fromLiveStore bool) {
+	govSet, govActive := governanceIncludeOnlySet(ctx)
+	explicitID, explicitName := explicitKeyFilter(ctx)
+	filter := keyEligibilityFilter{
+		govSet:       govSet,
+		govActive:    govActive,
+		explicitID:   explicitID,
+		explicitName: explicitName,
+	}
+	if ws.srv != nil && ws.srv.Config != nil && ws.srv.Config.LiveStore != nil {
+		keys, keyIDs = ws.eligibleLiveStoreKeys(p, baseProvider, model, filter)
+		return keys, keyIDs, true
+	}
+	keys, keyIDs = ws.eligibleBootKeys(p, baseProvider, model, filter)
+	return keys, keyIDs, false
+}
+
+func (ws *webSearchRuntime) eligibleLiveStoreKeys(
+	p, baseProvider schemas.ModelProvider,
+	model string,
+	filter keyEligibilityFilter,
+) ([]bootKeyInfo, []string) {
+	if filter.govActive && len(filter.govSet) == 0 {
+		return nil, []string{}
+	}
+	list, ok := ws.srv.Config.LiveStore.Views.ProviderKeyLists.Get(string(p))
+	if !ok || list == nil {
+		return nil, []string{}
+	}
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	keys := make([]bootKeyInfo, 0, len(*list))
+	keyIDs := make([]string, 0, len(*list))
+	for _, k := range *list {
+		if !filter.matches(k.ID, k.Name) {
+			continue
+		}
+		vllmModel := ""
+		if k.VLLMKeyConfig != nil {
+			vllmModel = k.VLLMKeyConfig.ModelName
+		}
+		ki := bootKeyInfo{
+			name:          k.Name,
+			enabled:       k.Enabled,
+			aliases:       ws.bootKeyAliases[bootAliasKey(p, k.ID)],
+			models:        k.Models,
+			blacklisted:   k.BlacklistedModels,
+			vllmModelName: vllmModel,
+		}
+		if ki.canServeModel(baseProvider, model) {
+			keys = append(keys, ki)
+			keyIDs = append(keyIDs, k.ID)
+		}
+	}
+	return keys, keyIDs
+}
+
+func (ws *webSearchRuntime) eligibleBootKeys(
+	p, baseProvider schemas.ModelProvider,
+	model string,
+	filter keyEligibilityFilter,
+) ([]bootKeyInfo, []string) {
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
 	byKey := ws.bootProviderKeys[p]
 	keys := make([]bootKeyInfo, 0, len(byKey))
-	for _, ki := range byKey {
-		if ki.canServeModel(model) {
+	keyIDs := make([]string, 0, len(byKey))
+	for id, ki := range byKey {
+		if !filter.matches(id, ki.name) {
+			continue
+		}
+		if ki.canServeModel(baseProvider, model) {
 			keys = append(keys, ki)
+			keyIDs = append(keyIDs, id)
 		}
 	}
-	return keys
+	return keys, keyIDs
 }
 
-func (ki bootKeyInfo) canServeModel(model string) bool {
+func (ki bootKeyInfo) canServeModel(baseProvider schemas.ModelProvider, model string) bool {
 	if ki.enabled != nil && !*ki.enabled {
 		return false
 	}
-	return ki.models.IsAllowed(model) && !ki.blacklisted.IsBlocked(model)
+	if !ki.models.IsAllowed(model) || ki.blacklisted.IsBlocked(model) {
+		return false
+	}
+	if baseProvider == schemas.VLLM && ki.vllmModelName != "" {
+		return ki.vllmModelName == ki.aliases.Resolve(model)
+	}
+	return true
 }
 
 func bootAliasFromConfig(ac *schemas.AliasConfig) (websearchbridge.BootAlias, bool) {

@@ -377,10 +377,21 @@ func imageTokens(u *schemas.ImageUsage) int {
 // bifrostErr's BilledUsage or resp (never summing both), deduplicating
 // mirrored provider counters with max.
 func WebSearchCalls(resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) int {
+	n, _ := WebSearchCallsWithExplicit(resp, bifrostErr)
+	return n
+}
+
+// WebSearchCallsWithExplicit returns the native web search call count together
+// with whether an authoritative provider counter was explicitly present
+// (including an explicit zero).
+func WebSearchCallsWithExplicit(resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (count int, explicit bool) {
 	if bifrostErr != nil && bifrostErr.ExtraFields.BilledUsage != nil {
-		return llmUsageWebSearchCalls(bifrostErr.ExtraFields.BilledUsage)
+		return llmUsageWebSearchCallsExplicit(bifrostErr.ExtraFields.BilledUsage)
 	}
-	return responseWebSearchCalls(resp)
+	if n, known := explicitResponseWebSearchCalls(resp); known {
+		return n, true
+	}
+	return responseWebSearchCalls(resp), false
 }
 
 func responseWebSearchCalls(r *schemas.BifrostResponse) int {
@@ -389,81 +400,91 @@ func responseWebSearchCalls(r *schemas.BifrostResponse) int {
 	}
 	switch {
 	case r.ChatResponse != nil:
-		return llmUsageWebSearchCalls(r.ChatResponse.Usage)
+		n, _ := llmUsageWebSearchCallsExplicit(r.ChatResponse.Usage)
+		return n
 	case r.ResponsesResponse != nil:
 		return responsesWebSearchCalls(r.ResponsesResponse)
 	case r.ResponsesStreamResponse != nil:
 		return responsesWebSearchCalls(r.ResponsesStreamResponse.Response)
 	case r.PassthroughResponse != nil && r.PassthroughResponse.PassthroughUsage != nil:
-		return llmUsageWebSearchCalls(r.PassthroughResponse.PassthroughUsage.LLMUsage)
+		n, _ := llmUsageWebSearchCallsExplicit(r.PassthroughResponse.PassthroughUsage.LLMUsage)
+		return n
 	default:
 		return 0
 	}
 }
 
-func llmUsageWebSearchCalls(u *schemas.BifrostLLMUsage) int {
+func llmUsageWebSearchCallsExplicit(u *schemas.BifrostLLMUsage) (count int, explicit bool) {
 	if u == nil {
-		return 0
+		return 0, false
 	}
 	n := 0
+	known := false
 	if u.ToolUsage != nil && u.ToolUsage.WebSearch != nil {
-		n = max(n, u.ToolUsage.WebSearch.NumRequests)
+		n = max(n, max(u.ToolUsage.WebSearch.NumRequests, 0))
+		known = true
 	}
 	//nolint:staticcheck // SA1019: still populated by Bifrost until 3.0.0
 	if u.CompletionTokensDetails != nil && u.CompletionTokensDetails.NumSearchQueries != nil {
 		//nolint:staticcheck // SA1019: still populated by Bifrost until 3.0.0
-		n = max(n, *u.CompletionTokensDetails.NumSearchQueries)
+		n = max(n, max(*u.CompletionTokensDetails.NumSearchQueries, 0))
+		known = true
 	}
-	return n
+	return n, known
 }
 
-func explicitResponseWebSearchCalls(r *schemas.BifrostResponse) int {
+func explicitResponseWebSearchCalls(r *schemas.BifrostResponse) (count int, explicit bool) {
 	if r == nil {
-		return 0
+		return 0, false
 	}
 	switch {
 	case r.ChatResponse != nil:
-		return llmUsageWebSearchCalls(r.ChatResponse.Usage)
+		return llmUsageWebSearchCallsExplicit(r.ChatResponse.Usage)
 	case r.ResponsesResponse != nil:
 		return explicitResponsesWebSearchCalls(r.ResponsesResponse)
 	case r.ResponsesStreamResponse != nil:
 		return explicitResponsesWebSearchCalls(r.ResponsesStreamResponse.Response)
 	case r.PassthroughResponse != nil && r.PassthroughResponse.PassthroughUsage != nil:
-		return llmUsageWebSearchCalls(r.PassthroughResponse.PassthroughUsage.LLMUsage)
+		return llmUsageWebSearchCallsExplicit(r.PassthroughResponse.PassthroughUsage.LLMUsage)
 	default:
-		return 0
+		return 0, false
 	}
 }
 
-func explicitResponsesWebSearchCalls(rr *schemas.BifrostResponsesResponse) int {
+func explicitResponsesWebSearchCalls(rr *schemas.BifrostResponsesResponse) (count int, explicit bool) {
 	if rr == nil {
-		return 0
+		return 0, false
 	}
 	n := 0
+	known := false
 	if rr.ToolUsage != nil && rr.ToolUsage.WebSearch != nil {
-		n = max(n, rr.ToolUsage.WebSearch.NumRequests)
+		n = max(n, max(rr.ToolUsage.WebSearch.NumRequests, 0))
+		known = true
 	}
 	if rr.Usage != nil {
 		if rr.Usage.ToolUsage != nil && rr.Usage.ToolUsage.WebSearch != nil {
-			n = max(n, rr.Usage.ToolUsage.WebSearch.NumRequests)
+			n = max(n, max(rr.Usage.ToolUsage.WebSearch.NumRequests, 0))
+			known = true
 		}
 		if rr.Usage.ServerSideToolUsageDetails != nil {
-			n = max(n, rr.Usage.ServerSideToolUsageDetails.WebSearchCalls)
+			n = max(n, max(rr.Usage.ServerSideToolUsageDetails.WebSearchCalls, 0))
+			known = true
 		}
 		//nolint:staticcheck // SA1019: still populated by Bifrost until 3.0.0
 		if rr.Usage.OutputTokensDetails != nil && rr.Usage.OutputTokensDetails.NumSearchQueries != nil {
 			//nolint:staticcheck // SA1019: still populated by Bifrost until 3.0.0
-			n = max(n, *rr.Usage.OutputTokensDetails.NumSearchQueries)
+			n = max(n, max(*rr.Usage.OutputTokensDetails.NumSearchQueries, 0))
+			known = true
 		}
 	}
-	return n
+	return n, known
 }
 
 func responsesWebSearchCalls(rr *schemas.BifrostResponsesResponse) int {
 	if rr == nil {
 		return 0
 	}
-	if n := explicitResponsesWebSearchCalls(rr); n > 0 {
+	if n, explicit := explicitResponsesWebSearchCalls(rr); explicit {
 		return n
 	}
 	completedItems := 0
@@ -477,7 +498,7 @@ func responsesWebSearchCalls(rr *schemas.BifrostResponsesResponse) int {
 
 // classifyCompletedWebSearchItem reports whether item is a completed
 // web_search_call output item, and whether its action is explicitly non-search
-// (such as "open_page" or "find").
+// (such as "open_page", "find", or "find_in_page").
 func classifyCompletedWebSearchItem(item *schemas.ResponsesMessage) (completed, nonSearch bool) {
 	if item == nil || item.Type == nil || *item.Type != schemas.ResponsesMessageTypeWebSearchCall {
 		return false, false
@@ -485,13 +506,31 @@ func classifyCompletedWebSearchItem(item *schemas.ResponsesMessage) (completed, 
 	if item.Status == nil || !strings.EqualFold(*item.Status, schemas.ResponsesResponseStatusCompleted) {
 		return false, false
 	}
-	if item.ResponsesToolMessage != nil &&
-		item.Action != nil &&
-		item.Action.ResponsesWebSearchToolCallAction != nil {
-		actionType := strings.TrimSpace(item.Action.ResponsesWebSearchToolCallAction.Type)
-		if actionType != "" && !strings.EqualFold(actionType, "search") {
-			return true, true
-		}
+	if actionType := webSearchCallActionType(item); actionType != "" && !strings.EqualFold(actionType, "search") {
+		return true, true
 	}
 	return true, false
+}
+
+func webSearchCallActionType(item *schemas.ResponsesMessage) string {
+	if item == nil || item.ResponsesToolMessage == nil || item.Action == nil {
+		return ""
+	}
+	a := item.Action
+	switch {
+	case a.ResponsesWebSearchToolCallAction != nil:
+		return strings.TrimSpace(a.ResponsesWebSearchToolCallAction.Type)
+	case a.ResponsesComputerToolCallAction != nil:
+		// Bifrost decodes OpenAI Responses action types outside {"search","open_page","find"}
+		// (including "find_in_page") into ResponsesComputerToolCallAction.
+		return strings.TrimSpace(a.ResponsesComputerToolCallAction.Type)
+	case a.ResponsesWebFetchToolCallAction != nil:
+		return strings.TrimSpace(a.ResponsesWebFetchToolCallAction.Type)
+	case a.ResponsesLocalShellToolCallAction != nil:
+		return strings.TrimSpace(a.ResponsesLocalShellToolCallAction.Type)
+	case a.ResponsesMCPApprovalRequestAction != nil:
+		return strings.TrimSpace(a.ResponsesMCPApprovalRequestAction.Type)
+	default:
+		return ""
+	}
 }

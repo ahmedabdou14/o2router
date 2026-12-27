@@ -469,7 +469,7 @@ func applyResponsesUnaryCitations(
 	calls []executedSearchCall,
 	catalog map[string]SearchResult,
 ) *schemas.BifrostResponse {
-	rr, changed := enrichResponsesObject(resp.ResponsesResponse, d, calls, catalog)
+	rr, changed := enrichResponsesObject(resp.ResponsesResponse, d, calls, catalog, false)
 	if !changed {
 		return resp
 	}
@@ -541,7 +541,7 @@ func applyResponsesStreamCitations(resp *schemas.BifrostResponse, d *attemptDeci
 		if ev.Response == nil {
 			return resp
 		}
-		rr, changed := enrichResponsesObject(ev.Response, d, calls, catalog)
+		rr, changed := enrichResponsesObject(ev.Response, d, calls, catalog, true)
 		if !changed {
 			return resp
 		}
@@ -561,6 +561,7 @@ func enrichResponsesObject(
 	d *attemptDecision,
 	calls []executedSearchCall,
 	catalog map[string]SearchResult,
+	appendSynthetic bool,
 ) (*schemas.BifrostResponsesResponse, bool) {
 	if rr == nil {
 		return nil, false
@@ -586,7 +587,11 @@ func enrichResponsesObject(
 		return rr, false
 	}
 	if len(wsItems) > 0 {
-		output = append(wsItems, output...)
+		if appendSynthetic {
+			output = append(output, wsItems...)
+		} else {
+			output = append(wsItems, output...)
+		}
 	}
 	cp := *rr
 	cp.Output = output
@@ -837,14 +842,16 @@ func filterChatResponseCitations(resp *schemas.BifrostResponse, allowURL func(st
 		}
 	}
 	searchResults, srDropped := filterSchemaSearchResults(cr.SearchResults, allowURL)
+	videos, vDropped := filterSchemaVideoResults(cr.Videos, allowURL)
 	citations, cDropped := filterStringURLSlice(cr.Citations, allowURL)
-	if !changed && !srDropped && !cDropped {
+	if !changed && !srDropped && !vDropped && !cDropped {
 		return resp
 	}
 	out := *resp
 	crCopy := *cr
 	crCopy.Choices = choices
 	crCopy.SearchResults = searchResults
+	crCopy.Videos = videos
 	crCopy.Citations = citations
 	crCopy.ExtraFields.RawResponse = nil
 	out.ChatResponse = &crCopy
@@ -885,6 +892,10 @@ func filterResponsesStreamCitations(resp *schemas.BifrostResponse, allowURL func
 		evCopy.SearchResults = sr
 		changed = true
 	}
+	if vs, dropped := filterSchemaVideoResults(ev.Videos, allowURL); dropped {
+		evCopy.Videos = vs
+		changed = true
+	}
 	if cs, dropped := filterStringURLSlice(ev.Citations, allowURL); dropped {
 		evCopy.Citations = cs
 		changed = true
@@ -912,13 +923,15 @@ func filterResponsesObjectCitations(
 		}
 	}
 	searchResults, srDropped := filterSchemaSearchResults(rr.SearchResults, allowURL)
+	videos, vDropped := filterSchemaVideoResults(rr.Videos, allowURL)
 	citations, cDropped := filterStringURLSlice(rr.Citations, allowURL)
-	if !changed && !srDropped && !cDropped {
+	if !changed && !srDropped && !vDropped && !cDropped {
 		return rr, false
 	}
 	cp := *rr
 	cp.Output = output
 	cp.SearchResults = searchResults
+	cp.Videos = videos
 	cp.Citations = citations
 	cp.ExtraFields.RawResponse = nil
 	return &cp, true
@@ -941,28 +954,81 @@ func filterResponsesMessageCitations(msg schemas.ResponsesMessage, allowURL func
 			msg.Content = &content
 		}
 	}
-	if msg.ResponsesToolMessage != nil && msg.Action != nil &&
-		msg.Action.ResponsesWebSearchToolCallAction != nil &&
-		len(msg.Action.ResponsesWebSearchToolCallAction.Sources) > 0 {
-		orig := msg.Action.ResponsesWebSearchToolCallAction.Sources
-		kept := make([]schemas.ResponsesWebSearchToolCallActionSearchSource, 0, len(orig))
-		for _, s := range orig {
-			if s.URL != "" && allowURL(s.URL) {
-				kept = append(kept, s)
-			}
-		}
-		if len(kept) != len(orig) {
+	if msg.ResponsesToolMessage != nil && msg.Action != nil {
+		if act, aChanged := filterResponsesToolActionURLs(msg.Action, allowURL); aChanged {
 			tm := *msg.ResponsesToolMessage
-			act := *tm.Action
-			wsAct := *act.ResponsesWebSearchToolCallAction
-			wsAct.Sources = kept
-			act.ResponsesWebSearchToolCallAction = &wsAct
-			tm.Action = &act
+			tm.Action = act
 			msg.ResponsesToolMessage = &tm
 			changed = true
 		}
 	}
 	return msg, changed
+}
+
+func filterResponsesToolActionURLs(
+	action *schemas.ResponsesToolMessageActionStruct,
+	allowURL func(string) bool,
+) (*schemas.ResponsesToolMessageActionStruct, bool) {
+	if action == nil {
+		return nil, false
+	}
+	act := *action
+	changed := false
+	if act.ResponsesWebSearchToolCallAction != nil {
+		wsAct, wsChanged := filterWebSearchActionURLs(act.ResponsesWebSearchToolCallAction, allowURL)
+		if wsChanged {
+			act.ResponsesWebSearchToolCallAction = wsAct
+			changed = true
+		}
+	}
+	if act.ResponsesWebFetchToolCallAction != nil &&
+		act.ResponsesWebFetchToolCallAction.URL != "" &&
+		!allowURL(act.ResponsesWebFetchToolCallAction.URL) {
+		wfAct := *act.ResponsesWebFetchToolCallAction
+		wfAct.URL = ""
+		act.ResponsesWebFetchToolCallAction = &wfAct
+		changed = true
+	}
+	if !changed {
+		return action, false
+	}
+	return &act, true
+}
+
+func filterWebSearchActionURLs(
+	ws *schemas.ResponsesWebSearchToolCallAction,
+	allowURL func(string) bool,
+) (*schemas.ResponsesWebSearchToolCallAction, bool) {
+	wsAct := *ws
+	changed := false
+	if wsAct.URL != nil && strings.TrimSpace(*wsAct.URL) != "" && !allowURL(*wsAct.URL) {
+		wsAct.URL = nil
+		changed = true
+	}
+	if len(wsAct.Sources) > 0 {
+		orig := wsAct.Sources
+		kept := make([]schemas.ResponsesWebSearchToolCallActionSearchSource, 0, len(orig))
+		srcChanged := false
+		for _, s := range orig {
+			if s.URL == "" || !allowURL(s.URL) {
+				srcChanged = true
+				continue
+			}
+			if s.ImageURL != nil && strings.TrimSpace(*s.ImageURL) != "" && !allowURL(*s.ImageURL) {
+				s.ImageURL = nil
+				srcChanged = true
+			}
+			kept = append(kept, s)
+		}
+		if srcChanged {
+			wsAct.Sources = kept
+			changed = true
+		}
+	}
+	if !changed {
+		return ws, false
+	}
+	return &wsAct, true
 }
 
 func filterResponsesBlockCitations(b schemas.ResponsesMessageContentBlock, allowURL func(string) bool) (schemas.ResponsesMessageContentBlock, bool) {
@@ -1007,6 +1073,29 @@ func filterSchemaSearchResults(in []schemas.SearchResult, allowURL func(string) 
 		}
 	}
 	return kept, len(kept) != len(in)
+}
+
+func filterSchemaVideoResults(in []schemas.VideoResult, allowURL func(string) bool) ([]schemas.VideoResult, bool) {
+	if len(in) == 0 {
+		return in, false
+	}
+	kept := make([]schemas.VideoResult, 0, len(in))
+	changed := false
+	for _, v := range in {
+		if v.URL == "" || !allowURL(v.URL) {
+			changed = true
+			continue
+		}
+		if v.ThumbnailURL != nil && strings.TrimSpace(*v.ThumbnailURL) != "" && !allowURL(*v.ThumbnailURL) {
+			v.ThumbnailURL = nil
+			changed = true
+		}
+		kept = append(kept, v)
+	}
+	if !changed {
+		return in, false
+	}
+	return kept, true
 }
 
 func filterStringURLSlice(in []string, allowURL func(string) bool) ([]string, bool) {
