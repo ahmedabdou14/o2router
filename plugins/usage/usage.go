@@ -1048,6 +1048,7 @@ func callSiteID(raw string) string {
 }
 
 func (p *Plugin) noteFailedAttempt(ctx *schemas.BifrostContext, rec *usageRecord, bifrostErr *schemas.BifrostError) {
+	snapWS, _ := rec.reported.LastWebSearchCallsWithExplicit()
 	rec.reported.Reset()
 	var u *schemas.BifrostLLMUsage
 	if bifrostErr != nil {
@@ -1062,10 +1063,18 @@ func (p *Plugin) noteFailedAttempt(ctx *schemas.BifrostContext, rec *usageRecord
 			return
 		}
 		ev.CostMicroUSD = cost
+		ev.WebSearchCalls = websearchctx.ClaimUnbilled(ctx) + failedAttemptWebSearchCalls(bifrostErr, snapWS)
 		p.emit(ev)
 		return
 	}
 	rec.addWasted(in, out, cost)
+}
+
+func failedAttemptWebSearchCalls(failure *schemas.BifrostError, snapWS int) int {
+	if n, explicit := settle.BilledWebSearchCalls(failure); explicit {
+		return n
+	}
+	return max(snapWS, 0)
 }
 
 func (p *Plugin) finishRecord(ctx *schemas.BifrostContext, rec *usageRecord, outcome string, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) {

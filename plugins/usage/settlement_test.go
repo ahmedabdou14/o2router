@@ -174,7 +174,9 @@ func TestUsagePlugin_PerAttemptSkipsUnadmittedFallback(t *testing.T) {
 	inference := requestCtx(transport)
 	inference.SetValue(schemas.BifrostContextKeyModelCatalog, flatCatalog{dollars: 0.1})
 	_, _, _ = p.PreLLMHook(inference, chatReq("primary", schemas.Fallback{Provider: schemas.Anthropic, Model: "skipped"}))
-	_, _, _ = p.PostLLMHook(inference, nil, billedErr("", 4, 1))
+	primaryErr := billedErr("", 4, 1)
+	primaryErr.ExtraFields.BilledUsage.ToolUsage = &schemas.ToolUsage{WebSearch: &schemas.WebSearchToolUsage{NumRequests: 2}}
+	_, _, _ = p.PostLLMHook(inference, nil, primaryErr)
 
 	// Bifrost advances the index before checking the fallback provider's configuration.
 	inference.SetValue(schemas.BifrostContextKeyFallbackIndex, 1)
@@ -186,9 +188,11 @@ func TestUsagePlugin_PerAttemptSkipsUnadmittedFallback(t *testing.T) {
 		t.Fatalf("skipped fallback left request open: %+v", p.Status())
 	}
 	ev := onlyEvent(t, p, sink)
+	ce := usage.NewCloudEvent(ev)
 	if ev.Outcome != usage.OutcomeFailed || ev.Model != "primary" || ev.AttemptIndex != 1 ||
-		ev.InputTokens != 4 || ev.OutputTokens != 1 || ev.CostMicroUSD != 100_000 {
-		t.Fatalf("want the failed primary's usage, got %+v", ev)
+		ev.InputTokens != 4 || ev.OutputTokens != 1 || ev.CostMicroUSD != 100_000 ||
+		ev.WebSearchCalls != 2 || ce.Data.WebSearchCalls != 2 {
+		t.Fatalf("want the failed primary's usage and search charges, got %+v (ce=%+v)", ev, ce.Data)
 	}
 }
 
