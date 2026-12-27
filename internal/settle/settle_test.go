@@ -11,6 +11,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 
 	"github.com/ahmedabdou14/o2router/internal/settle"
+	"github.com/ahmedabdou14/o2router/internal/websearchctx"
 )
 
 func TestAbandon(t *testing.T) {
@@ -74,23 +75,25 @@ func TestFallbacksContinue(t *testing.T) {
 	final := &schemas.BifrostError{Error: &schemas.ErrorField{Message: "x"}, AllowFallbacks: new(false)}
 
 	cases := []struct {
-		name      string
-		fallbacks []schemas.Fallback
-		index     int
-		committed bool
-		err       *schemas.BifrostError
-		want      bool
+		name           string
+		fallbacks      []schemas.Fallback
+		index          int
+		committed      bool
+		searchExecuted bool
+		err            *schemas.BifrostError
+		want           bool
 	}{
-		{"no fallbacks", nil, 0, false, upstream, false},
-		{"primary with a fallback left", named, 0, false, upstream, true},
-		{"last fallback", named, 1, false, upstream, false},
-		{"output already sent", named, 0, true, upstream, false},
-		{"client cancelled", named, 0, false, cancelled, false},
-		{"fallbacks not allowed", named, 0, false, final, false},
-		{"named fallback after a refusal", named, 0, false, refused, true},
-		{"inferred fallback after a refusal", inferred, 0, false, refused, false},
-		{"inferred fallback after no key fits", inferred, 0, false, noKey, true},
-		{"inferred fallback after an outage", inferred, 0, false, upstream, true},
+		{"no fallbacks", nil, 0, false, false, upstream, false},
+		{"primary with a fallback left", named, 0, false, false, upstream, true},
+		{"last fallback", named, 1, false, false, upstream, false},
+		{"output already sent", named, 0, true, false, upstream, false},
+		{"search already executed", named, 0, false, true, upstream, false},
+		{"client cancelled", named, 0, false, false, cancelled, false},
+		{"fallbacks not allowed", named, 0, false, false, final, false},
+		{"named fallback after a refusal", named, 0, false, false, refused, true},
+		{"inferred fallback after a refusal", inferred, 0, false, false, refused, false},
+		{"inferred fallback after no key fits", inferred, 0, false, false, noKey, true},
+		{"inferred fallback after an outage", inferred, 0, false, false, upstream, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -99,6 +102,9 @@ func TestFallbacksContinue(t *testing.T) {
 			f.Observe(&schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: &schemas.BifrostChatRequest{Fallbacks: tc.fallbacks}})
 			ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
 			ctx.SetValue(schemas.BifrostContextKeyFallbackIndex, tc.index)
+			if tc.searchExecuted {
+				websearchctx.ResetTracker(ctx).MarkExecuted()
+			}
 			if got := f.Continue(ctx, tc.committed, tc.err); got != tc.want {
 				t.Fatalf("Continue = %v, want %v", got, tc.want)
 			}

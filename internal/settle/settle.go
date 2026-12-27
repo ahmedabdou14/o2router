@@ -14,6 +14,8 @@ import (
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
+
+	"github.com/ahmedabdou14/o2router/internal/websearchctx"
 )
 
 // Grace is how long an abandoned stream waits for Bifrost's cancellation
@@ -86,7 +88,7 @@ func (f *Fallbacks) Observe(req *schemas.BifrostRequest) {
 // request must stay open. committed is whether the stream already sent the
 // client output, after which nothing falls back.
 func (f *Fallbacks) Continue(ctx *schemas.BifrostContext, committed bool, err *schemas.BifrostError) bool {
-	if committed || ctx.Err() != nil || Cancelled(err) {
+	if committed || ctx.Err() != nil || Cancelled(err) || websearchctx.Executed(ctx) {
 		return false
 	}
 	if err.AllowFallbacks != nil && !*err.AllowFallbacks {
