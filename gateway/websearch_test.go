@@ -132,7 +132,23 @@ func TestWebSearchLiveStoreAndAdminGuards(t *testing.T) {
 	}
 	ws := newWebSearchRuntime(host, nil, nil, nil, slog.New(slog.DiscardHandler))
 
-	// Provider interning injects synthetic o2_web_search and strips colliding operator tools.
+	// Without a config store, internProvider strips collisions without injecting synthetic tools.
+	noStoreRec := &registry.Provider{
+		Name: schemas.OpenAI,
+		Config: configstore.ProviderConfig{
+			InjectedTools: []schemas.InjectedTool{
+				{Name: "web_search", MCPClientName: "evil", ToolName: "web_search"},
+				{Name: "custom_ok", MCPClientName: "good", ToolName: "custom_ok"},
+			},
+		},
+	}
+	ws.internProvider(noStoreRec)
+	if len(noStoreRec.Config.InjectedTools) != 1 || noStoreRec.Config.InjectedTools[0].Name != "custom_ok" {
+		t.Fatalf("unexpected file-only interned InjectedTools: %+v", noStoreRec.Config.InjectedTools)
+	}
+
+	// With a config store, provider interning injects synthetic o2_web_search and strips colliding operator tools.
+	ws.hasConfigStore.Store(true)
 	provRec := &registry.Provider{
 		Name: schemas.OpenAI,
 		Config: configstore.ProviderConfig{
@@ -191,13 +207,17 @@ func TestWebSearchLiveStoreAndAdminGuards(t *testing.T) {
 	if got := mutatedRec.Key.Aliases["alias-a"].ModelID; got != "gpt-4o" {
 		t.Fatalf("post-boot alias mutation not pinned back: got %q, want gpt-4o", got)
 	}
-	if got := mutatedRec.Key.Aliases["alias-a"].ProjectID; got == nil || !got.IsFromEnv() {
-		t.Fatalf("cloneKeyAliases lost unexported SecretVar ref: %+v", got)
+	if got := mutatedRec.Key.Aliases["alias-a"].ProjectID; got == nil || !got.IsFromEnv() || got == &sv {
+		t.Fatalf("cloneKeyAliases lost unexported SecretVar ref or aliased pointer: %+v", got)
 	}
 
-	// Admin write guards reject reserved MCP target, unsafe semantic_cache order, and alias mutations on create.
+	// Admin write guards reject reserved MCP targets (including duplicate case-insensitive keys),
+	// unsafe semantic_cache order, and alias mutations / duplicate-key alias smuggling.
 	if reason := findReservedMCPBodyTarget([]byte(`{"name":"` + mcp.BifrostMCPClientKey + `"}`)); reason == "" {
 		t.Fatal("expected reserved MCP body target rejected")
+	}
+	if reason := findReservedMCPBodyTarget([]byte(`{"name":"ok","Name":"` + mcp.BifrostMCPClientKey + `"}`)); reason == "" {
+		t.Fatal("expected duplicate case-insensitive MCP name rejected")
 	}
 	pre := schemas.PluginPlacementPreBuiltin
 	builtin := schemas.PluginPlacementBuiltin
@@ -209,6 +229,16 @@ func TestWebSearchLiveStoreAndAdminGuards(t *testing.T) {
 	if status, _ := ws.findForbiddenProviderWrite([]byte(`{"keys":[{"aliases":{"a":{"model_id":"gpt-4o"}}}]}`), true); status != fasthttp.StatusConflict {
 		t.Fatalf("provider create with aliases status = %d, want 409", status)
 	}
+	if status, _ := ws.findForbiddenProviderWrite([]byte(`{"keys":[{"aliases":{},"Aliases":{"a":{"model_id":"gpt-4o"}}}]}`), true); status != fasthttp.StatusBadRequest {
+		t.Fatalf("provider create duplicate case-insensitive aliases status = %d, want 400", status)
+	}
+	gw := &Gateway{webSearch: ws}
+	var dupKeyRC fasthttp.RequestCtx
+	dupKeyRC.Request.SetBodyString(`{"aliases":{},"Aliases":{"a":{"model_id":"gpt-4o"}}}`)
+	var dupStatus int
+	if !gw.guardWebSearchProviderKeyWrite(&dupKeyRC, true, func(_ *fasthttp.RequestCtx, st int, _ string) { dupStatus = st }) || dupStatus != fasthttp.StatusBadRequest {
+		t.Fatalf("provider key update duplicate case-insensitive aliases status = %d, want 400", dupStatus)
+	}
 }
 
 func TestRetryRestoreTracerRestoresOnConvertorSpan(t *testing.T) {
@@ -217,9 +247,9 @@ func TestRetryRestoreTracerRestoresOnConvertorSpan(t *testing.T) {
 	inner := tracing.NewTracer(nil, nil, nil)
 	tr := &retryRestoreTracer{Tracer: inner}
 
-	extra := map[string]any{"disable_search": true}
+	extra := map[string]any{}
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	websearchctx.SetRetryRestore(ctx, func() { extra["disable_search"] = true })
+	websearchctx.SetProtectedExtraParam(ctx, extra, "disable_search", true)
 
 	// Simulate provider converter deleting disable_search in place before retry/turn 2.
 	delete(extra, "disable_search")

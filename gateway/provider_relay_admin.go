@@ -3,7 +3,6 @@ package gateway
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/url"
 	"strings"
 	"sync"
@@ -29,7 +28,6 @@ const (
 type providerAdminRouteSpec struct {
 	method  string
 	pattern string
-	lookup  string
 	kind    providerAdminRouteKind
 }
 
@@ -39,9 +37,9 @@ const (
 )
 
 var providerAdminRoutes = []providerAdminRouteSpec{
-	{method: fasthttp.MethodPost, pattern: providersAdminPath, lookup: providersAdminPath, kind: providerRouteCreate},
-	{method: fasthttp.MethodPut, pattern: providersAdminPath + "/{provider}", lookup: providersAdminPath + "/_", kind: providerRouteUpdate},
-	{method: fasthttp.MethodDelete, pattern: providersAdminPath + "/{provider}", lookup: providersAdminPath + "/_", kind: providerRouteDelete},
+	{method: fasthttp.MethodPost, pattern: providersAdminPath, kind: providerRouteCreate},
+	{method: fasthttp.MethodPut, pattern: providersAdminPath + "/{provider}", kind: providerRouteUpdate},
+	{method: fasthttp.MethodDelete, pattern: providersAdminPath + "/{provider}", kind: providerRouteDelete},
 }
 
 // wrapProviderRelayAdminRoutes wraps Bifrost's three mutating /api/providers
@@ -73,17 +71,11 @@ func (g *Gateway) wrapProviderRelayAdminRoutes() error {
 	defer r.Mutable(false)
 
 	for _, spec := range providerAdminRoutes {
-		orig, _ := r.Lookup(spec.method, spec.lookup, nil)
-		if orig == nil {
-			return fmt.Errorf("o2router: provider_relay: expected Bifrost admin route %s %s", spec.method, spec.pattern)
-		}
-		wrapped := g.wrapProviderAdminRoute(spec.kind, orig, &writeMu, rejectWithAuth)
-		r.Handle(spec.method, spec.pattern, wrapped)
-		// Router.Handle appends pattern to registeredPaths even when replacing
-		// an existing handler; trim the duplicate so Router.List() stays clean
-		// for edge.NewForSurface.
-		if paths := r.List()[spec.method]; len(paths) > 0 && paths[len(paths)-1] == spec.pattern {
-			r.List()[spec.method] = paths[:len(paths)-1]
+		kind := spec.kind
+		if err := wrapAdminRouterRoute(r, spec.method, spec.pattern, func(orig fasthttp.RequestHandler) fasthttp.RequestHandler {
+			return g.wrapProviderAdminRoute(kind, orig, &writeMu, rejectWithAuth)
+		}); err != nil {
+			return err
 		}
 	}
 	return nil

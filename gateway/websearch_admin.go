@@ -1,10 +1,15 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
+	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 
@@ -12,29 +17,35 @@ import (
 	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
-	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 )
 
 const webSearchKeyAliasConflictMsg = "provider key alias changes require a gateway restart while websearch is active"
 
-type mcpAdminRouteSpec struct {
-	method, pattern, lookup         string
-	hasID, hasBody, isCompleteOAuth bool
+type presentJSON struct {
+	set bool
+	raw jsontext.Value
 }
 
-var webSearchMCPAdminRoutes = []mcpAdminRouteSpec{
-	{method: fasthttp.MethodPost, pattern: "/api/mcp/client", lookup: "/api/mcp/client", hasBody: true},
-	{method: fasthttp.MethodPut, pattern: "/api/mcp/client/{id}", lookup: "/api/mcp/client/_", hasID: true, hasBody: true},
-	{method: fasthttp.MethodDelete, pattern: "/api/mcp/client/{id}", lookup: "/api/mcp/client/_", hasID: true},
-	{method: fasthttp.MethodPost, pattern: "/api/mcp/client/{id}/reconnect", lookup: "/api/mcp/client/_/reconnect", hasID: true},
-	{method: fasthttp.MethodPost, pattern: "/api/mcp/client/{id}/refresh-tools", lookup: "/api/mcp/client/_/refresh-tools", hasID: true},
-	{method: fasthttp.MethodPost, pattern: "/api/mcp/client/{id}/complete-oauth", lookup: "/api/mcp/client/_/complete-oauth", hasID: true, isCompleteOAuth: true},
-	{method: fasthttp.MethodPost, pattern: "/api/mcp/client/{id}/initiate-verification", lookup: "/api/mcp/client/_/initiate-verification", hasID: true},
-	{method: fasthttp.MethodPost, pattern: "/api/mcp/client/{id}/reauthorize", lookup: "/api/mcp/client/_/reauthorize", hasID: true},
-	{method: fasthttp.MethodPost, pattern: "/api/mcp/client/{id}/reregister", lookup: "/api/mcp/client/_/reregister", hasID: true},
-	{method: fasthttp.MethodPost, pattern: "/api/mcp/client/{id}/verify-headers", lookup: "/api/mcp/client/_/verify-headers", hasID: true},
-	{method: fasthttp.MethodPost, pattern: "/api/mcp/client/{id}/verify-exchange", lookup: "/api/mcp/client/_/verify-exchange", hasID: true},
+func (p *presentJSON) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	val, err := dec.ReadValue()
+	if err != nil {
+		return err
+	}
+	p.set, p.raw = true, slices.Clone(val)
+	return nil
+}
+
+func (p presentJSON) hasNonNull() bool {
+	return p.set && !bytes.Equal(bytes.TrimSpace(p.raw), []byte("null"))
+}
+
+func unmarshalAdminObject(body []byte, dst any) error {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("not a JSON object")
+	}
+	return jsonv2.Unmarshal(trimmed, dst, jsonv2.MatchCaseInsensitiveNames(true))
 }
 
 func (g *Gateway) makeAdminRejectWithAuth() func(*fasthttp.RequestCtx, int, string) {
@@ -55,12 +66,15 @@ func (g *Gateway) makeAdminRejectWithAuth() func(*fasthttp.RequestCtx, int, stri
 	}
 }
 
-func wrapAdminRouterRoute(r *router.Router, method, pattern, lookup string, wrap func(fasthttp.RequestHandler) fasthttp.RequestHandler) error {
-	orig, _ := r.Lookup(method, lookup, nil)
+func wrapAdminRouterRoute(r *router.Router, method, pattern string, wrap func(fasthttp.RequestHandler) fasthttp.RequestHandler) error {
+	orig, _ := r.Lookup(method, pattern, nil)
 	if orig == nil {
 		return fmt.Errorf("o2router: expected Bifrost admin route %s %s", method, pattern)
 	}
 	r.Handle(method, pattern, wrap(orig))
+	// Router.Handle appends pattern to registeredPaths even when replacing
+	// an existing handler; trim the duplicate so Router.List() stays clean
+	// for edge.NewForSurface.
 	if paths := r.List()[method]; len(paths) > 0 && paths[len(paths)-1] == pattern {
 		r.List()[method] = paths[:len(paths)-1]
 	}
@@ -78,32 +92,61 @@ func routeParamUnescaped(ctx *fasthttp.RequestCtx, key string) string {
 	return raw
 }
 
+func readAdminJSONBody(ctx *fasthttp.RequestCtx, endpoint string, rejectWithAuth func(*fasthttp.RequestCtx, int, string)) ([]byte, bool) {
+	if encoded(&ctx.Request.Header) || ctx.Request.IsBodyStream() {
+		rejectWithAuth(ctx, fasthttp.StatusUnsupportedMediaType, "compressed or streamed request bodies are not accepted on "+endpoint+" endpoints while websearch is active")
+		return nil, false
+	}
+	body := ctx.PostBody()
+	if len(body) == 0 {
+		rejectWithAuth(ctx, fasthttp.StatusBadRequest, invalidRequestPayloadMsg)
+		return nil, false
+	}
+	return body, true
+}
+
 func (g *Gateway) wrapWebSearchAdminRoutes() error {
 	if g == nil || g.webSearch == nil || g.srv == nil || g.srv.Router == nil {
 		return nil
 	}
 	rejectWithAuth := g.makeAdminRejectWithAuth()
+	mcpGuard := func(hasID, hasBody, isCompleteOAuth bool) func(*fasthttp.RequestCtx) bool {
+		return func(ctx *fasthttp.RequestCtx) bool {
+			return g.guardWebSearchMCPAdmin(ctx, hasID, hasBody, isCompleteOAuth, rejectWithAuth)
+		}
+	}
+	routes := []struct {
+		method, pattern string
+		guard           func(*fasthttp.RequestCtx) bool
+	}{
+		{fasthttp.MethodPost, "/api/mcp/client", mcpGuard(false, true, false)},
+		{fasthttp.MethodPut, "/api/mcp/client/{id}", mcpGuard(true, true, false)},
+		{fasthttp.MethodDelete, "/api/mcp/client/{id}", mcpGuard(true, false, false)},
+		{fasthttp.MethodPost, "/api/mcp/client/{id}/reconnect", mcpGuard(true, false, false)},
+		{fasthttp.MethodPost, "/api/mcp/client/{id}/refresh-tools", mcpGuard(true, false, false)},
+		{fasthttp.MethodPost, "/api/mcp/client/{id}/complete-oauth", mcpGuard(true, false, true)},
+		{fasthttp.MethodPost, "/api/mcp/client/{id}/initiate-verification", mcpGuard(true, false, false)},
+		{fasthttp.MethodPost, "/api/mcp/client/{id}/reauthorize", mcpGuard(true, false, false)},
+		{fasthttp.MethodPost, "/api/mcp/client/{id}/reregister", mcpGuard(true, false, false)},
+		{fasthttp.MethodPost, "/api/mcp/client/{id}/verify-headers", mcpGuard(true, false, false)},
+		{fasthttp.MethodPost, "/api/mcp/client/{id}/verify-exchange", mcpGuard(true, false, false)},
+		{fasthttp.MethodPost, "/api/plugins", func(ctx *fasthttp.RequestCtx) bool { return g.guardWebSearchPluginWrite(ctx, true, rejectWithAuth) }},
+		{fasthttp.MethodPut, "/api/plugins/{name}", func(ctx *fasthttp.RequestCtx) bool { return g.guardWebSearchPluginWrite(ctx, false, rejectWithAuth) }},
+		{fasthttp.MethodPost, providersAdminPath + "/{provider}/keys", func(ctx *fasthttp.RequestCtx) bool {
+			return g.guardWebSearchProviderKeyWrite(ctx, false, rejectWithAuth)
+		}},
+		{fasthttp.MethodPut, providersAdminPath + "/{provider}/keys/{key_id}", func(ctx *fasthttp.RequestCtx) bool {
+			return g.guardWebSearchProviderKeyWrite(ctx, true, rejectWithAuth)
+		}},
+	}
 	r := g.srv.Router
 	r.Mutable(true)
 	defer r.Mutable(false)
-	for _, fn := range []func(*router.Router, func(*fasthttp.RequestCtx, int, string)) error{
-		g.wrapWebSearchMCPRoutes,
-		g.wrapWebSearchPluginRoutes,
-		g.wrapWebSearchProviderKeyRoutes,
-	} {
-		if err := fn(r, rejectWithAuth); err != nil {
-			return err
-		}
-	}
-	return g.wrapWebSearchProviderReadRoutes(r)
-}
-
-func (g *Gateway) wrapWebSearchMCPRoutes(r *router.Router, rejectWithAuth func(*fasthttp.RequestCtx, int, string)) error {
-	for _, spec := range webSearchMCPAdminRoutes {
-		s := spec
-		if err := wrapAdminRouterRoute(r, s.method, s.pattern, s.lookup, func(orig fasthttp.RequestHandler) fasthttp.RequestHandler {
+	for _, rt := range routes {
+		guard := rt.guard
+		if err := wrapAdminRouterRoute(r, rt.method, rt.pattern, func(orig fasthttp.RequestHandler) fasthttp.RequestHandler {
 			return func(ctx *fasthttp.RequestCtx) {
-				if g.guardWebSearchMCPAdmin(ctx, s, rejectWithAuth) {
+				if guard(ctx) {
 					return
 				}
 				orig(ctx)
@@ -115,8 +158,8 @@ func (g *Gateway) wrapWebSearchMCPRoutes(r *router.Router, rejectWithAuth func(*
 	return nil
 }
 
-func (g *Gateway) guardWebSearchMCPAdmin(ctx *fasthttp.RequestCtx, spec mcpAdminRouteSpec, rejectWithAuth func(*fasthttp.RequestCtx, int, string)) bool {
-	if spec.hasBody {
+func (g *Gateway) guardWebSearchMCPAdmin(ctx *fasthttp.RequestCtx, hasID, hasBody, isCompleteOAuth bool, rejectWithAuth func(*fasthttp.RequestCtx, int, string)) bool {
+	if hasBody {
 		if encoded(&ctx.Request.Header) || ctx.Request.IsBodyStream() {
 			rejectWithAuth(ctx, fasthttp.StatusUnsupportedMediaType, "compressed or streamed request bodies are not accepted on MCP client write endpoints while websearch is active")
 			return true
@@ -126,9 +169,9 @@ func (g *Gateway) guardWebSearchMCPAdmin(ctx *fasthttp.RequestCtx, spec mcpAdmin
 			return true
 		}
 	}
-	if spec.hasID {
+	if hasID {
 		id := strings.TrimSpace(routeParamUnescaped(ctx, "id"))
-		if g.isReservedMCPAdminTarget(ctx, id, spec.isCompleteOAuth) {
+		if g.webSearch.isReservedMCPTarget(ctx, id, isCompleteOAuth) {
 			rejectWithAuth(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("MCP client identifier %q is reserved while websearch is active", mcp.BifrostMCPClientKey))
 			return true
 		}
@@ -140,98 +183,24 @@ func findReservedMCPBodyTarget(body []byte) string {
 	if len(body) == 0 {
 		return ""
 	}
-	if !gjson.ValidBytes(body) {
+	var payload struct {
+		ID       string `json:"id"`
+		ClientID string `json:"client_id"`
+		Name     string `json:"name"`
+	}
+	if err := unmarshalAdminObject(body, &payload); err != nil {
 		return invalidRequestPayloadMsg
 	}
-	root := gjson.ParseBytes(body)
-	if !root.IsObject() {
-		return invalidRequestPayloadMsg
+	if mcpIdentityIsReserved(strings.TrimSpace(payload.ID), strings.TrimSpace(payload.Name)) ||
+		strings.TrimSpace(payload.ClientID) == mcp.BifrostMCPClientKey {
+		return fmt.Sprintf("MCP client identifier %q is reserved while websearch is active", mcp.BifrostMCPClientKey)
 	}
-	var reason string
-	root.ForEach(func(k, v gjson.Result) bool {
-		if v.Type != gjson.String {
-			return true
-		}
-		key := k.String()
-		if (strings.EqualFold(key, "id") || strings.EqualFold(key, "client_id") || strings.EqualFold(key, "name")) &&
-			strings.TrimSpace(v.String()) == mcp.BifrostMCPClientKey {
-			reason = fmt.Sprintf("MCP client identifier %q is reserved while websearch is active", mcp.BifrostMCPClientKey)
-			return false
-		}
-		return true
-	})
-	return reason
-}
-
-func (g *Gateway) isReservedMCPAdminTarget(ctx context.Context, id string, isCompleteOAuth bool) bool {
-	if id == "" {
-		return false
-	}
-	if id == mcp.BifrostMCPClientKey || g.isReservedMCPInLiveStore(id) {
-		return true
-	}
-	if g.hasNoConfigStore() {
-		return false
-	}
-	return g.isReservedMCPInConfigStore(ctx, id, isCompleteOAuth)
-}
-
-func (g *Gateway) isReservedMCPInLiveStore(id string) bool {
-	if g.srv == nil || g.srv.Config == nil || g.srv.Config.LiveStore == nil {
-		return false
-	}
-	rec, ok := g.srv.Config.LiveStore.Collections.MCPClients.Get(id)
-	return ok && mcpIdentityIsReserved(rec.Config.ID, rec.Config.Name)
-}
-
-func (g *Gateway) isReservedMCPInConfigStore(ctx context.Context, id string, isCompleteOAuth bool) bool {
-	store := g.srv.Config.ConfigStore
-	if row, err := store.GetMCPClientByID(ctx, id); err == nil && row != nil && mcpIdentityIsReserved(row.ClientID, row.Name) {
-		return true
-	}
-	if !isCompleteOAuth {
-		return false
-	}
-	if oauthCfg, err := store.GetOauthConfigByID(ctx, id); err == nil && oauthCfg != nil &&
-		oauthCfg.MCPClientConfigJSON != nil && oauthConfigTargetsReservedMCP(*oauthCfg.MCPClientConfigJSON) {
-		return true
-	}
-	byOAuth, err := store.GetMCPClientByOauthConfigID(ctx, id)
-	return err == nil && byOAuth != nil && mcpIdentityIsReserved(byOAuth.ClientID, byOAuth.Name)
-}
-
-func (g *Gateway) wrapWebSearchPluginRoutes(r *router.Router, rejectWithAuth func(*fasthttp.RequestCtx, int, string)) error {
-	specs := []struct {
-		method, pattern, lookup string
-		isCreate                bool
-	}{
-		{fasthttp.MethodPost, "/api/plugins", "/api/plugins", true},
-		{fasthttp.MethodPut, "/api/plugins/{name}", "/api/plugins/_", false},
-	}
-	for _, spec := range specs {
-		isCreate := spec.isCreate
-		if err := wrapAdminRouterRoute(r, spec.method, spec.pattern, spec.lookup, func(orig fasthttp.RequestHandler) fasthttp.RequestHandler {
-			return func(ctx *fasthttp.RequestCtx) {
-				if g.guardWebSearchPluginWrite(ctx, isCreate, rejectWithAuth) {
-					return
-				}
-				orig(ctx)
-			}
-		}); err != nil {
-			return err
-		}
-	}
-	return nil
+	return ""
 }
 
 func (g *Gateway) guardWebSearchPluginWrite(ctx *fasthttp.RequestCtx, isCreate bool, rejectWithAuth func(*fasthttp.RequestCtx, int, string)) bool {
-	if encoded(&ctx.Request.Header) || ctx.Request.IsBodyStream() {
-		rejectWithAuth(ctx, fasthttp.StatusUnsupportedMediaType, "compressed or streamed request bodies are not accepted on plugin write endpoints while websearch is active")
-		return true
-	}
-	body := ctx.PostBody()
-	if len(body) == 0 || !gjson.ValidBytes(body) {
-		rejectWithAuth(ctx, fasthttp.StatusBadRequest, invalidRequestPayloadMsg)
+	body, ok := readAdminJSONBody(ctx, "plugin write", rejectWithAuth)
+	if !ok {
 		return true
 	}
 	var payload struct {
@@ -240,7 +209,7 @@ func (g *Gateway) guardWebSearchPluginWrite(ctx *fasthttp.RequestCtx, isCreate b
 		Placement *schemas.PluginPlacement `json:"placement"`
 		Order     *int                     `json:"order"`
 	}
-	if err := json.Unmarshal(body, &payload); err != nil {
+	if err := unmarshalAdminObject(body, &payload); err != nil {
 		rejectWithAuth(ctx, fasthttp.StatusBadRequest, invalidRequestPayloadMsg)
 		return true
 	}
@@ -276,49 +245,22 @@ func (g *Gateway) resolveEffectivePluginOrder(ctx context.Context, name string, 
 	return placement, order
 }
 
-func (g *Gateway) wrapWebSearchProviderKeyRoutes(r *router.Router, rejectWithAuth func(*fasthttp.RequestCtx, int, string)) error {
-	specs := []struct {
-		method, pattern, lookup string
-		isUpdate                bool
-	}{
-		{fasthttp.MethodPost, providersAdminPath + "/{provider}/keys", providersAdminPath + "/_/keys", false},
-		{fasthttp.MethodPut, providersAdminPath + "/{provider}/keys/{key_id}", providersAdminPath + "/_/keys/_", true},
-	}
-	for _, spec := range specs {
-		isUpdate := spec.isUpdate
-		if err := wrapAdminRouterRoute(r, spec.method, spec.pattern, spec.lookup, func(orig fasthttp.RequestHandler) fasthttp.RequestHandler {
-			return func(ctx *fasthttp.RequestCtx) {
-				if g.guardWebSearchProviderKeyWrite(ctx, isUpdate, rejectWithAuth) {
-					return
-				}
-				orig(ctx)
-			}
-		}); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (g *Gateway) guardWebSearchProviderKeyWrite(ctx *fasthttp.RequestCtx, isUpdate bool, rejectWithAuth func(*fasthttp.RequestCtx, int, string)) bool {
-	if encoded(&ctx.Request.Header) || ctx.Request.IsBodyStream() {
-		rejectWithAuth(ctx, fasthttp.StatusUnsupportedMediaType, "compressed or streamed request bodies are not accepted on provider key write endpoints while websearch is active")
+	body, ok := readAdminJSONBody(ctx, "provider key write", rejectWithAuth)
+	if !ok {
 		return true
 	}
-	body := ctx.PostBody()
-	if len(body) == 0 || !gjson.ValidBytes(body) {
+	var payload struct {
+		Aliases presentJSON `json:"aliases"`
+	}
+	if err := unmarshalAdminObject(body, &payload); err != nil {
 		rejectWithAuth(ctx, fasthttp.StatusBadRequest, invalidRequestPayloadMsg)
 		return true
 	}
-	rawAliases, hasAliases, errMsg := extractKeyAliasesField(body)
-	if errMsg != "" {
-		rejectWithAuth(ctx, fasthttp.StatusBadRequest, errMsg)
-		return true
-	}
-	if !hasAliases {
+	if !payload.Aliases.set {
 		return false
 	}
-	incoming, err := decodeIncomingKeyAliases(rawAliases)
+	incoming, err := decodeIncomingKeyAliases(payload.Aliases.raw)
 	if err != nil {
 		rejectWithAuth(ctx, fasthttp.StatusBadRequest, "Invalid aliases payload")
 		return true
@@ -340,30 +282,13 @@ func (g *Gateway) guardWebSearchProviderKeyWrite(ctx *fasthttp.RequestCtx, isUpd
 	return false
 }
 
-func extractKeyAliasesField(body []byte) (string, bool, string) {
-	root := gjson.ParseBytes(body)
-	if !root.IsObject() {
-		return "", false, invalidRequestPayloadMsg
-	}
-	var raw string
-	var found bool
-	root.ForEach(func(k, v gjson.Result) bool {
-		if strings.EqualFold(k.String(), "aliases") {
-			raw, found = v.Raw, true
-			return false
-		}
-		return true
-	})
-	return raw, found, ""
-}
-
-func decodeIncomingKeyAliases(raw string) (schemas.KeyAliases, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed == "null" {
+func decodeIncomingKeyAliases(raw []byte) (schemas.KeyAliases, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil, nil
 	}
 	var aliases schemas.KeyAliases
-	return aliases, json.Unmarshal([]byte(trimmed), &aliases)
+	return aliases, jsonv2.Unmarshal(trimmed, &aliases, jsonv2.MatchCaseInsensitiveNames(true))
 }
 
 func redactKeyAliases(src schemas.KeyAliases) schemas.KeyAliases {
@@ -375,75 +300,6 @@ func redactKeyAliases(src schemas.KeyAliases) schemas.KeyAliases {
 		out[k] = v.Redacted()
 	}
 	return out
-}
-
-func (g *Gateway) wrapWebSearchProviderReadRoutes(r *router.Router) error {
-	if err := wrapAdminRouterRoute(r, fasthttp.MethodGet, providersAdminPath, providersAdminPath, func(orig fasthttp.RequestHandler) fasthttp.RequestHandler {
-		return func(ctx *fasthttp.RequestCtx) {
-			orig(ctx)
-			if s := ctx.Response.StatusCode(); s >= fasthttp.StatusOK && s < fasthttp.StatusMultipleChoices {
-				g.stripSyntheticToolsFromListProvidersResponse(ctx)
-			}
-		}
-	}); err != nil {
-		return err
-	}
-	return wrapAdminRouterRoute(r, fasthttp.MethodGet, providersAdminPath+"/{provider}", providersAdminPath+"/_", func(orig fasthttp.RequestHandler) fasthttp.RequestHandler {
-		return func(ctx *fasthttp.RequestCtx) {
-			orig(ctx)
-			if s := ctx.Response.StatusCode(); s >= fasthttp.StatusOK && s < fasthttp.StatusMultipleChoices {
-				g.stripSyntheticToolsFromSingleProviderResponse(ctx)
-			}
-		}
-	})
-}
-
-func (g *Gateway) stripSyntheticToolsFromSingleProviderResponse(ctx *fasthttp.RequestCtx) {
-	body := ctx.Response.Body()
-	if len(body) == 0 || g.webSearch == nil {
-		return
-	}
-	var doc map[string]json.RawMessage
-	if err := json.Unmarshal(body, &doc); err != nil || !g.webSearch.stripSyntheticToolsFromDoc(doc) {
-		return
-	}
-	if encoded, err := json.Marshal(doc); err == nil {
-		ctx.SetBody(append(encoded, '\n'))
-	}
-}
-
-func (g *Gateway) stripSyntheticToolsFromListProvidersResponse(ctx *fasthttp.RequestCtx) {
-	body := ctx.Response.Body()
-	if len(body) == 0 || g.webSearch == nil {
-		return
-	}
-	var wrapper map[string]json.RawMessage
-	if err := json.Unmarshal(body, &wrapper); err != nil {
-		return
-	}
-	rawProviders, ok := wrapper["providers"]
-	if !ok {
-		return
-	}
-	var docs []map[string]json.RawMessage
-	if err := json.Unmarshal(rawProviders, &docs); err != nil {
-		return
-	}
-	changed := false
-	for _, doc := range docs {
-		if g.webSearch.stripSyntheticToolsFromDoc(doc) {
-			changed = true
-		}
-	}
-	if !changed {
-		return
-	}
-	if encProviders, err := json.Marshal(docs); err == nil {
-		wrapper["providers"] = encProviders
-		if encoded, err := json.Marshal(wrapper); err == nil {
-			ctx.SetBody(append(encoded, '\n'))
-		}
-	}
 }
 
 func (ws *webSearchRuntime) stripSyntheticInjectedTools(tools []schemas.InjectedTool) ([]schemas.InjectedTool, bool) {
@@ -493,60 +349,55 @@ func (ws *webSearchRuntime) findForbiddenProviderWrite(body []byte, isCreate boo
 	if ws == nil {
 		return 0, ""
 	}
-	if len(body) == 0 || !gjson.ValidBytes(body) {
+	var payload struct {
+		InjectedTools presentJSON `json:"injected_tools"`
+		Keys          presentJSON `json:"keys"`
+	}
+	if err := unmarshalAdminObject(body, &payload); err != nil {
 		return fasthttp.StatusBadRequest, invalidRequestPayloadMsg
 	}
-	root := gjson.ParseBytes(body)
-	if !root.IsObject() {
-		return fasthttp.StatusBadRequest, invalidRequestPayloadMsg
-	}
-	hasCodeMode := ws.bridge != nil && ws.bridge.HasCodeModeMCPClients()
-	var status int
-	var reason string
-	root.ForEach(func(k, v gjson.Result) bool {
-		key := k.String()
-		switch {
-		case strings.EqualFold(key, "injected_tools") && v.IsArray():
-			status, reason = ws.checkInjectedToolsArray(v.Raw, hasCodeMode)
-		case isCreate && strings.EqualFold(key, "keys") && v.IsArray():
-			if keysHaveNonEmptyAliases(v) {
-				status, reason = fasthttp.StatusConflict, webSearchKeyAliasConflictMsg
-			}
+	if payload.InjectedTools.hasNonNull() {
+		if status, msg := ws.validateProviderInjectedTools(payload.InjectedTools.raw); status != 0 {
+			return status, msg
 		}
-		return reason == ""
-	})
-	return status, reason
+	}
+	if isCreate && payload.Keys.hasNonNull() {
+		return validateProviderCreateKeys(payload.Keys.raw)
+	}
+	return 0, ""
 }
 
-func (ws *webSearchRuntime) checkInjectedToolsArray(raw string, hasCodeMode bool) (int, string) {
+func (ws *webSearchRuntime) validateProviderInjectedTools(raw jsontext.Value) (int, string) {
 	var tools []schemas.InjectedTool
-	if err := json.Unmarshal([]byte(raw), &tools); err != nil {
+	if err := jsonv2.Unmarshal(raw, &tools, jsonv2.MatchCaseInsensitiveNames(true)); err != nil {
 		return fasthttp.StatusBadRequest, "Invalid injected tools config"
 	}
 	for _, it := range tools {
-		if err := ws.validateOperatorInjectedTool(it, hasCodeMode); err != nil {
+		if err := ws.validateOperatorInjectedTool(it); err != nil {
 			return fasthttp.StatusBadRequest, err.Error()
 		}
 	}
 	return 0, ""
 }
 
-func keysHaveNonEmptyAliases(keys gjson.Result) bool {
-	found := false
-	keys.ForEach(func(_, elem gjson.Result) bool {
-		if !elem.IsObject() {
-			return true
+func validateProviderCreateKeys(raw jsontext.Value) (int, string) {
+	var keys []struct {
+		Aliases presentJSON `json:"aliases"`
+	}
+	if err := jsonv2.Unmarshal(raw, &keys, jsonv2.MatchCaseInsensitiveNames(true)); err != nil {
+		return fasthttp.StatusBadRequest, invalidRequestPayloadMsg
+	}
+	for _, k := range keys {
+		if !k.Aliases.set {
+			continue
 		}
-		elem.ForEach(func(ek, ev gjson.Result) bool {
-			if strings.EqualFold(ek.String(), "aliases") && ev.IsObject() {
-				if aliases, err := decodeIncomingKeyAliases(ev.Raw); err == nil && len(aliases) > 0 {
-					found = true
-					return false
-				}
-			}
-			return true
-		})
-		return !found
-	})
-	return found
+		aliases, err := decodeIncomingKeyAliases(k.Aliases.raw)
+		if err != nil {
+			return fasthttp.StatusBadRequest, "Invalid aliases payload"
+		}
+		if len(aliases) > 0 {
+			return fasthttp.StatusConflict, webSearchKeyAliasConflictMsg
+		}
+	}
+	return 0, ""
 }

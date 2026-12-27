@@ -29,6 +29,7 @@ func TestFactories_PlacementAndOrder(t *testing.T) {
 		{"apikeys", schemas.PluginPlacementPreBuiltin, -950},
 		{"routing", schemas.PluginPlacementPreBuiltin, -300},
 		{"pii", schemas.PluginPlacementPreBuiltin, -200},
+		{"websearch", schemas.PluginPlacementPreBuiltin, -190},
 		{"compaction", schemas.PluginPlacementPostBuiltin, -510},
 		{"limits", schemas.PluginPlacementPostBuiltin, -500},
 		{"cachesalt", schemas.PluginPlacementPostBuiltin, -450},

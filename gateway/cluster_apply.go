@@ -416,26 +416,10 @@ func mcpIdentityIsReserved(id, name string) bool {
 }
 
 func (s *clusterSync) isReservedWebSearchMCPClient(ctx context.Context, id string) bool {
-	if s == nil || s.webSearch == nil || id == "" {
+	if s == nil || s.webSearch == nil {
 		return false
 	}
-	if id == mcp.BifrostMCPClientKey {
-		return true
-	}
-	if s.srv == nil || s.srv.Config == nil {
-		return false
-	}
-	if live := s.srv.Config.LiveStore; live != nil {
-		if rec, ok := live.Collections.MCPClients.Get(id); ok && mcpIdentityIsReserved(rec.Config.ID, rec.Config.Name) {
-			return true
-		}
-	}
-	if store := s.srv.Config.ConfigStore; store != nil {
-		if row, err := store.GetMCPClientByID(ctx, id); err == nil && row != nil && mcpIdentityIsReserved(row.ClientID, row.Name) {
-			return true
-		}
-	}
-	return false
+	return s.webSearch.isReservedMCPTarget(ctx, id, false)
 }
 
 func (s *clusterSync) applyMCPClient(ctx context.Context, ev cluster.Event) error {
