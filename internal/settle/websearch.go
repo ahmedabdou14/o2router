@@ -36,13 +36,22 @@ type webSearchState struct {
 	unkeyedNonSearch int
 }
 
+// BilledWebSearchCalls returns the explicit provider-native web search count
+// carried on failure's BilledUsage, distinguishing an explicit 0 from absence.
+func BilledWebSearchCalls(failure *schemas.BifrostError) (count int, explicit bool) {
+	if failure == nil {
+		return 0, false
+	}
+	return llmUsageWebSearchCallsExplicit(failure.ExtraFields.BilledUsage)
+}
+
 // WebSearchCalls returns the number of provider-native web search calls reported
 // by resp or billed on failure. Explicit provider counters take precedence over
 // inferred completed web_search_call output items, and non-search actions
 // (open_page, find, find_in_page) are excluded.
 func WebSearchCalls(resp *schemas.BifrostResponse, failure *schemas.BifrostError) int {
 	if failure != nil {
-		n, _ := llmUsageWebSearchCallsExplicit(failure.ExtraFields.BilledUsage)
+		n, _ := BilledWebSearchCalls(failure)
 		return n
 	}
 	if n, explicit := explicitResponseWebSearchCalls(resp); explicit {

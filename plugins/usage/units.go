@@ -55,7 +55,7 @@ func (e *Event) recordResponseUnits(r *schemas.BifrostResponse, failure *schemas
 	}
 	switch {
 	case failure != nil:
-		if n := settle.WebSearchCalls(nil, failure); n > 0 {
+		if n, explicit := settle.BilledWebSearchCalls(failure); explicit {
 			e.WebSearchCalls += n
 		} else if e.Outcome == OutcomePartial && snapWebSearchCalls > 0 {
 			e.WebSearchCalls += snapWebSearchCalls
