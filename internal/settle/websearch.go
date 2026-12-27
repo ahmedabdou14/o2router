@@ -42,29 +42,22 @@ type webSearchState struct {
 // (open_page, find, find_in_page) are excluded.
 func WebSearchCalls(resp *schemas.BifrostResponse, failure *schemas.BifrostError) int {
 	if failure != nil {
-		if failure.ExtraFields.BilledUsage != nil {
-			n, _ := llmUsageWebSearchCallsExplicit(failure.ExtraFields.BilledUsage)
-			return n
-		}
-		return 0
+		n, _ := llmUsageWebSearchCallsExplicit(failure.ExtraFields.BilledUsage)
+		return n
+	}
+	if n, explicit := explicitResponseWebSearchCalls(resp); explicit {
+		return n
 	}
 	if resp == nil {
 		return 0
 	}
-	switch {
-	case resp.ChatResponse != nil:
-		n, _ := llmUsageWebSearchCallsExplicit(resp.ChatResponse.Usage)
-		return n
-	case resp.ResponsesResponse != nil:
-		return responsesWebSearchCalls(resp.ResponsesResponse)
-	case resp.ResponsesStreamResponse != nil:
-		return responsesWebSearchCalls(resp.ResponsesStreamResponse.Response)
-	case resp.PassthroughResponse != nil && resp.PassthroughResponse.PassthroughUsage != nil:
-		n, _ := llmUsageWebSearchCallsExplicit(resp.PassthroughResponse.PassthroughUsage.LLMUsage)
-		return n
-	default:
-		return 0
+	if resp.ResponsesResponse != nil {
+		return countCompletedWebSearchItems(resp.ResponsesResponse)
 	}
+	if resp.ResponsesStreamResponse != nil {
+		return countCompletedWebSearchItems(resp.ResponsesStreamResponse.Response)
+	}
+	return 0
 }
 
 func llmUsageWebSearchCallsExplicit(u *schemas.BifrostLLMUsage) (count int, explicit bool) {
@@ -130,12 +123,9 @@ func explicitResponsesWebSearchCalls(rr *schemas.BifrostResponsesResponse) (coun
 	return count, explicit
 }
 
-func responsesWebSearchCalls(rr *schemas.BifrostResponsesResponse) int {
+func countCompletedWebSearchItems(rr *schemas.BifrostResponsesResponse) int {
 	if rr == nil {
 		return 0
-	}
-	if n, explicit := explicitResponsesWebSearchCalls(rr); explicit {
-		return n
 	}
 	n := 0
 	for i := range rr.Output {

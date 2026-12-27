@@ -71,13 +71,10 @@ type Options struct {
 	// Link-local, metadata, multicast, and unspecified addresses stay blocked.
 	AllowPrivate bool
 	// RequirePrivate restricts dials strictly to RFC1918 IPv4 and RFC4193 IPv6 ULA
-	// addresses (plus loopback when AllowLoopback is true). Public, CGNAT,
-	// link-local, metadata, multicast, and unspecified addresses are blocked, and
-	// ProxyURL is refused.
+	// addresses. Public, loopback, CGNAT, link-local, metadata, multicast, and
+	// unspecified addresses are blocked, and ProxyURL is refused.
 	RequirePrivate bool
-	// AllowLoopback permits 127.0.0.0/8 and ::1 (including under RequirePrivate).
-	AllowLoopback bool
-	AllowedHosts  []string
+	AllowedHosts   []string
 	// AllowCIDRs unlocks addresses that would otherwise be blocked.
 	AllowCIDRs []string
 	// DenyCIDRs blocks addresses even when AllowCIDRs or AllowPrivate allow them.
