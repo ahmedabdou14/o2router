@@ -542,4 +542,10 @@ func TestBackendFailoverCooldownsMiddlewareAndOptions(t *testing.T) {
 	if _, err := NewBackendRegistry(map[string]ProviderConfig{}, loopbackDeps(), WrapBackend("ghost", func(b Backend) Backend { return b })); err == nil {
 		t.Fatal("expected unknown provider error for WrapBackend")
 	}
+
+	// Missing Brave API key returns a real wrapped error (not %!w(<nil>)).
+	_, err = NewBackendRegistry(map[string]ProviderConfig{"b": {Type: "brave"}}, loopbackDeps())
+	if err == nil || !strings.Contains(err.Error(), "brave requires api_key") || strings.Contains(err.Error(), "<nil>") {
+		t.Fatalf("missing brave api_key error = %v, want brave requires api_key", err)
+	}
 }
