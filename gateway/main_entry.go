@@ -266,12 +266,22 @@ func adminListenOverride(file *AdminAPIConfig, listen string) *AdminAPIConfig {
 	return &admin
 }
 
-func (o *options) loadPlugins(ctx context.Context, sections map[string]any, cfgPath string, factories []plugin.Factory) error {
-	deps := plugin.Deps{Logger: o.logger, Meter: o.meter, Status: o.status}
-	byName := make(map[string]plugin.Factory, len(factories))
+func mergePluginFactories(factories, overrides []plugin.Factory) map[string]plugin.Factory {
+	byName := make(map[string]plugin.Factory, len(factories)+len(overrides))
 	for _, f := range factories {
 		byName[f.Name] = f
 	}
+	for _, f := range overrides {
+		if f.Name != "" {
+			byName[f.Name] = f
+		}
+	}
+	return byName
+}
+
+func (o *options) loadPlugins(ctx context.Context, sections map[string]any, cfgPath string, factories []plugin.Factory) error {
+	deps := plugin.Deps{Logger: o.logger, Meter: o.meter, Status: o.status}
+	byName := mergePluginFactories(factories, o.factoryOverrides)
 	var emitClientIP, emitClientCert bool
 	for name, raw := range sections {
 		if !sectionEnabled(raw) {

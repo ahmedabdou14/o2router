@@ -27,6 +27,7 @@ import (
 	"github.com/ahmedabdou14/o2router/internal/budgetsubject"
 	"github.com/ahmedabdou14/o2router/internal/identity"
 	"github.com/ahmedabdou14/o2router/internal/metrictest"
+	"github.com/ahmedabdou14/o2router/internal/websearchctx"
 	"github.com/ahmedabdou14/o2router/plugin"
 	"github.com/ahmedabdou14/o2router/plugins/jwtauth"
 	"github.com/ahmedabdou14/o2router/testkit"
@@ -657,5 +658,26 @@ func TestJWTAuth_DecodesHardeningConfig(t *testing.T) {
 	err = (plugin.Deps{}).DecodeSection(map[string]any{"issuers": []any{map[string]any{"issuer": "https://x", "jwks_refresh": "5m"}}}, &cfg)
 	if err == nil || !strings.Contains(err.Error(), "jwks_refresh") {
 		t.Fatalf("unknown key error = %v", err)
+	}
+}
+
+func TestJWTAuth_SensitivityClaim(t *testing.T) {
+	t.Parallel()
+	idp := newMockOIDC(t)
+	p := newPlugin(t, idp.srv.Client(), jwtauth.IssuerMapping{
+		Issuer:           idp.srv.URL,
+		SkipClientCheck:  true,
+		StaticVK:         "vk-test",
+		SensitivityClaim: "data_tier",
+	})
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	tok := idp.sign(t, map[string]any{"sub": "alice", "data_tier": "restricted"})
+	if resp, err := p.HTTPTransportPreAuthHook(ctx, &schemas.HTTPRequest{
+		Headers: map[string]string{"Authorization": "Bearer " + tok},
+	}); err != nil || resp != nil {
+		t.Fatalf("pre-auth failed: err=%v resp=%+v", err, resp)
+	}
+	if got, ok := websearchctx.JWTSensitivity(ctx); !ok || got != "restricted" {
+		t.Fatalf("JWTSensitivity = (%q, %v), want (restricted, true)", got, ok)
 	}
 }

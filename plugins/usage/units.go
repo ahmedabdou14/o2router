@@ -4,6 +4,8 @@ import (
 	"math"
 
 	"github.com/maximhq/bifrost/core/schemas"
+
+	"github.com/ahmedabdou14/o2router/internal/settle"
 )
 
 func (e *Event) servedRoute(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, failure *schemas.BifrostError) {
@@ -47,10 +49,34 @@ func (e *Event) tokenizerModel() string {
 	return e.Model
 }
 
-func (e *Event) recordResponseUnits(r *schemas.BifrostResponse, failure *schemas.BifrostError) {
-	if r == nil || failure != nil {
-		return
+func (e *Event) recordResponseUnits(r *schemas.BifrostResponse, failure *schemas.BifrostError, snapWebSearchCalls int, snapWebSearchKnown bool) {
+	if r != nil && failure == nil {
+		e.recordTypedResponseUnits(r)
 	}
+	switch {
+	case failure != nil:
+		if n := settle.WebSearchCalls(nil, failure); n > 0 {
+			e.WebSearchCalls += n
+		} else if e.Outcome == OutcomePartial && snapWebSearchCalls > 0 {
+			e.WebSearchCalls += snapWebSearchCalls
+		}
+	case snapWebSearchKnown:
+		if snapWebSearchCalls > 0 {
+			e.WebSearchCalls += snapWebSearchCalls
+		}
+	case snapWebSearchCalls > 0:
+		e.WebSearchCalls += max(snapWebSearchCalls, settle.WebSearchCalls(r, nil))
+	default:
+		if n := settle.WebSearchCalls(r, nil); n > 0 {
+			e.WebSearchCalls += n
+		}
+	}
+	if failure == nil && e.Outcome == OutcomeUnknown && e.hasResponseUnits() {
+		e.Outcome = OutcomeSuccess
+	}
+}
+
+func (e *Event) recordTypedResponseUnits(r *schemas.BifrostResponse) {
 	switch {
 	case r.CountTokensResponse != nil:
 		// This is the size of the input inspected, not billable inference.
@@ -70,13 +96,10 @@ func (e *Event) recordResponseUnits(r *schemas.BifrostResponse, failure *schemas
 		u := r.ImageGenerationStreamResponse.Usage
 		e.InputTokens, e.OutputTokens = max(u.InputTokens, 0), max(u.OutputTokens, 0)
 	}
-	if e.Outcome == OutcomeUnknown && e.hasResponseUnits() {
-		e.Outcome = OutcomeSuccess
-	}
 }
 
 func (e *Event) hasResponseUnits() bool {
-	return e.ImageCount > 0 || e.AudioSeconds > 0 || e.Characters > 0 || e.HasTokens()
+	return e.ImageCount > 0 || e.AudioSeconds > 0 || e.Characters > 0 || e.WebSearchCalls > 0 || e.HasTokens()
 }
 
 func (e *Event) speechUnits(u *schemas.SpeechUsage) {

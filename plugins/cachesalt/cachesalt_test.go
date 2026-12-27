@@ -19,6 +19,7 @@ import (
 
 	"github.com/ahmedabdou14/o2router/gateway"
 	"github.com/ahmedabdou14/o2router/internal/metrictest"
+	"github.com/ahmedabdou14/o2router/internal/websearchctx"
 	"github.com/ahmedabdou14/o2router/plugin"
 	"github.com/ahmedabdou14/o2router/plugins/cachesalt"
 	"github.com/ahmedabdou14/o2router/testkit"
@@ -1053,5 +1054,52 @@ func TestCacheSalt_EndToEndInBifrost(t *testing.T) {
 	}
 	if !isValidHexSalt(saltBeta) || saltBeta == saltAlpha1 {
 		t.Fatalf("expected distinct valid hex salt for beta, got %q (alpha=%q)", saltBeta, saltAlpha1)
+	}
+}
+
+func TestProtectedWebSearchExtraParams(t *testing.T) {
+	t.Parallel()
+	p, err := cachesalt.New(cachesalt.Config{
+		Enabled:            true,
+		HMACSecret:         "secret",
+		AllowedExtraParams: []string{"top_k"},
+		BlockedExtraParams: []string{"disable_search"},
+		OnDisallowed:       "reject",
+		Providers:          []string{"perplexity"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := ctxWithIdentity("cust-1", "", "", "")
+	extra := map[string]any{"top_k": 5}
+	websearchctx.SetProtectedExtraParam(ctx, extra, "disable_search", true)
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{
+			Provider:  schemas.Perplexity,
+			Params:    &schemas.ChatParameters{ExtraParams: extra},
+			Fallbacks: []schemas.Fallback{{Provider: schemas.OpenAI}},
+		},
+	}
+	got, sc, err := p.PreLLMHook(ctx, req)
+	if err != nil || sc != nil {
+		t.Fatalf("protected extra param rejected: err=%v sc=%+v", err, sc)
+	}
+	// Detached ExtraParams map must be rebound so RestoreForRetry targets it.
+	delete(got.ChatRequest.Params.ExtraParams, "disable_search")
+	websearchctx.RestoreForRetry(ctx)
+	if got.ChatRequest.Params.ExtraParams["disable_search"] != true {
+		t.Fatalf("rebound extra params not restored: %v", got.ChatRequest.Params.ExtraParams)
+	}
+	// Caller tampering with protected key value must still be rejected.
+	tampered := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{
+			Provider: schemas.Perplexity,
+			Params:   &schemas.ChatParameters{ExtraParams: map[string]any{"disable_search": false}},
+		},
+	}
+	if _, sc, _ := p.PreLLMHook(ctx, tampered); sc == nil || *sc.Error.StatusCode != http.StatusBadRequest {
+		t.Fatalf("tampered value must be rejected, got %+v", sc)
 	}
 }

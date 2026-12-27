@@ -35,6 +35,7 @@ import (
 	"github.com/ahmedabdou14/o2router/internal/identity"
 	"github.com/ahmedabdou14/o2router/internal/settle"
 	"github.com/ahmedabdou14/o2router/internal/usagemeta"
+	"github.com/ahmedabdou14/o2router/internal/websearchctx"
 	"github.com/ahmedabdou14/o2router/plugin"
 	"github.com/ahmedabdou14/o2router/plugins/usage/queue"
 )
@@ -807,6 +808,8 @@ func (p *Plugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 			rec.reported.Observe(ctx, resp, true)
 			rec.committed.Store(true)
 			rec.state.CompareAndSwap(stateWaiting, stateStreaming)
+		} else {
+			rec.reported.ObserveWebSearch(resp)
 		}
 		rec.attemptActive.Store(false)
 		return resp, bifrostErr, nil
@@ -824,6 +827,9 @@ func (p *Plugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 	}
 	defer p.release(rec)
 
+	if bifrostErr == nil {
+		rec.reported.ObserveWebSearch(resp)
+	}
 	outcome := resolveOutcome(ctx, rec, was, resp, bifrostErr)
 	p.finishRecord(ctx, rec, outcome, resp, bifrostErr)
 	return resp, bifrostErr, nil
@@ -1042,6 +1048,7 @@ func callSiteID(raw string) string {
 }
 
 func (p *Plugin) noteFailedAttempt(ctx *schemas.BifrostContext, rec *usageRecord, bifrostErr *schemas.BifrostError) {
+	rec.reported.Reset()
 	var u *schemas.BifrostLLMUsage
 	if bifrostErr != nil {
 		u = bifrostErr.ExtraFields.BilledUsage
@@ -1083,8 +1090,14 @@ func (p *Plugin) finishRecord(ctx *schemas.BifrostContext, rec *usageRecord, out
 	}
 	ev.servedRoute(ctx, resp, bifrostErr)
 	p.maybeTokenizeCancelled(ctx, rec, &ev, u)
+	var snapWS int
+	var snapWSKnown bool
+	if bifrostErr == nil || outcome == OutcomePartial {
+		snapWS, snapWSKnown = rec.reported.LastWebSearchCallsWithExplicit()
+	}
 	ev.ImageCount = int(rec.imagesDone.Load())
-	ev.recordResponseUnits(resp, bifrostErr)
+	ev.WebSearchCalls = websearchctx.ClaimUnbilled(ctx)
+	ev.recordResponseUnits(resp, bifrostErr, snapWS, snapWSKnown)
 	p.emit(ev)
 }
 
