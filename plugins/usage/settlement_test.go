@@ -436,3 +436,105 @@ func TestUsagePlugin_InterruptedStreamPreservesNativeWebSearchCalls(t *testing.T
 		})
 	}
 }
+
+func TestUsagePlugin_Round7ResponsesStreamWebSearchReconciliation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("provisional_zero_on_response_created_preserves_interrupted_searches", func(t *testing.T) {
+		t.Parallel()
+		p, sink := newCapturePlugin(t)
+		root, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		bc := requestCtx(root)
+		_, _ = p.HTTPTransportPreHook(bc, &schemas.HTTPRequest{Headers: map[string]string{"x-bf-vk": "vk-ws-r7"}})
+		_, _, _ = p.PreLLMHook(bc, &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesStreamRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.OpenAI,
+				Model:    "gpt-4o-mini",
+			},
+		})
+
+		_, _, _ = p.PostLLMHook(bc, &schemas.BifrostResponse{
+			ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+				Type: schemas.ResponsesStreamResponseTypeCreated,
+				Response: &schemas.BifrostResponsesResponse{
+					ToolUsage: &schemas.ToolUsage{WebSearch: &schemas.WebSearchToolUsage{NumRequests: 0}},
+				},
+			},
+		}, nil)
+		for i, id := range []string{"ws_1", "ws_2"} {
+			_, _, _ = p.PostLLMHook(bc, &schemas.BifrostResponse{
+				ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+					Type:        schemas.ResponsesStreamResponseTypeWebSearchCallCompleted,
+					ItemID:      new(id),
+					OutputIndex: new(i),
+				},
+			}, nil)
+		}
+		_, _, _ = p.PostLLMHook(bc, &schemas.BifrostResponse{
+			ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+				Type:  schemas.ResponsesStreamResponseTypeOutputTextDelta,
+				Delta: new("partial"),
+			},
+		}, nil)
+		cancel()
+		bc.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+		_, _, _ = p.PostLLMHook(bc, nil, billedErr(schemas.RequestCancelled, 12, 4))
+
+		ev := onlyEvent(t, p, sink)
+		if ev.WebSearchCalls != 2 {
+			t.Fatalf("WebSearchCalls = %d, want 2 (ev=%+v)", ev.WebSearchCalls, ev)
+		}
+	})
+
+	t.Run("terminal_completed_reconciles_open_page_without_output_item_done", func(t *testing.T) {
+		t.Parallel()
+		p, sink := newCapturePlugin(t)
+		bc := requestCtx(t.Context())
+		_, _ = p.HTTPTransportPreHook(bc, &schemas.HTTPRequest{Headers: map[string]string{"x-bf-vk": "vk-ws-r7-term"}})
+		_, _, _ = p.PreLLMHook(bc, &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesStreamRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.OpenAI,
+				Model:    "gpt-4o-mini",
+			},
+		})
+
+		_, _, _ = p.PostLLMHook(bc, &schemas.BifrostResponse{
+			ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+				Type:        schemas.ResponsesStreamResponseTypeWebSearchCallCompleted,
+				ItemID:      new("ws_open"),
+				OutputIndex: new(0),
+			},
+		}, nil)
+		openPage := schemas.ResponsesMessage{
+			ID:     new("ws_open"),
+			Type:   new(schemas.ResponsesMessageTypeWebSearchCall),
+			Status: new(schemas.ResponsesResponseStatusCompleted),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				Action: &schemas.ResponsesToolMessageActionStruct{
+					ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{
+						Type: "open_page",
+						URL:  new("https://docs.example.com"),
+					},
+				},
+			},
+		}
+		bc.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+		_, _, _ = p.PostLLMHook(bc, &schemas.BifrostResponse{
+			ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+				Type: schemas.ResponsesStreamResponseTypeCompleted,
+				Response: &schemas.BifrostResponsesResponse{
+					Output: []schemas.ResponsesMessage{openPage},
+					Usage:  &schemas.ResponsesResponseUsage{InputTokens: 10, OutputTokens: 5},
+				},
+			},
+		}, nil)
+
+		ev := onlyEvent(t, p, sink)
+		if ev.WebSearchCalls != 0 {
+			t.Fatalf("terminal open_page WebSearchCalls = %d, want 0 (ev=%+v)", ev.WebSearchCalls, ev)
+		}
+	})
+}

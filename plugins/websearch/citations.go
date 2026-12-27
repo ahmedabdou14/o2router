@@ -2,6 +2,8 @@ package websearch
 
 import (
 	"cmp"
+	"encoding/json"
+	"maps"
 	"net/url"
 	"regexp"
 	"slices"
@@ -233,7 +235,7 @@ func applyGatewayCitations(resp *schemas.BifrostResponse, d *attemptDecision, is
 		return applyChatStreamCitations(resp, d, isFinal)
 	case resp.ChatResponse != nil:
 		calls, catalog := d.snapshotSearchExecution()
-		if !d.useNative {
+		if !d.useNative && !d.hasHostedWebFetch.Load() {
 			resp = filterResponseCitations(resp, catalogURLPredicate(catalog))
 		}
 		if len(calls) == 0 {
@@ -242,7 +244,7 @@ func applyGatewayCitations(resp *schemas.BifrostResponse, d *attemptDecision, is
 		return applyChatUnaryCitations(resp, d, catalog)
 	case resp.ResponsesResponse != nil:
 		calls, catalog := d.snapshotSearchExecution()
-		if !d.useNative {
+		if !d.useNative && !d.hasHostedWebFetch.Load() {
 			resp = filterResponseCitations(resp, catalogURLPredicate(catalog))
 		}
 		if len(calls) == 0 {
@@ -305,7 +307,7 @@ func applyChatUnaryCitations(resp *schemas.BifrostResponse, d *attemptDecision, 
 }
 
 func chatStreamChunkNeedsCatalog(cr *schemas.BifrostChatResponse, isFinal bool) (hasTerminal, hasPreExisting bool) {
-	if len(cr.SearchResults) > 0 || len(cr.Citations) > 0 {
+	if len(cr.SearchResults) > 0 || len(cr.Videos) > 0 || len(cr.Citations) > 0 {
 		hasPreExisting = true
 	}
 	for i := range cr.Choices {
@@ -345,7 +347,7 @@ func applyChatStreamCitations(resp *schemas.BifrostResponse, d *attemptDecision,
 	}
 
 	calls, catalog := d.snapshotSearchExecution()
-	if !d.useNative && hasPreExisting {
+	if !d.useNative && !d.hasHostedWebFetch.Load() && hasPreExisting {
 		resp = filterResponseCitations(resp, catalogURLPredicate(catalog))
 		cr = resp.ChatResponse
 	}
@@ -482,7 +484,7 @@ func responsesStreamEventNeedsCatalog(ev *schemas.BifrostResponsesStreamResponse
 	if ev == nil {
 		return false
 	}
-	if ev.Annotation != nil || len(ev.SearchResults) > 0 || len(ev.Citations) > 0 {
+	if ev.Annotation != nil || len(ev.SearchResults) > 0 || len(ev.Videos) > 0 || len(ev.Citations) > 0 {
 		return true
 	}
 	switch ev.Type {
@@ -501,7 +503,7 @@ func applyResponsesStreamCitations(resp *schemas.BifrostResponse, d *attemptDeci
 		return resp
 	}
 	calls, catalog := d.snapshotSearchExecution()
-	if !d.useNative {
+	if !d.useNative && !d.hasHostedWebFetch.Load() {
 		resp = filterResponseCitations(resp, catalogURLPredicate(catalog))
 		ev = resp.ResponsesStreamResponse
 	}
@@ -541,6 +543,9 @@ func applyResponsesStreamCitations(resp *schemas.BifrostResponse, d *attemptDeci
 		if ev.Response == nil {
 			return resp
 		}
+		// Bifrost PostLLMHook transforms chunks 1-to-1, so streaming Responses
+		// appends synthetic web_search_call items to response.completed without
+		// shifting already-streamed output_index values.
 		rr, changed := enrichResponsesObject(ev.Response, d, calls, catalog, true)
 		if !changed {
 			return resp
@@ -925,7 +930,8 @@ func filterResponsesObjectCitations(
 	searchResults, srDropped := filterSchemaSearchResults(rr.SearchResults, allowURL)
 	videos, vDropped := filterSchemaVideoResults(rr.Videos, allowURL)
 	citations, cDropped := filterStringURLSlice(rr.Citations, allowURL)
-	if !changed && !srDropped && !vDropped && !cDropped {
+	extraFields, efChanged := filterResponsesProviderExtraFields(rr.ProviderExtraFields, allowURL)
+	if !changed && !srDropped && !vDropped && !cDropped && !efChanged {
 		return rr, false
 	}
 	cp := *rr
@@ -933,8 +939,156 @@ func filterResponsesObjectCitations(
 	cp.SearchResults = searchResults
 	cp.Videos = videos
 	cp.Citations = citations
+	cp.ProviderExtraFields = extraFields
 	cp.ExtraFields.RawResponse = nil
 	return &cp, true
+}
+
+// opaqueSearchProviderExtraKeys lists ProviderExtraFields keys that carry raw
+// provider-native candidates, search steps, or rendered suggestion HTML whose
+// embedded URLs cannot be verified against a domain or catalog filter.
+var opaqueSearchProviderExtraKeys = []string{
+	"additionalCandidates",
+	"serverSideToolParts",
+	"steps",
+	"search_suggestions",
+}
+
+func filterResponsesProviderExtraFields(
+	extra map[string]any,
+	allowURL func(string) bool,
+) (map[string]any, bool) {
+	if len(extra) == 0 {
+		return extra, false
+	}
+	var out map[string]any
+	ensureClone := func() {
+		if out == nil {
+			out = maps.Clone(extra)
+		}
+	}
+	if ucm, ok := extra["urlContextMetadata"]; ok && ucm != nil {
+		filtered, dropKey, changed := filterGeminiURLContextMetadataValue(ucm, allowURL)
+		if changed {
+			ensureClone()
+			if dropKey {
+				delete(out, "urlContextMetadata")
+			} else {
+				out["urlContextMetadata"] = filtered
+			}
+		}
+	}
+	for _, k := range opaqueSearchProviderExtraKeys {
+		if _, ok := extra[k]; ok {
+			ensureClone()
+			delete(out, k)
+		}
+	}
+	if out == nil {
+		return extra, false
+	}
+	if len(out) == 0 {
+		return nil, true
+	}
+	return out, true
+}
+
+func decodeGeminiURLContextObject(val any) (map[string]any, bool) {
+	raw, err := json.Marshal(val)
+	if err != nil {
+		return nil, false
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return nil, false
+	}
+	for k := range obj {
+		if k != "urlMetadata" && k != "url_metadata" {
+			return nil, false
+		}
+	}
+	return obj, true
+}
+
+func filterGeminiURLContextMetadataValue(val any, allowURL func(string) bool) (filtered any, dropKey, changed bool) {
+	obj, ok := decodeGeminiURLContextObject(val)
+	if !ok {
+		return nil, true, true
+	}
+	sawList := false
+	remaining := 0
+	for _, key := range []string{"urlMetadata", "url_metadata"} {
+		entriesRaw, ok := obj[key]
+		if !ok || entriesRaw == nil {
+			continue
+		}
+		sawList = true
+		kept, invalid, listChanged := filterGeminiURLMetadataList(entriesRaw, allowURL)
+		if invalid {
+			return nil, true, true
+		}
+		if listChanged {
+			changed = true
+		}
+		if len(kept) == 0 {
+			delete(obj, key)
+			continue
+		}
+		obj[key] = kept
+		remaining += len(kept)
+	}
+	if !sawList {
+		return nil, true, true
+	}
+	if !changed {
+		return val, false, false
+	}
+	if remaining == 0 {
+		return nil, true, true
+	}
+	return obj, false, true
+}
+
+func filterGeminiURLMetadataList(entriesRaw any, allowURL func(string) bool) (kept []any, invalid, changed bool) {
+	entries, ok := entriesRaw.([]any)
+	if !ok {
+		return nil, true, true
+	}
+	kept = make([]any, 0, len(entries))
+	for _, item := range entries {
+		m, ok := item.(map[string]any)
+		if !ok || !geminiURLMetadataEntryAllowed(m, allowURL) {
+			changed = true
+			continue
+		}
+		kept = append(kept, m)
+	}
+	if len(kept) != len(entries) {
+		changed = true
+	}
+	return kept, false, changed
+}
+
+func geminiURLMetadataEntryAllowed(m map[string]any, allowURL func(string) bool) bool {
+	hasURL := false
+	for k, v := range m {
+		switch k {
+		case "retrievedUrl", "retrieved_url":
+			s, ok := v.(string)
+			if !ok {
+				return false
+			}
+			trimmed := strings.TrimSpace(s)
+			if trimmed == "" || !allowURL(trimmed) {
+				return false
+			}
+			hasURL = true
+		case "urlRetrievalStatus", "url_retrieval_status":
+		default:
+			return false
+		}
+	}
+	return hasURL
 }
 
 func filterResponsesMessageCitations(msg schemas.ResponsesMessage, allowURL func(string) bool) (schemas.ResponsesMessage, bool) {
@@ -954,15 +1108,73 @@ func filterResponsesMessageCitations(msg schemas.ResponsesMessage, allowURL func
 			msg.Content = &content
 		}
 	}
-	if msg.ResponsesToolMessage != nil && msg.Action != nil {
-		if act, aChanged := filterResponsesToolActionURLs(msg.Action, allowURL); aChanged {
-			tm := *msg.ResponsesToolMessage
-			tm.Action = act
-			msg.ResponsesToolMessage = &tm
-			changed = true
-		}
+	if tm, tmChanged := filterResponsesToolMessage(msg, allowURL); tmChanged {
+		msg.ResponsesToolMessage = tm
+		changed = true
+	}
+	if len(msg.ProviderNativeParts) > 0 {
+		msg.ProviderNativeParts = nil
+		changed = true
+	}
+	if changed && msg.IsVerbatimItem() {
+		msg = msg.WithoutPreservedBytes()
 	}
 	return msg, changed
+}
+
+func filterResponsesToolMessage(
+	msg schemas.ResponsesMessage,
+	allowURL func(string) bool,
+) (*schemas.ResponsesToolMessage, bool) {
+	if msg.ResponsesToolMessage == nil {
+		return nil, false
+	}
+	dropFetch := shouldDropWebFetchCall(msg, allowURL)
+	newAction, actionChanged := filterResponsesToolActionURLs(msg.Action, allowURL)
+	if !dropFetch && !actionChanged {
+		return msg.ResponsesToolMessage, false
+	}
+	tm := *msg.ResponsesToolMessage
+	if dropFetch {
+		tm.ResponsesWebFetchCall = nil
+	}
+	if actionChanged {
+		tm.Action = newAction
+	}
+	return &tm, true
+}
+
+func shouldDropWebFetchCall(msg schemas.ResponsesMessage, allowURL func(string) bool) bool {
+	if msg.ResponsesToolMessage == nil || msg.ResponsesWebFetchCall == nil {
+		return false
+	}
+	hasAllowed := false
+	for _, rawURL := range webFetchCandidateURLs(msg) {
+		u := strings.TrimSpace(rawURL)
+		if u == "" {
+			continue
+		}
+		if !allowURL(u) {
+			return true
+		}
+		hasAllowed = true
+	}
+	return msg.Document != nil && !hasAllowed
+}
+
+func webFetchCandidateURLs(msg schemas.ResponsesMessage) []string {
+	var urls []string
+	if msg.Action != nil && msg.Action.ResponsesWebFetchToolCallAction != nil {
+		urls = append(urls, msg.Action.ResponsesWebFetchToolCallAction.URL)
+	}
+	wf := msg.ResponsesWebFetchCall
+	if wf.URL != nil {
+		urls = append(urls, *wf.URL)
+	}
+	if wf.Document != nil && wf.Document.Source != nil && wf.Document.Source.URL != nil {
+		urls = append(urls, *wf.Document.Source.URL)
+	}
+	return urls
 }
 
 func filterResponsesToolActionURLs(

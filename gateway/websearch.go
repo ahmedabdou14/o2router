@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -56,6 +57,7 @@ type pinnedReviewedKeysKey struct{}
 type pinnedReviewedKeysState struct {
 	hadPrev bool
 	prev    any
+	pinned  []string
 }
 
 type webSearchRuntime struct {
@@ -548,8 +550,16 @@ func (b *webSearchBridge) BaseProvider(_ *schemas.BifrostContext, p schemas.Mode
 	return p
 }
 
+func hasDirectKey(ctx *schemas.BifrostContext) bool {
+	if ctx == nil {
+		return false
+	}
+	_, ok := ctx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key)
+	return ok
+}
+
 func (b *webSearchBridge) BootAliases(ctx *schemas.BifrostContext, p schemas.ModelProvider, model string) []websearchbridge.BootAlias {
-	if b == nil || b.ws == nil || p == "" || model == "" {
+	if b == nil || b.ws == nil || p == "" || model == "" || hasDirectKey(ctx) {
 		return nil
 	}
 	keys, _, _ := b.ws.eligibleProviderKeys(ctx, p, b.BaseProvider(ctx, p), model)
@@ -557,21 +567,33 @@ func (b *webSearchBridge) BootAliases(ctx *schemas.BifrostContext, p schemas.Mod
 }
 
 func (b *webSearchBridge) PinReviewedBootAliases(ctx *schemas.BifrostContext, p schemas.ModelProvider, model string) []websearchbridge.BootAlias {
-	if b == nil || b.ws == nil || p == "" || model == "" {
+	if b == nil || b.ws == nil || p == "" || model == "" || hasDirectKey(ctx) {
 		return nil
 	}
 	keys, keyIDs, fromLiveStore := b.ws.eligibleProviderKeys(ctx, p, b.BaseProvider(ctx, p), model)
 	if ctx != nil && fromLiveStore {
-		if _, already := ctx.Value(pinnedReviewedKeysKey{}).(pinnedReviewedKeysState); !already {
+		// Allocate a unique heap backing array even when empty so RestoreReviewedBootKeys
+		// can verify the context still holds this exact pin before restoring prior state.
+		if len(keyIDs) == 0 {
+			keyIDs = make([]string, 0, 1)
+		}
+		st, already := ctx.Value(pinnedReviewedKeysKey{}).(pinnedReviewedKeysState)
+		if !already {
 			prev := ctx.Value(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys)
-			ctx.SetValue(pinnedReviewedKeysKey{}, pinnedReviewedKeysState{
+			st = pinnedReviewedKeysState{
 				hadPrev: prev != nil,
 				prev:    prev,
-			})
+			}
 		}
+		st.pinned = keyIDs
+		ctx.SetValue(pinnedReviewedKeysKey{}, st)
 		ctx.SetValue(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys, keyIDs)
 	}
 	return bootAliasesFromKeys(keys, model)
+}
+
+func sameStringSliceHeader(a, b []string) bool {
+	return len(a) == len(b) && reflect.ValueOf(a).Pointer() == reflect.ValueOf(b).Pointer()
 }
 
 func (b *webSearchBridge) RestoreReviewedBootKeys(ctx *schemas.BifrostContext) {
@@ -580,6 +602,10 @@ func (b *webSearchBridge) RestoreReviewedBootKeys(ctx *schemas.BifrostContext) {
 	}
 	if st, ok := ctx.Value(pinnedReviewedKeysKey{}).(pinnedReviewedKeysState); ok {
 		ctx.ClearValue(pinnedReviewedKeysKey{})
+		cur, ok := ctx.Value(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys).([]string)
+		if !ok || !sameStringSliceHeader(cur, st.pinned) {
+			return
+		}
 		if st.hadPrev {
 			ctx.SetValue(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys, st.prev)
 		} else {

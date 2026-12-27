@@ -883,3 +883,88 @@ func TestRound6NativeWebSearchMeteringAndReusedContextInjectedTools(t *testing.T
 		}
 	})
 }
+
+func TestRound7StreamWebSearchMetering(t *testing.T) {
+	t.Parallel()
+
+	unmarshalItem := func(t *testing.T, raw string) schemas.ResponsesMessage {
+		t.Helper()
+		var item schemas.ResponsesMessage
+		if err := json.Unmarshal([]byte(raw), &item); err != nil {
+			t.Fatalf("unmarshal ResponsesMessage: %v", err)
+		}
+		return item
+	}
+
+	t.Run("provisional_zero_on_opening_events_preserves_interrupted_searches", func(t *testing.T) {
+		t.Parallel()
+		root := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		var rep settle.Reported
+
+		// OpenAI response.created / response.in_progress carry provisional 0 before searches run.
+		for _, typ := range []schemas.ResponsesStreamResponseType{
+			schemas.ResponsesStreamResponseTypeCreated,
+			schemas.ResponsesStreamResponseTypeInProgress,
+		} {
+			rep.Observe(root, &schemas.BifrostResponse{
+				ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+					Type: typ,
+					Response: &schemas.BifrostResponsesResponse{
+						ToolUsage: &schemas.ToolUsage{WebSearch: &schemas.WebSearchToolUsage{NumRequests: 0}},
+					},
+				},
+			}, false)
+		}
+		for i, id := range []string{"ws_1", "ws_2"} {
+			rep.Observe(root, &schemas.BifrostResponse{
+				ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+					Type:        schemas.ResponsesStreamResponseTypeWebSearchCallCompleted,
+					ItemID:      new(id),
+					OutputIndex: new(i),
+				},
+			}, false)
+		}
+		if got, explicit := rep.LastWebSearchCallsWithExplicit(); got != 2 || explicit {
+			t.Fatalf("interrupted stream after provisional 0 = (%d, %v), want (2, false)", got, explicit)
+		}
+
+		// Terminal response.completed carrying explicit 0 still takes precedence.
+		rep.ObserveWebSearch(&schemas.BifrostResponse{
+			ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+				Type: schemas.ResponsesStreamResponseTypeCompleted,
+				Response: &schemas.BifrostResponsesResponse{
+					ToolUsage: &schemas.ToolUsage{WebSearch: &schemas.WebSearchToolUsage{NumRequests: 0}},
+				},
+			},
+		})
+		if got, explicit := rep.LastWebSearchCallsWithExplicit(); got != 0 || !explicit {
+			t.Fatalf("terminal explicit 0 = (%d, %v), want (0, true)", got, explicit)
+		}
+	})
+
+	t.Run("observe_web_search_reconciles_terminal_open_page_without_output_item_done", func(t *testing.T) {
+		t.Parallel()
+		root := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		openPageItem := unmarshalItem(t, `{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"open_page","url":"https://go.dev"}}`)
+
+		var rep settle.Reported
+		rep.Observe(root, &schemas.BifrostResponse{
+			ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+				Type:        schemas.ResponsesStreamResponseTypeWebSearchCallCompleted,
+				ItemID:      new("ws_1"),
+				OutputIndex: new(0),
+			},
+		}, false)
+		rep.ObserveWebSearch(&schemas.BifrostResponse{
+			ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+				Type: schemas.ResponsesStreamResponseTypeCompleted,
+				Response: &schemas.BifrostResponsesResponse{
+					Output: []schemas.ResponsesMessage{openPageItem},
+				},
+			},
+		})
+		if got, explicit := rep.LastWebSearchCallsWithExplicit(); got != 0 || explicit {
+			t.Fatalf("reconciled terminal open_page = (%d, %v), want (0, false)", got, explicit)
+		}
+	})
+}

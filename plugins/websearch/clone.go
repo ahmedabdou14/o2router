@@ -17,6 +17,7 @@ const (
 	genAIPassthroughSuspendedKey  = schemas.BifrostContextKey("bifrost-genai-passthrough-suspended")
 	injectedToolsSnapshotKeyName  = "injected-tools-passthrough-snapshot"
 	anthropicSafeWebSearchType    = "web_search_20250305"
+	anthropicSafeWebFetchType     = "web_fetch_20250910"
 	extraParamWebSearchOptions    = "web_search_options"
 	extraParamSearchParameters    = "search_parameters"
 	extraParamSearchDomainFilter  = "search_domain_filter"
@@ -176,6 +177,18 @@ func cloneOneResponsesTool(t schemas.ResponsesTool) schemas.ResponsesTool {
 			ws.Filters = &f
 		}
 		cp.ResponsesToolWebSearch = &ws
+	}
+	if t.ResponsesToolWebFetch != nil {
+		wf := *t.ResponsesToolWebFetch
+		wf.MaxUses = clonePtr(wf.MaxUses)
+		wf.Version = clonePtr(wf.Version)
+		if wf.Filters != nil {
+			f := *wf.Filters
+			f.AllowedDomains = slices.Clone(f.AllowedDomains)
+			f.BlockedDomains = slices.Clone(f.BlockedDomains)
+			wf.Filters = &f
+		}
+		cp.ResponsesToolWebFetch = &wf
 	}
 	if t.ResponsesToolNamespace != nil {
 		ns := *t.ResponsesToolNamespace
@@ -578,39 +591,49 @@ func remapResponsesToolChoice(tc *schemas.ResponsesToolChoice, hasClientWebSearc
 	}
 }
 
+type nativeFilterSpec struct {
+	baseProvider schemas.ModelProvider
+	model        string
+	aliases      []websearchbridge.BootAlias
+	eff          EffectivePolicy
+	fetchEff     EffectivePolicy
+}
+
+type nativeFilterResult struct {
+	modified      bool
+	denyAll       bool
+	malformed     bool
+	invalidDomain string
+	unsupported   bool
+}
+
 // applyNativeFilters injects explicit domain filters, clamps explicit max_uses,
-// pins Anthropic web_search_20250305 unless allow_code_execution_search is true,
-// and writes Perplexity ExtraParams["search_domain_filter"] with retry restore.
-// It expects eff.AllowedDomains/eff.BlockedDomains to already incorporate any
-// client filters and pruning.
-func applyNativeFilters(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, baseProvider schemas.ModelProvider, model string, aliases []websearchbridge.BootAlias, eff EffectivePolicy) (modified, denyAll, malformed bool) {
+// pins Anthropic web_search_20250305 (and web_fetch_20250910) unless
+// allow_code_execution_search is true, and writes Perplexity
+// ExtraParams["search_domain_filter"] with retry restore.
+// spec.eff holds the merged search policy; spec.fetchEff holds the policy for
+// hosted web_fetch tools without unrelated client web_search domain filters.
+func applyNativeFilters(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, spec nativeFilterSpec) nativeFilterResult {
 	if req == nil {
-		return false, false, false
+		return nativeFilterResult{}
 	}
-	if eff.AllowedDomainsDenyAll {
-		return false, true, false
+	if spec.eff.AllowedDomainsDenyAll {
+		return nativeFilterResult{denyAll: true}
 	}
+	var res nativeFilterResult
 	switch {
 	case req.ChatRequest != nil && req.ChatRequest.Params != nil:
-		m, empty, bad := applyChatNativeFilters(req.ChatRequest.Params, baseProvider, model, aliases, eff)
-		if bad {
-			return false, false, true
-		}
-		if empty {
-			return false, true, false
-		}
-		modified = m
+		res = applyChatNativeFilters(req.ChatRequest.Params, spec)
 	case req.ResponsesRequest != nil:
-		m, empty := applyResponsesNativeFilters(req.ResponsesRequest, baseProvider, model, aliases, eff)
-		if empty {
-			return false, true, false
-		}
-		modified = m
+		res = applyResponsesNativeFilters(req.ResponsesRequest, spec)
 	}
-	if applyPerplexityDomainFilter(ctx, req, baseProvider, model, eff) {
-		modified = true
+	if res.malformed || res.invalidDomain != "" || res.unsupported || res.denyAll {
+		return res
 	}
-	return modified, false, false
+	if applyPerplexityDomainFilter(ctx, req, spec.baseProvider, spec.model, spec.eff) {
+		res.modified = true
+	}
+	return res
 }
 
 func applyPerplexityDomainFilter(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, baseProvider schemas.ModelProvider, model string, eff EffectivePolicy) bool {
@@ -636,30 +659,31 @@ func applyPerplexityDomainFilter(ctx *schemas.BifrostContext, req *schemas.Bifro
 	return true
 }
 
-func applyChatNativeFilters(params *schemas.ChatParameters, baseProvider schemas.ModelProvider, model string, aliases []websearchbridge.BootAlias, eff EffectivePolicy) (modified, denyAll, malformed bool) {
-	extraModified, extraMalformed := consumeChatExtraWebSearchOptions(params, baseProvider)
+func applyChatNativeFilters(params *schemas.ChatParameters, spec nativeFilterSpec) nativeFilterResult {
+	extraModified, extraMalformed := consumeChatExtraWebSearchOptions(params, spec.baseProvider)
 	if extraMalformed {
-		return false, false, true
+		return nativeFilterResult{malformed: true}
 	}
-	mod, empty := applyChatWebSearchOptionFilters(params.WebSearchOptions, eff)
+	mod, empty := applyChatWebSearchOptionFilters(params.WebSearchOptions, spec.eff)
 	if empty {
-		return false, true, false
+		return nativeFilterResult{denyAll: true}
 	}
-	modified = mod || extraModified
+	res := nativeFilterResult{modified: mod || extraModified}
 	for i := range params.Tools {
 		t := &params.Tools[i]
-		if !isWebSearchToolType(strings.ToLower(strings.TrimSpace(string(t.Type)))) {
+		typ := strings.ToLower(strings.TrimSpace(string(t.Type)))
+		if !isWebSearchToolType(typ) && !isWebFetchToolType(typ) {
 			continue
 		}
-		m, empty := applyChatSearchToolFilters(t, baseProvider, model, aliases, eff)
-		if empty {
-			return false, true, false
+		toolRes := applyChatSearchToolFilters(t, spec)
+		if toolRes.invalidDomain != "" || toolRes.unsupported || toolRes.denyAll {
+			return toolRes
 		}
-		if m {
-			modified = true
+		if toolRes.modified {
+			res.modified = true
 		}
 	}
-	return modified, false, false
+	return res
 }
 
 func applyChatWebSearchOptionFilters(ws *schemas.ChatWebSearchOptions, eff EffectivePolicy) (bool, bool) {
@@ -687,95 +711,240 @@ func applyChatWebSearchOptionFilters(ws *schemas.ChatWebSearchOptions, eff Effec
 	return modified, false
 }
 
-func applyChatSearchToolFilters(t *schemas.ChatTool, baseProvider schemas.ModelProvider, model string, aliases []websearchbridge.BootAlias, eff EffectivePolicy) (bool, bool) {
-	modified := false
-	if effectiveSearchWireProvider(baseProvider, model, aliases) == schemas.Anthropic && !eff.AllowCodeExecSearch && string(t.Type) != anthropicSafeWebSearchType {
-		t.Type = schemas.ChatToolType(anthropicSafeWebSearchType)
-		modified = true
+func (r nativeFilterResult) hasError() bool {
+	return r.invalidDomain != "" || r.unsupported || r.denyAll
+}
+
+func applyChatSearchToolFilters(t *schemas.ChatTool, spec nativeFilterSpec) nativeFilterResult {
+	var res nativeFilterResult
+	typ := strings.ToLower(strings.TrimSpace(string(t.Type)))
+	isFetch := isWebFetchToolType(typ)
+	eff := spec.eff
+	if isFetch {
+		eff = spec.fetchEff
 	}
-	if len(eff.AllowedDomains) > 0 {
-		var empty bool
-		t.AllowedDomains, empty = intersectDomainLists(normalizeDomainList(t.AllowedDomains), false, eff.AllowedDomains)
-		if empty {
-			return false, true
-		}
-		modified = true
+	isAnthropicWire := effectiveSearchWireProvider(spec.baseProvider, spec.model, spec.aliases) == schemas.Anthropic
+	if isAnthropicWire && !eff.AllowCodeExecSearch && applyAnthropicSafeChatToolType(t, isFetch) {
+		res.modified = true
 	}
-	if len(eff.BlockedDomains) > 0 {
-		t.BlockedDomains = unionDomainLists(t.BlockedDomains, eff.BlockedDomains)
-		modified = true
+	domRes := applyChatSearchToolDomains(t, eff, isFetch, isAnthropicWire)
+	if domRes.hasError() {
+		return domRes
+	}
+	if domRes.modified {
+		res.modified = true
 	}
 	if eff.ExplicitMaxUses != nil {
 		clamped := minIntPtr(t.MaxUses, eff.ExplicitMaxUses)
 		if t.MaxUses == nil || *t.MaxUses != *clamped {
 			t.MaxUses = clamped
-			modified = true
+			res.modified = true
 		}
 	}
-	if modified {
+	if res.modified {
 		t.InvalidateSerialized()
 	}
-	return modified, false
+	return res
 }
 
-func applyResponsesNativeFilters(rr *schemas.BifrostResponsesRequest, baseProvider schemas.ModelProvider, model string, aliases []websearchbridge.BootAlias, eff EffectivePolicy) (bool, bool) {
-	modified := false
+func applyAnthropicSafeChatToolType(t *schemas.ChatTool, isFetch bool) bool {
+	target := anthropicSafeWebSearchType
+	if isFetch {
+		target = anthropicSafeWebFetchType
+	}
+	if string(t.Type) == target {
+		return false
+	}
+	t.Type = schemas.ChatToolType(target)
+	return true
+}
+
+func applyChatSearchToolDomains(t *schemas.ChatTool, eff EffectivePolicy, isFetch, isAnthropicWire bool) nativeFilterResult {
+	if isFetch {
+		nextAllowed, nextBlocked, domRes := mergeToolDomainFilters(t.AllowedDomains, t.BlockedDomains, eff, isAnthropicWire)
+		if domRes.hasError() {
+			return domRes
+		}
+		if domRes.modified {
+			t.AllowedDomains = nextAllowed
+			t.BlockedDomains = nextBlocked
+		}
+		return domRes
+	}
+	var res nativeFilterResult
+	if len(eff.AllowedDomains) > 0 {
+		var empty bool
+		t.AllowedDomains, empty = intersectDomainLists(normalizeDomainList(t.AllowedDomains), false, eff.AllowedDomains)
+		if empty {
+			return nativeFilterResult{denyAll: true}
+		}
+		res.modified = true
+	}
+	if len(eff.BlockedDomains) > 0 {
+		t.BlockedDomains = unionDomainLists(t.BlockedDomains, eff.BlockedDomains)
+		res.modified = true
+	}
+	return res
+}
+
+func applyResponsesNativeFilters(rr *schemas.BifrostResponsesRequest, spec nativeFilterSpec) nativeFilterResult {
+	var res nativeFilterResult
 	if rr.Params != nil {
 		for i := range rr.Params.Tools {
-			m, empty := applyOneResponsesToolFilters(&rr.Params.Tools[i], baseProvider, model, aliases, eff)
-			if empty {
-				return false, true
+			toolRes := applyOneResponsesToolFilters(&rr.Params.Tools[i], spec)
+			if toolRes.hasError() {
+				return toolRes
 			}
-			if m {
-				modified = true
+			if toolRes.modified {
+				res.modified = true
 			}
 		}
 	}
 	for i := range rr.Input {
-		m, empty, _ := rewriteEmbeddedResponsesItemTools(&rr.Input[i], false, func(tools []schemas.ResponsesTool) ([]schemas.ResponsesTool, bool, bool) {
-			mod, deny := applyNamespaceToolFilters(tools, baseProvider, model, aliases, eff)
-			return tools, mod, deny
-		})
-		if empty {
-			return false, true
+		itemRes := applyResponsesInputItemFilters(&rr.Input[i], spec)
+		if itemRes.hasError() {
+			return itemRes
 		}
-		if m {
-			modified = true
+		if itemRes.modified {
+			res.modified = true
 		}
 	}
-	return modified, false
+	return res
 }
 
-func applyOneResponsesToolFilters(t *schemas.ResponsesTool, baseProvider schemas.ModelProvider, model string, aliases []websearchbridge.BootAlias, eff EffectivePolicy) (bool, bool) {
+func applyResponsesInputItemFilters(msg *schemas.ResponsesMessage, spec nativeFilterSpec) nativeFilterResult {
+	var embeddedErr nativeFilterResult
+	m, empty, _ := rewriteEmbeddedResponsesItemTools(msg, false, func(tools []schemas.ResponsesTool) ([]schemas.ResponsesTool, bool, bool) {
+		sub := applyNamespaceToolFilters(tools, spec)
+		if sub.hasError() {
+			embeddedErr = sub
+			return tools, false, true
+		}
+		return tools, sub.modified, false
+	})
+	if embeddedErr.hasError() {
+		return embeddedErr
+	}
+	if empty {
+		return nativeFilterResult{denyAll: true}
+	}
+	return nativeFilterResult{modified: m}
+}
+
+func applyOneResponsesToolFilters(t *schemas.ResponsesTool, spec nativeFilterSpec) nativeFilterResult {
 	if t.Type == schemas.ResponsesToolTypeNamespace && t.ResponsesToolNamespace != nil {
-		return applyNamespaceToolFilters(t.Tools, baseProvider, model, aliases, eff)
+		return applyNamespaceToolFilters(t.Tools, spec)
+	}
+	if t.Type == schemas.ResponsesToolTypeWebFetch {
+		if t.ResponsesToolWebFetch == nil {
+			t.ResponsesToolWebFetch = &schemas.ResponsesToolWebFetch{}
+		}
+		return applyResponsesWebFetchFilters(t.ResponsesToolWebFetch, spec)
 	}
 	if t.Type != schemas.ResponsesToolTypeWebSearch {
-		return false, false
+		return nativeFilterResult{}
 	}
 	if t.ResponsesToolWebSearch == nil {
 		t.ResponsesToolWebSearch = &schemas.ResponsesToolWebSearch{}
 	}
-	return applyResponsesWebSearchFilters(t.ResponsesToolWebSearch, baseProvider, model, aliases, eff)
+	m, empty := applyResponsesWebSearchFilters(t.ResponsesToolWebSearch, spec)
+	return nativeFilterResult{modified: m, denyAll: empty}
 }
 
-func applyNamespaceToolFilters(tools []schemas.ResponsesTool, baseProvider schemas.ModelProvider, model string, aliases []websearchbridge.BootAlias, eff EffectivePolicy) (bool, bool) {
-	modified := false
-	for i := range tools {
-		m, empty := applyOneResponsesToolFilters(&tools[i], baseProvider, model, aliases, eff)
-		if empty {
-			return false, true
-		}
-		if m {
-			modified = true
+func applyResponsesWebFetchFilters(wf *schemas.ResponsesToolWebFetch, spec nativeFilterSpec) nativeFilterResult {
+	var res nativeFilterResult
+	eff := spec.fetchEff
+	isAnthropicWire := effectiveSearchWireProvider(spec.baseProvider, spec.model, spec.aliases) == schemas.Anthropic
+	if isAnthropicWire && !eff.AllowCodeExecSearch {
+		if wf.Version == nil || *wf.Version != anthropicSafeWebFetchType {
+			wf.Version = new(anthropicSafeWebFetchType)
+			res.modified = true
 		}
 	}
-	return modified, false
+	var curAllowed, curBlocked []string
+	if wf.Filters != nil {
+		curAllowed = wf.Filters.AllowedDomains
+		curBlocked = wf.Filters.BlockedDomains
+	}
+	nextAllowed, nextBlocked, domRes := mergeToolDomainFilters(curAllowed, curBlocked, eff, isAnthropicWire)
+	if domRes.invalidDomain != "" || domRes.unsupported || domRes.denyAll {
+		return domRes
+	}
+	if domRes.modified {
+		if wf.Filters == nil {
+			wf.Filters = &schemas.ResponsesToolWebSearchFilters{}
+		}
+		wf.Filters.AllowedDomains = nextAllowed
+		wf.Filters.BlockedDomains = nextBlocked
+		res.modified = true
+	}
+	if eff.ExplicitMaxUses != nil {
+		clamped := minIntPtr(wf.MaxUses, eff.ExplicitMaxUses)
+		if wf.MaxUses == nil || *wf.MaxUses != *clamped {
+			wf.MaxUses = clamped
+			res.modified = true
+		}
+	}
+	return res
 }
 
-func applyResponsesWebSearchFilters(ws *schemas.ResponsesToolWebSearch, baseProvider schemas.ModelProvider, model string, aliases []websearchbridge.BootAlias, eff EffectivePolicy) (bool, bool) {
+func mergeToolDomainFilters(curAllowed, curBlocked []string, eff EffectivePolicy, disallowBoth bool) (allowed, blocked []string, res nativeFilterResult) {
+	if len(eff.AllowedDomains) == 0 && len(eff.BlockedDomains) == 0 {
+		return curAllowed, curBlocked, nativeFilterResult{}
+	}
+	if len(curAllowed) > 0 {
+		var err error
+		allowed, err = validateAndNormalizeDomainList(curAllowed)
+		if err != nil {
+			return nil, nil, nativeFilterResult{invalidDomain: fmt.Sprintf("allowed_domains: %v", err)}
+		}
+	}
+	if len(curBlocked) > 0 {
+		var err error
+		blocked, err = validateAndNormalizeDomainList(curBlocked)
+		if err != nil {
+			return nil, nil, nativeFilterResult{invalidDomain: fmt.Sprintf("blocked_domains: %v", err)}
+		}
+	}
+	if len(eff.AllowedDomains) > 0 {
+		var empty bool
+		allowed, empty = intersectDomainLists(allowed, false, eff.AllowedDomains)
+		if empty {
+			return nil, nil, nativeFilterResult{denyAll: true}
+		}
+	}
+	if len(eff.BlockedDomains) > 0 {
+		blocked = unionDomainLists(blocked, eff.BlockedDomains)
+	}
+	var denyAll bool
+	allowed, denyAll, blocked = pruneDomainFilters(allowed, false, blocked)
+	if denyAll {
+		return nil, nil, nativeFilterResult{denyAll: true}
+	}
+	if disallowBoth && len(allowed) > 0 && len(blocked) > 0 {
+		return nil, nil, nativeFilterResult{unsupported: true}
+	}
+	return allowed, blocked, nativeFilterResult{modified: true}
+}
+
+func applyNamespaceToolFilters(tools []schemas.ResponsesTool, spec nativeFilterSpec) nativeFilterResult {
+	var res nativeFilterResult
+	for i := range tools {
+		toolRes := applyOneResponsesToolFilters(&tools[i], spec)
+		if toolRes.invalidDomain != "" || toolRes.unsupported || toolRes.denyAll {
+			return toolRes
+		}
+		if toolRes.modified {
+			res.modified = true
+		}
+	}
+	return res
+}
+
+func applyResponsesWebSearchFilters(ws *schemas.ResponsesToolWebSearch, spec nativeFilterSpec) (bool, bool) {
 	modified := false
-	if effectiveSearchWireProvider(baseProvider, model, aliases) == schemas.Anthropic && !eff.AllowCodeExecSearch {
+	eff := spec.eff
+	if effectiveSearchWireProvider(spec.baseProvider, spec.model, spec.aliases) == schemas.Anthropic && !eff.AllowCodeExecSearch {
 		if ws.Version == nil || *ws.Version != anthropicSafeWebSearchType {
 			ws.Version = new(anthropicSafeWebSearchType)
 			modified = true
@@ -797,17 +966,22 @@ func applyResponsesWebSearchFilters(ws *schemas.ResponsesToolWebSearch, baseProv
 }
 
 func applyResponsesDomainFilters(ws *schemas.ResponsesToolWebSearch, eff EffectivePolicy) (bool, bool) {
+	return applyWebSearchFiltersStruct(&ws.Filters, eff)
+}
+
+func applyWebSearchFiltersStruct(filters **schemas.ResponsesToolWebSearchFilters, eff EffectivePolicy) (bool, bool) {
 	if len(eff.AllowedDomains) == 0 && len(eff.BlockedDomains) == 0 {
 		return false, false
 	}
-	if ws.Filters == nil {
-		ws.Filters = &schemas.ResponsesToolWebSearchFilters{}
+	if *filters == nil {
+		*filters = &schemas.ResponsesToolWebSearchFilters{}
 	}
+	f := *filters
 	modified := false
 	if len(eff.AllowedDomains) > 0 {
 		var empty bool
-		ws.Filters.AllowedDomains, empty = intersectDomainLists(
-			normalizeDomainList(ws.Filters.AllowedDomains), false, eff.AllowedDomains,
+		f.AllowedDomains, empty = intersectDomainLists(
+			normalizeDomainList(f.AllowedDomains), false, eff.AllowedDomains,
 		)
 		if empty {
 			return false, true
@@ -815,7 +989,7 @@ func applyResponsesDomainFilters(ws *schemas.ResponsesToolWebSearch, eff Effecti
 		modified = true
 	}
 	if len(eff.BlockedDomains) > 0 {
-		ws.Filters.BlockedDomains = unionDomainLists(ws.Filters.BlockedDomains, eff.BlockedDomains)
+		f.BlockedDomains = unionDomainLists(f.BlockedDomains, eff.BlockedDomains)
 		modified = true
 	}
 	return modified, false

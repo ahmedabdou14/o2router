@@ -46,8 +46,11 @@ type measurement struct {
 func (r *Reported) Observe(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, price bool) {
 	u := LLMUsage(resp)
 	hasUsage := u != nil && (u.PromptTokens != 0 || u.CompletionTokens != 0)
-	explicitWS, explicitKnown := explicitResponseWebSearchCalls(resp)
-	fallbackWS := WebSearchCalls(resp, nil)
+	explicitWS, explicitKnown := observedExplicitWebSearchCalls(resp)
+	fallbackWS := 0
+	if resp == nil || resp.ResponsesStreamResponse == nil {
+		fallbackWS = WebSearchCalls(resp, nil)
+	}
 	ev := classifyStreamSearchEvent(resp)
 	completedItems := classifyCompletedResponseSearchEvents(resp)
 	if !hasUsage && !explicitKnown && fallbackWS <= 0 && ev.kind == streamItemUnset && len(completedItems) == 0 {
@@ -64,6 +67,65 @@ func (r *Reported) Observe(ctx *schemas.BifrostContext, resp *schemas.BifrostRes
 			m.cost = CalculateCost(ctx, resp, nil)
 		}
 	}
+	applyObservedWebSearch(m, explicitWS, explicitKnown, fallbackWS, ev, completedItems)
+	r.last.Store(m)
+}
+
+// ObserveWebSearch reconciles web search counters and output items from resp
+// (such as a terminal response.completed stream chunk) into Reported without
+// altering recorded token usage or cost.
+func (r *Reported) ObserveWebSearch(resp *schemas.BifrostResponse) {
+	if resp == nil {
+		return
+	}
+	explicitWS, explicitKnown := observedExplicitWebSearchCalls(resp)
+	fallbackWS := 0
+	if resp.ResponsesStreamResponse == nil {
+		fallbackWS = WebSearchCalls(resp, nil)
+	}
+	ev := classifyStreamSearchEvent(resp)
+	completedItems := classifyCompletedResponseSearchEvents(resp)
+	if !explicitKnown && fallbackWS <= 0 && ev.kind == streamItemUnset && len(completedItems) == 0 {
+		return
+	}
+	prev := r.last.Load()
+	m := &measurement{}
+	if prev != nil {
+		*m = *prev
+	}
+	applyObservedWebSearch(m, explicitWS, explicitKnown, fallbackWS, ev, completedItems)
+	r.last.Store(m)
+}
+
+func observedExplicitWebSearchCalls(resp *schemas.BifrostResponse) (int, bool) {
+	n, known := explicitResponseWebSearchCalls(resp)
+	if !known {
+		return 0, false
+	}
+	// OpenAI Responses streams can emit a provisional 0 counter on non-terminal
+	// lifecycle events (such as response.created) before any search executes.
+	// Accept explicit 0 only on terminal stream events or non-stream responses.
+	if n == 0 && resp != nil && resp.ResponsesStreamResponse != nil &&
+		!isTerminalResponsesStreamEvent(resp.ResponsesStreamResponse.Type) {
+		return 0, false
+	}
+	return n, true
+}
+
+func isTerminalResponsesStreamEvent(t schemas.ResponsesStreamResponseType) bool {
+	return t == schemas.ResponsesStreamResponseTypeCompleted ||
+		t == schemas.ResponsesStreamResponseTypeIncomplete ||
+		t == schemas.ResponsesStreamResponseTypeFailed
+}
+
+func applyObservedWebSearch(
+	m *measurement,
+	explicitWS int,
+	explicitKnown bool,
+	fallbackWS int,
+	ev streamSearchEvent,
+	completedItems []streamSearchEvent,
+) {
 	if explicitKnown {
 		if m.providerWebSearchKnown {
 			m.providerWebSearchCalls = max(m.providerWebSearchCalls, explicitWS)
@@ -79,7 +141,6 @@ func (r *Reported) Observe(ctx *schemas.BifrostContext, resp *schemas.BifrostRes
 	for _, itemEv := range completedItems {
 		recordStreamSearchEvent(m, itemEv)
 	}
-	r.last.Store(m)
 }
 
 func classifyCompletedResponseSearchEvents(resp *schemas.BifrostResponse) []streamSearchEvent {

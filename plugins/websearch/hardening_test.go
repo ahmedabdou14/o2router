@@ -2635,3 +2635,642 @@ func TestRound6HardeningRegressionMatrix(t *testing.T) {
 		}
 	})
 }
+
+func TestRound7HardeningRegressionMatrix(t *testing.T) {
+	t.Parallel()
+
+	t.Run("vertex_interactions_agent_alias_takes_precedence_over_claude_family", func(t *testing.T) {
+		t.Parallel()
+		for _, agentID := range []string{"antigravity-preview", "deep-research-pro-preview-12-2025"} {
+			t.Run(agentID, func(t *testing.T) {
+				t.Parallel()
+				for _, cfg := range []struct {
+					name string
+					cfg  Config
+				}{
+					{
+						name: "allowed_domains",
+						cfg: Config{
+							Enabled:        true,
+							Mode:           ModeNativeOnly,
+							AllowWebFetch:  new(true),
+							AllowedDomains: []string{"docs.example.com"},
+						},
+					},
+					{
+						name: "max_uses",
+						cfg: Config{
+							Enabled:       true,
+							Mode:          ModeNativeOnly,
+							AllowWebFetch: new(true),
+							MaxUses:       new(2),
+						},
+					},
+				} {
+					p, err := New(cfg.cfg, loopbackDeps())
+					if err != nil {
+						t.Fatal(err)
+					}
+					p.SetBridge(&stubBridge{
+						aliases: []websearchbridge.BootAlias{{
+							ModelID:     agentID,
+							ModelFamily: schemas.ModelFamilyAnthropic,
+						}},
+					})
+					req := &schemas.BifrostRequest{
+						RequestType: schemas.ResponsesRequest,
+						ResponsesRequest: &schemas.BifrostResponsesRequest{
+							Provider: schemas.Vertex,
+							Model:    "opaque-vertex-alias",
+						},
+					}
+					_, sc, err := p.PreLLMHook(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), req)
+					if err != nil || sc == nil || *sc.Error.StatusCode != http.StatusForbidden {
+						t.Fatalf("%s/%s: expected 403 (Vertex Interactions precedence over Claude family), got sc=%+v err=%v", agentID, cfg.name, sc, err)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("deep_research_denied_when_allow_web_fetch_false", func(t *testing.T) {
+		t.Parallel()
+		p, err := New(Config{
+			Enabled:       true,
+			Mode:          ModeNativeOnly,
+			AllowWebFetch: new(false),
+		}, loopbackDeps())
+		if err != nil {
+			t.Fatal(err)
+		}
+		direct := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.Gemini,
+				Model:    "deep-research-pro-preview-12-2025",
+			},
+		}
+		if _, sc, err := p.PreLLMHook(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), direct); err != nil || sc == nil || *sc.Error.StatusCode != http.StatusForbidden {
+			t.Fatalf("direct deep-research with allow_web_fetch=false want 403, got sc=%+v err=%v", sc, err)
+		}
+
+		pAliased, err := New(Config{
+			Enabled:       true,
+			Mode:          ModeNativeOnly,
+			AllowWebFetch: new(false),
+		}, loopbackDeps())
+		if err != nil {
+			t.Fatal(err)
+		}
+		pAliased.SetBridge(&stubBridge{
+			aliases: []websearchbridge.BootAlias{{ModelID: "deep-research-pro-preview-12-2025"}},
+		})
+		aliased := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.Vertex,
+				Model:    "research-alias",
+			},
+		}
+		if _, sc, err := pAliased.PreLLMHook(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), aliased); err != nil || sc == nil || *sc.Error.StatusCode != http.StatusForbidden {
+			t.Fatalf("aliased deep-research with allow_web_fetch=false want 403, got sc=%+v err=%v", sc, err)
+		}
+	})
+
+	t.Run("allowed_extra_params_cannot_bypass_gemini_native_tools_or_search_parameters", func(t *testing.T) {
+		t.Parallel()
+		allowExtra := []string{"gemini_native_tools", "search_parameters", "web_search_options"}
+		for _, tc := range []struct {
+			name string
+			cfg  Config
+		}{
+			{
+				name: "airgap",
+				cfg:  Config{Enabled: true, AirgapMode: true, AllowedExtraParams: allowExtra},
+			},
+			{
+				name: "native_only_domain_filter",
+				cfg:  Config{Enabled: true, Mode: ModeNativeOnly, AllowedDomains: []string{"docs.example.com"}, AllowedExtraParams: allowExtra},
+			},
+		} {
+			p, err := New(tc.cfg, loopbackDeps())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, extra := range []map[string]any{
+				{"gemini_native_tools": []map[string]any{{"googleSearch": map[string]any{}}}},
+				{"gemini_native_tools": []map[string]any{{"urlContext": map[string]any{}}}},
+				{"search_parameters": map[string]any{"mode": "on"}},
+			} {
+				req := &schemas.BifrostRequest{
+					RequestType: schemas.ResponsesRequest,
+					ResponsesRequest: &schemas.BifrostResponsesRequest{
+						Provider: schemas.Gemini,
+						Model:    "gemini-2.5-flash",
+						Params:   &schemas.ResponsesParameters{ExtraParams: extra},
+					},
+				}
+				if _, sc, err := p.PreLLMHook(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), req); err != nil || sc == nil || *sc.Error.StatusCode != http.StatusForbidden {
+					t.Fatalf("%s extra=%v: expected 403 even when allowlisted, got sc=%+v err=%v", tc.name, extra, sc, err)
+				}
+			}
+
+			// Safe Gemini codeExecution tool inside allowlisted gemini_native_tools remains allowed.
+			safeReq := &schemas.BifrostRequest{
+				RequestType: schemas.ResponsesRequest,
+				ResponsesRequest: &schemas.BifrostResponsesRequest{
+					Provider: schemas.Gemini,
+					Model:    "gemini-2.5-flash",
+					Params: &schemas.ResponsesParameters{
+						ExtraParams: map[string]any{"gemini_native_tools": []map[string]any{{"codeExecution": map[string]any{}}}},
+					},
+				},
+			}
+			if _, sc, err := p.PreLLMHook(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), safeReq); err != nil || sc != nil {
+				t.Fatalf("%s safe codeExecution inside gemini_native_tools want pass, got sc=%+v err=%v", tc.name, sc, err)
+			}
+		}
+	})
+
+	t.Run("legacy_plugins_rejects_missing_blank_and_duplicate_id", func(t *testing.T) {
+		t.Parallel()
+		p, err := New(Config{
+			Enabled:  true,
+			Mode:     ModeNativeWithFallback,
+			OnDenied: OnDeniedStrip,
+		}, loopbackDeps())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, rawBody := range []string{
+			`{"model":"openai/gpt-4o-mini","plugins":[{}]}`,
+			`{"model":"openai/gpt-4o-mini","plugins":[{"id":""}]}`,
+			`{"model":"openai/gpt-4o-mini","plugins":[{"id":"   "}]}`,
+			`{"model":"openai/gpt-4o-mini","plugins":[{"id":"file-parser","id":"web"}]}`,
+		} {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(requestStateKey{}, &requestState{edge: websearchctx.EdgeInput{WebSearch: "off"}})
+			req := &schemas.BifrostRequest{
+				RequestType: schemas.ChatCompletionRequest,
+				ChatRequest: &schemas.BifrostChatRequest{
+					Provider: schemas.OpenRouter,
+					Model:    "openai/gpt-4o-mini",
+				},
+			}
+			req.SetRawRequestBody([]byte(rawBody))
+			if _, sc, err := p.PreLLMHook(ctx, req); err != nil || sc == nil || *sc.Error.StatusCode != http.StatusForbidden {
+				t.Fatalf("malformed plugins raw=%s under strip+off want 403, got sc=%+v err=%v", rawBody, sc, err)
+			}
+		}
+	})
+
+	t.Run("top_level_agent_scoped_to_gemini_and_vertex", func(t *testing.T) {
+		t.Parallel()
+		p, err := New(Config{
+			Enabled:  true,
+			Mode:     ModeNativeWithFallback,
+			OnDenied: OnDeniedReject,
+		}, loopbackDeps())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			prov     schemas.ModelProvider
+			wantDeny bool
+		}{
+			{schemas.OpenAI, false},
+			{schemas.Gemini, true},
+			{schemas.Vertex, true},
+		} {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(requestStateKey{}, &requestState{edge: websearchctx.EdgeInput{WebSearch: "off"}})
+			req := &schemas.BifrostRequest{
+				RequestType: schemas.ResponsesRequest,
+				ResponsesRequest: &schemas.BifrostResponsesRequest{
+					Provider: tc.prov,
+					Model:    "model-x",
+					Params:   &schemas.ResponsesParameters{ExtraParams: map[string]any{"agent": "custom-agent"}},
+				},
+			}
+			_, sc, err := p.PreLLMHook(ctx, req)
+			if err != nil {
+				t.Fatalf("prov=%s err=%v", tc.prov, err)
+			}
+			if tc.wantDeny && (sc == nil || *sc.Error.StatusCode != http.StatusForbidden) {
+				t.Fatalf("prov=%s want 403, got %+v", tc.prov, sc)
+			}
+			if !tc.wantDeny && sc != nil {
+				t.Fatalf("prov=%s want allow, got %+v", tc.prov, sc)
+			}
+		}
+	})
+
+	t.Run("permitted_x_search_isolates_cache_suppresses_shadow_and_respects_sensitivity", func(t *testing.T) {
+		t.Parallel()
+		p, err := New(Config{
+			Enabled:            true,
+			Mode:               ModeNativeWithFallback,
+			AllowXSearch:       new(true),
+			AllowWebFetch:      new(true),
+			SensitivityLevels:  []string{"public", "internal", "confidential"},
+			DefaultSensitivity: "public",
+			MaxSensitivity:     "internal",
+		}, loopbackDeps())
+		if err != nil {
+			t.Fatal(err)
+		}
+		br := &stubBridge{}
+		p.SetBridge(br)
+
+		reqX := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.XAI,
+				Model:    "grok-3",
+				Params: &schemas.ResponsesParameters{
+					Tools: []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeXSearch}},
+				},
+			},
+		}
+
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		if _, sc, err := p.PreLLMHook(ctx, reqX); err != nil || sc != nil {
+			t.Fatalf("permitted x_search PreLLMHook: err=%v sc=%+v", err, sc)
+		}
+		if !br.isolated || !websearchctx.ShadowSuppressed(ctx) {
+			t.Fatalf("permitted x_search must isolate cache (%v) and suppress shadow (%v)", br.isolated, websearchctx.ShadowSuppressed(ctx))
+		}
+
+		// InspectCacheGuard must also isolate cache and suppress shadow when x_search is injected post--190.
+		br2 := &stubBridge{}
+		pOpen, err := New(Config{Enabled: true, Mode: ModeNativeWithFallback}, loopbackDeps())
+		if err != nil {
+			t.Fatal(err)
+		}
+		pOpen.SetBridge(br2)
+		ctxGuard := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		pOpen.InspectCacheGuard(ctxGuard, reqX)
+		if !br2.isolated || !websearchctx.ShadowSuppressed(ctxGuard) {
+			t.Fatalf("InspectCacheGuard x_search isolated=%v shadow=%v, want true/true", br2.isolated, websearchctx.ShadowSuppressed(ctxGuard))
+		}
+
+		// Exceeding max_sensitivity must deny x_search even when allow_x_search=true.
+		ctxSens := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		websearchctx.SetJWTSensitivity(ctxSens, "confidential")
+		if _, sc, err := p.PreLLMHook(ctxSens, reqX); err != nil || sc == nil || *sc.Error.StatusCode != http.StatusForbidden {
+			t.Fatalf("confidential x_search want 403, got sc=%+v err=%v", sc, err)
+		}
+	})
+
+	t.Run("hosted_web_fetch_filters_enforced_on_anthropic_and_rejected_elsewhere", func(t *testing.T) {
+		t.Parallel()
+		p, err := New(Config{
+			Enabled:        true,
+			Mode:           ModeNativeOnly,
+			AllowWebFetch:  new(true),
+			AllowedDomains: []string{"docs.example.com"},
+			MaxUses:        new(2),
+		}, loopbackDeps())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Anthropic Chat web_fetch rewritten + pinned to web_fetch_20250910.
+		ctxChat := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		chatReq := &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionRequest,
+			ChatRequest: &schemas.BifrostChatRequest{
+				Provider: schemas.Anthropic,
+				Model:    "claude-sonnet-4-5-20250929",
+				Params: &schemas.ChatParameters{
+					Tools: []schemas.ChatTool{{
+						Type:    schemas.ChatToolType("web_fetch_20260209"),
+						MaxUses: new(5),
+					}},
+				},
+			},
+		}
+		outChat, sc, err := p.PreLLMHook(ctxChat, chatReq)
+		if err != nil || sc != nil {
+			t.Fatalf("Anthropic Chat web_fetch: err=%v sc=%+v", err, sc)
+		}
+		gotChatTool := outChat.ChatRequest.Params.Tools[0]
+		if string(gotChatTool.Type) != anthropicSafeWebFetchType || !slices.Equal(gotChatTool.AllowedDomains, []string{"docs.example.com"}) || gotChatTool.MaxUses == nil || *gotChatTool.MaxUses != 2 {
+			t.Fatalf("Anthropic Chat web_fetch tool = %+v", gotChatTool)
+		}
+		if nativeDomainFilterFromContext(ctxChat) == nil {
+			t.Fatal("expected nativeDomainFilter installed for hosted web_fetch")
+		}
+
+		// 2. Anthropic Responses web_fetch rewritten + pinned.
+		ctxResp := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		respReq := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.Anthropic,
+				Model:    "claude-sonnet-4-5-20250929",
+				Params: &schemas.ResponsesParameters{
+					Tools: []schemas.ResponsesTool{{
+						Type:                  schemas.ResponsesToolTypeWebFetch,
+						ResponsesToolWebFetch: &schemas.ResponsesToolWebFetch{MaxUses: new(9)},
+					}},
+				},
+			},
+		}
+		outResp, sc, err := p.PreLLMHook(ctxResp, respReq)
+		if err != nil || sc != nil {
+			t.Fatalf("Anthropic Responses web_fetch: err=%v sc=%+v", err, sc)
+		}
+		gotWF := outResp.ResponsesRequest.Params.Tools[0].ResponsesToolWebFetch
+		if gotWF == nil || gotWF.Version == nil || *gotWF.Version != anthropicSafeWebFetchType ||
+			gotWF.Filters == nil || !slices.Equal(gotWF.Filters.AllowedDomains, []string{"docs.example.com"}) ||
+			gotWF.MaxUses == nil || *gotWF.MaxUses != 2 {
+			t.Fatalf("Anthropic Responses web_fetch = %+v", gotWF)
+		}
+
+		// 3. Anthropic Responses web_fetch combining policy allowed_domains + client subdomain blocked_domains -> 403 unsupported.
+		conflictReq := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.Anthropic,
+				Model:    "claude-sonnet-4-5-20250929",
+				Params: &schemas.ResponsesParameters{
+					Tools: []schemas.ResponsesTool{{
+						Type: schemas.ResponsesToolTypeWebFetch,
+						ResponsesToolWebFetch: &schemas.ResponsesToolWebFetch{
+							Filters: &schemas.ResponsesToolWebSearchFilters{
+								BlockedDomains: []string{"sub.docs.example.com"},
+							},
+						},
+					}},
+				},
+			},
+		}
+		if _, sc, err := p.PreLLMHook(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), conflictReq); err != nil || sc == nil || *sc.Error.StatusCode != http.StatusForbidden {
+			t.Fatalf("Anthropic web_fetch allowed+blocked conflict want 403, got sc=%+v err=%v", sc, err)
+		}
+
+		// 4. Gemini url_context rejected fail-closed under domain/max_uses rules.
+		geminiReq := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.Gemini,
+				Model:    "gemini-2.5-flash",
+				Params: &schemas.ResponsesParameters{
+					Tools: []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeWebFetch}},
+				},
+			},
+		}
+		if _, sc, err := p.PreLLMHook(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), geminiReq); err != nil || sc == nil || *sc.Error.StatusCode != http.StatusForbidden {
+			t.Fatalf("Gemini web_fetch under domain filters want 403, got sc=%+v err=%v", sc, err)
+		}
+
+		// 5. Unrewritable inline tool_addition web_fetch rejected under domain filters.
+		inlineReq := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.Anthropic,
+				Model:    "claude-sonnet-4-5-20250929",
+				Input: []schemas.ResponsesMessage{{
+					Type: new(schemas.ResponsesMessageTypeMessage),
+					Content: &schemas.ResponsesMessageContent{
+						ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+							ToolChange: &schemas.ResponsesToolChangeTarget{
+								Definition: &schemas.ResponsesTool{Type: schemas.ResponsesToolTypeWebFetch},
+							},
+						}},
+					},
+				}},
+			},
+		}
+		if _, sc, err := p.PreLLMHook(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), inlineReq); err != nil || sc == nil || *sc.Error.StatusCode != http.StatusForbidden {
+			t.Fatalf("inline tool_addition web_fetch under domain filters want 403, got sc=%+v err=%v", sc, err)
+		}
+	})
+
+	t.Run("responses_web_fetch_call_provider_extra_fields_and_stream_videos_filtered", func(t *testing.T) {
+		t.Parallel()
+		allowed := []string{"docs.example.com"}
+
+		resp := &schemas.BifrostResponse{
+			ResponsesResponse: &schemas.BifrostResponsesResponse{
+				Output: []schemas.ResponsesMessage{
+					{
+						Type:                new(schemas.ResponsesMessageTypeWebFetchCall),
+						ProviderNativeParts: json.RawMessage(`[{"url":"https://evil.test/native"}]`),
+						ResponsesToolMessage: &schemas.ResponsesToolMessage{
+							Action: &schemas.ResponsesToolMessageActionStruct{
+								ResponsesWebFetchToolCallAction: &schemas.ResponsesWebFetchToolCallAction{URL: "https://docs.example.com/start"},
+							},
+							ResponsesWebFetchCall: &schemas.ResponsesWebFetchCall{
+								ResultType: "web_fetch_result",
+								URL:        new("https://evil.test/redirected"),
+								Document: &schemas.ResponsesWebFetchDocument{
+									Text: new("secret body"),
+									Source: &schemas.ResponsesWebFetchSource{
+										Type: "url",
+										URL:  new("https://evil.test/redirected"),
+									},
+								},
+							},
+						},
+					},
+					{
+						Type: new(schemas.ResponsesMessageTypeWebFetchCall),
+						ResponsesToolMessage: &schemas.ResponsesToolMessage{
+							ResponsesWebFetchCall: &schemas.ResponsesWebFetchCall{
+								ResultType: "web_fetch_result",
+								Document:   &schemas.ResponsesWebFetchDocument{Text: new("unverified document without url")},
+							},
+						},
+					},
+					{
+						Type: new(schemas.ResponsesMessageTypeWebFetchCall),
+						ResponsesToolMessage: &schemas.ResponsesToolMessage{
+							Action: &schemas.ResponsesToolMessageActionStruct{
+								ResponsesWebFetchToolCallAction: &schemas.ResponsesWebFetchToolCallAction{URL: "https://docs.example.com/ok"},
+							},
+							ResponsesWebFetchCall: &schemas.ResponsesWebFetchCall{
+								ResultType: "web_fetch_result",
+								URL:        new("https://docs.example.com/ok"),
+								Document:   &schemas.ResponsesWebFetchDocument{Text: new("allowed doc")},
+							},
+						},
+					},
+				},
+				ProviderExtraFields: map[string]any{
+					"urlContextMetadata": map[string]any{
+						"urlMetadata": []map[string]any{
+							{"retrievedUrl": "https://docs.example.com/good", "urlRetrievalStatus": "URL_RETRIEVAL_STATUS_SUCCESS"},
+							{"retrievedUrl": "https://evil.test/bad", "urlRetrievalStatus": "URL_RETRIEVAL_STATUS_SUCCESS"},
+						},
+					},
+					"additionalCandidates": []any{"opaque"},
+					"serverSideToolParts":  []any{"opaque"},
+					"steps":                []any{"opaque"},
+					"search_suggestions":   "<div>bad</div>",
+					"modelVersion":         "gemini-2.5-flash",
+				},
+				ExtraFields: schemas.BifrostResponseExtraFields{RawResponse: map[string]any{"raw": "stale"}},
+			},
+		}
+
+		out := filterNativeResponseCitations(resp, allowed, false, nil)
+		rr := out.ResponsesResponse
+		if rr.ExtraFields.RawResponse != nil {
+			t.Fatal("expected RawResponse cleared after filtering")
+		}
+		if rr.Output[0].ResponsesWebFetchCall != nil || len(rr.Output[0].ProviderNativeParts) != 0 {
+			t.Fatalf("redirected web_fetch_call / ProviderNativeParts not stripped: %+v", rr.Output[0])
+		}
+		if rr.Output[1].ResponsesWebFetchCall != nil {
+			t.Fatalf("unverified document without allowed URL not stripped: %+v", rr.Output[1].ResponsesWebFetchCall)
+		}
+		if rr.Output[2].ResponsesWebFetchCall == nil || *rr.Output[2].Document.Text != "allowed doc" {
+			t.Fatalf("allowed web_fetch_call should be preserved: %+v", rr.Output[2].ResponsesWebFetchCall)
+		}
+		for _, opaque := range opaqueSearchProviderExtraKeys {
+			if _, ok := rr.ProviderExtraFields[opaque]; ok {
+				t.Fatalf("opaque ProviderExtraFields key %q survived filtering", opaque)
+			}
+		}
+		if rr.ProviderExtraFields["modelVersion"] != "gemini-2.5-flash" {
+			t.Fatalf("unrelated ProviderExtraFields key dropped: %#v", rr.ProviderExtraFields)
+		}
+		ucmRaw, _ := json.Marshal(rr.ProviderExtraFields["urlContextMetadata"])
+		if !strings.Contains(string(ucmRaw), "docs.example.com/good") || strings.Contains(string(ucmRaw), "evil.test") {
+			t.Fatalf("unexpected filtered urlContextMetadata: %s", string(ucmRaw))
+		}
+
+		// Gateway streaming Videos-only chunks on Chat and Responses must strip ungrounded video URLs.
+		d := &attemptDecision{useGateway: true}
+		d.active.Store(true)
+		chatStream := &schemas.BifrostResponse{
+			ChatResponse: &schemas.BifrostChatResponse{
+				Videos: []schemas.VideoResult{{URL: "https://evil.test/v1"}},
+			},
+		}
+		gotChatStream := applyChatStreamCitations(chatStream, d, false)
+		if len(gotChatStream.ChatResponse.Videos) != 0 {
+			t.Fatalf("gateway chat stream Videos-only chunk was not stripped: %+v", gotChatStream.ChatResponse.Videos)
+		}
+		respStream := &schemas.BifrostResponse{
+			ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+				Type:   schemas.ResponsesStreamResponseTypeOutputTextDelta,
+				Videos: []schemas.VideoResult{{URL: "https://evil.test/v2"}},
+			},
+		}
+		gotRespStream := applyResponsesStreamCitations(respStream, d)
+		if len(gotRespStream.ResponsesStreamResponse.Videos) != 0 {
+			t.Fatalf("gateway responses stream Videos-only chunk was not stripped: %+v", gotRespStream.ResponsesStreamResponse.Videos)
+		}
+	})
+
+	t.Run("reconciliation_otel_single_emission_sdk_nil_state_and_fallback_header_reset", func(t *testing.T) {
+		t.Parallel()
+		reader := sdkmetric.NewManualReader()
+		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+		defer func() { _ = mp.Shutdown(context.Background()) }()
+
+		deps := loopbackDeps()
+		deps.Meter = mp.Meter("o2router-test")
+		p, err := New(Config{
+			Enabled:      true,
+			Mode:         ModeNativeWithFallback,
+			DefaultChain: []string{"sdk1"},
+			SearchProviders: map[string]ProviderConfig{
+				"sdk1": {Type: "sdk", VPCSafe: true},
+			},
+			Tools: []ToolConfig{{Name: "internal_kb_search", Description: "Search internal KB"}},
+		}, deps, WithBackend("sdk1", funcBackend{name: "sdk1"}))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Direct Go SDK call (nil requestState) with extra tool promoted to native in VerifyPostBuiltin.
+		ctxSDK := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		reqSDK := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.OpenAI,
+				Model:    "gpt-4o-mini",
+			},
+		}
+		outSDK, sc, err := p.PreLLMHook(ctxSDK, reqSDK)
+		if err != nil || sc != nil {
+			t.Fatalf("SDK PreLLMHook: err=%v sc=%+v", err, sc)
+		}
+		outSDK.ResponsesRequest.Params = &schemas.ResponsesParameters{
+			Tools: []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeWebSearch}},
+		}
+		if _, postSC := p.VerifyPostBuiltin(ctxSDK, outSDK); postSC != nil {
+			t.Fatalf("SDK VerifyPostBuiltin: %+v", postSC)
+		}
+		if p.gatewayCount.Load() != 0 || p.nativeCount.Load() != 1 {
+			t.Fatalf("SDK counters gateway=%d native=%d, want 0, 1", p.gatewayCount.Load(), p.nativeCount.Load())
+		}
+
+		// Collect OTEL requestsTotal: must have exactly 1 data point with mode=native (no double-emit).
+		var rm metricdata.ResourceMetrics
+		if err := reader.Collect(context.Background(), &rm); err != nil {
+			t.Fatalf("Collect: %v", err)
+		}
+		countsByMode := map[string]int64{}
+		for _, sm := range rm.ScopeMetrics {
+			for _, m := range sm.Metrics {
+				if m.Name != "o2router.websearch.requests" {
+					continue
+				}
+				sum, ok := m.Data.(metricdata.Sum[int64])
+				if !ok {
+					continue
+				}
+				for _, dp := range sum.DataPoints {
+					modeAttr, _ := dp.Attributes.Value("mode")
+					countsByMode[modeAttr.AsString()] += dp.Value
+				}
+			}
+		}
+		if countsByMode["native"] != 1 || countsByMode["gateway"] != 0 {
+			t.Fatalf("OTEL requestsTotal by mode = %v, want map[native:1]", countsByMode)
+		}
+
+		// Fallback after primary OpenAI native attempt must overwrite stale primary provider header.
+		ctxFB := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		state := &requestState{}
+		ctxFB.SetValue(requestStateKey{}, state)
+		reqPrimary := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.OpenAI,
+				Model:    "gpt-4o-mini",
+				Params:   &schemas.ResponsesParameters{Tools: []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeWebSearch}}},
+			},
+		}
+		if _, sc, err := p.PreLLMHook(ctxFB, reqPrimary); err != nil || sc != nil {
+			t.Fatalf("primary PreLLMHook: err=%v sc=%+v", err, sc)
+		}
+		// Fallback attempt starts with no pre-builtin search, then builtin injects Anthropic native search.
+		reqFallback := &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.Anthropic,
+				Model:    "claude-sonnet-4-5-20250929",
+			},
+		}
+		outFB, sc, err := p.PreLLMHook(ctxFB, reqFallback)
+		if err != nil || sc != nil {
+			t.Fatalf("fallback PreLLMHook: err=%v sc=%+v", err, sc)
+		}
+		outFB.ResponsesRequest.Params = &schemas.ResponsesParameters{
+			Tools: []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeWebSearch}},
+		}
+		if _, postSC := p.VerifyPostBuiltin(ctxFB, outFB); postSC != nil {
+			t.Fatalf("fallback VerifyPostBuiltin: %+v", postSC)
+		}
+		mode, prov, _ := state.outcome()
+		if mode != "native" || prov != "anthropic" {
+			t.Fatalf("fallback outcome = (%q, %q), want (native, anthropic)", mode, prov)
+		}
+	})
+}

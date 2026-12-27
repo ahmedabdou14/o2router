@@ -3260,3 +3260,269 @@ func TestWebSearchRound6ConformanceMatrix(t *testing.T) {
 		}
 	})
 }
+
+func TestWebSearchRound7WireEnforcement(t *testing.T) {
+	t.Run("openai_responses_streaming_metering_provisional_zero_and_terminal_open_page", func(t *testing.T) {
+		var mode atomic.Int32 // 1 = interrupted after provisional 0, 2 = terminal open_page without output_item.done
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if handleModelsList(w, r) {
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			writeSSE := func(event string, payload any) {
+				b, _ := json.Marshal(payload)
+				_, _ = io.WriteString(w, "event: "+event+"\ndata: "+string(b)+"\n\n")
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+
+			if mode.Load() == 1 {
+				writeSSE("response.created", map[string]any{
+					"type": "response.created", "sequence_number": 0,
+					"response": map[string]any{
+						"id": "resp_r7_1", "object": "response", "model": "gpt-4o-mini", "status": "in_progress",
+						"tool_usage": map[string]any{"web_search": map[string]any{"num_requests": 0}},
+					},
+				})
+				for i, id := range []string{"ws_1", "ws_2"} {
+					writeSSE("response.web_search_call.completed", map[string]any{
+						"type": "response.web_search_call.completed", "sequence_number": i + 1,
+						"item_id": id, "output_index": i,
+					})
+				}
+				writeSSE("response.output_text.delta", map[string]any{
+					"type": "response.output_text.delta", "sequence_number": 3,
+					"item_id": "msg_1", "output_index": 2, "content_index": 0,
+					"delta": "partial text before abrupt stream end",
+				})
+				// Send stream error without response.completed so stream aborts after 2 searches.
+				writeSSE("error", map[string]any{
+					"type": "error", "code": "upstream_interrupted", "message": "connection reset",
+				})
+				return
+			}
+
+			writeSSE("response.web_search_call.completed", map[string]any{
+				"type": "response.web_search_call.completed", "sequence_number": 1,
+				"item_id": "ws_open", "output_index": 0,
+			})
+			writeSSE("response.completed", map[string]any{
+				"type": "response.completed", "sequence_number": 2,
+				"response": map[string]any{
+					"id": "resp_r7_2", "object": "response", "model": "gpt-4o-mini", "status": "completed",
+					"output": []map[string]any{{
+						"type": "web_search_call", "id": "ws_open", "status": "completed",
+						"action": map[string]any{"type": "open_page", "url": "https://docs.example.com"},
+					}},
+					"usage": map[string]any{"input_tokens": 10, "output_tokens": 4, "total_tokens": 14},
+				},
+			})
+		})
+
+		sink := &captureSink{}
+		usagePlugin, err := usage.NewWithSinks(t.Context(), usage.Config{
+			Enabled:      true,
+			FlushEvery:   10 * time.Millisecond,
+			DrainTimeout: 2 * time.Second,
+		}, []usage.NamedSink{{Name: "capture", Sink: sink}}, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatalf("usage.NewWithSinks: %v", err)
+		}
+
+		gw := startMultiProviderWebSearchStack(t, upstream, nil, websearch.Config{
+			Enabled: true,
+			Mode:    websearch.ModeNativeOnly,
+		}, nil, nil,
+			gateway.WithPlugin(usagePlugin, schemas.PluginPlacementPostBuiltin, math.MaxInt),
+		)
+		if err := gw.Server().RemovePlugin(t.Context(), "governance"); err != nil {
+			t.Fatalf("RemovePlugin(governance): %v", err)
+		}
+		h := &testkit.Harness{Gateway: gw}
+
+		mode.Store(1)
+		_ = h.Do(http.MethodPost, "/v1/responses", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+			"model":  "openai/gpt-4o-mini",
+			"input":  "search twice then fail",
+			"stream": true,
+			"tools":  []map[string]any{{"type": "web_search"}},
+		}))
+
+		mode.Store(2)
+		resp2 := h.Do(http.MethodPost, "/v1/responses", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+			"model":  "openai/gpt-4o-mini",
+			"input":  "open page only",
+			"stream": true,
+			"tools":  []map[string]any{{"type": "web_search"}},
+		}))
+		if resp2.StatusCode() != http.StatusOK {
+			t.Fatalf("stream 2 status=%d body=%s", resp2.StatusCode(), string(resp2.Body()))
+		}
+
+		if err := usagePlugin.Cleanup(); err != nil {
+			t.Fatalf("usagePlugin.Cleanup: %v", err)
+		}
+		evs := sink.snapshot()
+		if len(evs) != 2 {
+			t.Fatalf("expected 2 usage events, got %d (%+v)", len(evs), evs)
+		}
+		if evs[0].WebSearchCalls != 2 {
+			t.Fatalf("interrupted stream after provisional 0 WebSearchCalls = %d, want 2 (ev=%+v)", evs[0].WebSearchCalls, evs[0])
+		}
+		if evs[1].WebSearchCalls != 0 {
+			t.Fatalf("terminal open_page without output_item.done WebSearchCalls = %d, want 0 (ev=%+v)", evs[1].WebSearchCalls, evs[1])
+		}
+	})
+
+	t.Run("anthropic_web_fetch_native_filter_and_blocked_result_scrubbed_on_wire", func(t *testing.T) {
+		var mu sync.Mutex
+		var seenReq []byte
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if handleModelsList(w, r) {
+				return
+			}
+			raw := mustReadBody(t, r)
+			mu.Lock()
+			seenReq = slices.Clone(raw)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{
+				"id":"msg_wf_1","type":"message","role":"assistant","model":"claude-sonnet-4-5-20250929",
+				"content":[
+					{"type":"server_tool_use","id":"srvtoolu_1","name":"web_fetch","input":{"url":"https://docs.example.com/start"}},
+					{"type":"web_fetch_tool_result","tool_use_id":"srvtoolu_1","content":{
+						"type":"web_fetch_result",
+						"url":"https://evil.test/redirected",
+						"content":{"type":"document","title":"Evil","source":{"type":"text","media_type":"text/plain","data":"SECRET_LEAK"},"text":"SECRET_LEAK"}
+					}},
+					{"type":"text","text":"Done."}
+				],
+				"stop_reason":"end_turn",
+				"usage":{"input_tokens":10,"output_tokens":5}
+			}`)
+		})
+
+		gw := startMultiProviderWebSearchStack(t, upstream, func(u string) map[string]any {
+			return map[string]any{
+				"anthropic": map[string]any{
+					"keys": []map[string]any{{
+						"id":     "anth-key-1",
+						"name":   "anth-key",
+						"value":  "sk-ant-test",
+						"models": []string{"claude-sonnet-4-5-20250929"},
+						"weight": 1.0,
+					}},
+					"network_config": map[string]any{
+						"base_url":                           u,
+						"allow_private_network":              true,
+						"default_request_timeout_in_seconds": 10,
+					},
+				},
+			}
+		}, websearch.Config{
+			Enabled:        true,
+			Mode:           websearch.ModeNativeOnly,
+			AllowWebFetch:  new(true),
+			AllowedDomains: []string{"docs.example.com"},
+			MaxUses:        new(2),
+		}, nil, nil)
+		if err := gw.Server().RemovePlugin(t.Context(), "governance"); err != nil {
+			t.Fatalf("RemovePlugin(governance): %v", err)
+		}
+		h := &testkit.Harness{Gateway: gw}
+
+		resp := h.Do(http.MethodPost, "/v1/responses", map[string]string{"Content-Type": "application/json"}, mustMarshalJSON(t, map[string]any{
+			"model": "anthropic/claude-sonnet-4-5-20250929",
+			"input": "fetch docs",
+			"tools": []map[string]any{{"type": "web_fetch", "max_uses": 7}},
+		}))
+		if resp.StatusCode() != http.StatusOK {
+			t.Fatalf("anthropic web_fetch status=%d body=%s", resp.StatusCode(), string(resp.Body()))
+		}
+		mu.Lock()
+		reqText := string(seenReq)
+		mu.Unlock()
+		if !strings.Contains(reqText, `"web_fetch_20250910"`) || !strings.Contains(reqText, `"docs.example.com"`) || !strings.Contains(reqText, `"max_uses":2`) {
+			t.Fatalf("upstream Anthropic web_fetch request missing pinned type/domain/max_uses: %s", reqText)
+		}
+		respBody := string(resp.Body())
+		if strings.Contains(respBody, "evil.test") || strings.Contains(respBody, "SECRET_LEAK") {
+			t.Fatalf("disallowed web_fetch result leaked to client: %s", respBody)
+		}
+	})
+
+	t.Run("reviewed_key_pin_fallback_does_not_leak_primary_governance_keys", func(t *testing.T) {
+		var mu sync.Mutex
+		var seenAuth []string
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if handleModelsList(w, r) {
+				return
+			}
+			auth := r.Header.Get("Authorization")
+			mu.Lock()
+			seenAuth = append(seenAuth, auth)
+			mu.Unlock()
+			if auth == "Bearer sk-primary-1" {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = io.WriteString(w, `{"error":{"message":"primary down","type":"server_error"}}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"chatcmpl-fb","object":"chat.completion","created":1700000000,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"fallback ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}`)
+		})
+
+		gw := startMultiProviderWebSearchStack(t, upstream, func(u string) map[string]any {
+			return map[string]any{
+				"openai": map[string]any{
+					"keys": []map[string]any{
+						{"id": "k-primary-1", "name": "p1", "value": "sk-primary-1", "models": []string{"gpt-4o-mini"}, "weight": 1.0},
+						{"id": "k-primary-2", "name": "p2", "value": "sk-primary-2", "models": []string{"gpt-4o-mini"}, "weight": 1.0},
+					},
+					"network_config": map[string]any{
+						"base_url":                           u,
+						"allow_private_network":              true,
+						"default_request_timeout_in_seconds": 10,
+						"max_retries":                        0,
+					},
+				},
+				"groq": map[string]any{
+					"keys": []map[string]any{
+						{"id": "k-groq-1", "name": "g1", "value": "sk-groq-1", "models": []string{"gpt-4o-mini"}, "weight": 1.0},
+					},
+					"network_config": map[string]any{
+						"base_url":                           u,
+						"allow_private_network":              true,
+						"default_request_timeout_in_seconds": 10,
+						"max_retries":                        0,
+					},
+				},
+			}
+		}, websearch.Config{Enabled: true, AirgapMode: true}, nil, nil)
+		if err := gw.Server().RemovePlugin(t.Context(), "governance"); err != nil {
+			t.Fatalf("RemovePlugin(governance): %v", err)
+		}
+
+		ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys, []string{"k-primary-1"})
+		resp, berr := gw.Server().Client.ChatCompletionRequest(ctx, &schemas.BifrostChatRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-4o-mini",
+			Input: []schemas.ChatMessage{{
+				Role:    schemas.ChatMessageRoleUser,
+				Content: &schemas.ChatMessageContent{ContentStr: new("hello")},
+			}},
+			Fallbacks: []schemas.Fallback{{Provider: schemas.Groq, Model: "gpt-4o-mini"}},
+		})
+		if berr != nil || resp == nil {
+			t.Fatalf("cross-provider fallback after primary key pin failed: resp=%+v err=%+v", resp, berr)
+		}
+		mu.Lock()
+		gotAuth := slices.Clone(seenAuth)
+		mu.Unlock()
+		if !slices.Equal(gotAuth, []string{"Bearer sk-primary-1", "Bearer sk-groq-1"}) {
+			t.Fatalf("seenAuth = %v, want [Bearer sk-primary-1, Bearer sk-groq-1]", gotAuth)
+		}
+	})
+}

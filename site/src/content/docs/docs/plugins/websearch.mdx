@@ -40,17 +40,17 @@ When provider-native search runs under domain rules, O2 Router enforces native f
 
 - **OpenAI and Azure Responses** (`web_search`): `allowed_domains` and `external_web_access: false`. OpenAI Chat Completions falls back to gateway search under domain rules.
 - **xAI Responses** (`web_search`): `allowed_domains` (up to 5 domains).
-- **Anthropic** (including Claude models on Azure and Vertex): either `allowed_domains` or `blocked_domains` (not both simultaneously) and `max_uses`.
-- **Gemini and Vertex** (non-Claude models, excluding Interactions agents such as `deep-research-*` and `antigravity-*`): `blocked_domains`.
+- **Anthropic** (including Claude models on Azure and Vertex): either `allowed_domains` or `blocked_domains` (not both simultaneously) and `max_uses` on `web_search` and permitted `web_fetch` tools (pinning `web_search_20250305` and `web_fetch_20250910` unless `allow_code_execution_search: true`).
+- **Gemini and Vertex** (non-Claude models, excluding Interactions agents such as `deep-research-*` and `antigravity-*`, which follow Interactions routing and require `allow_web_fetch`): `blocked_domains`.
 - **Perplexity** (Chat and Sonar Responses): `search_domain_filter` allowlist or blocklist (up to 20 domains, preserved across Bifrost retries and tool continuations).
 
-If a provider cannot enforce the effective domain policy natively, `native_with_fallback` automatically routes search through the gateway backend chain and `native_only` returns `403`. Post-response filtering also strips disallowed URLs from native citations and search sources.
+If a provider cannot enforce the effective domain policy natively, `native_with_fallback` automatically routes search through the gateway backend chain and `native_only` returns `403`. When `allow_web_fetch: true` is paired with domain or `max_uses` rules, providers that cannot enforce `web_fetch` filters natively (such as Gemini `url_context`) are rejected fail-closed. Post-response filtering also strips disallowed URLs from native citations, search sources, `web_fetch` results, and Gemini URL context metadata.
 
 Gateway search responses include grounded `url_citation` annotations with UTF-8 byte offsets (`start_index`, `end_index`) matching only URLs returned by the sanitized search catalog:
 
 - **Chat Completions** (`/v1/chat/completions`): attaches `url_citation` annotations on `choices[].message.annotations` (unary) and on the finishing `choices[].delta.annotations` chunk (streaming).
 - **Responses** (`/v1/responses`): attaches `url_citation` annotations to `output_text` blocks and adds `web_search_call` items (prepended on unary responses, and appended on streaming `response.completed` events so previously streamed `output_index` values stay intact). Pass `include: ["web_search_call.action.sources"]` to include the full list of fetched URLs on `web_search_call.action.sources`.
-- **Anthropic and Gemini wires** (`/anthropic/v1/messages`, Gemini `generateContent`): populates `web_search_call` sources and cited text spans so Bifrost translates them into Anthropic `server_tool_use` / `web_search_tool_result` / `citations` blocks and Gemini `groundingMetadata`.
+- **Anthropic and Gemini wires** (`/anthropic/v1/messages`, Gemini `generateContent`): on unary responses, populates `web_search_call` sources and cited text spans so Bifrost translates them into Anthropic `server_tool_use` / `web_search_tool_result` / `citations` blocks and Gemini `groundingMetadata`. On streaming Anthropic and Gemini responses, Bifrost's streaming converters do not synthesize separate server-tool SSE frames from `response.completed`.
 
 When `plugins.pii` runs alongside web search, `encrypted_index` fields are preserved and `url_citation` byte offsets are remapped across unary and streaming output redaction and input restoration; citations overlapping a redacted PII span are dropped.
 

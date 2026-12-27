@@ -1589,6 +1589,9 @@ func (p *Plugin) finalizePlanLocked(
 	plan.willEmitOlderPending = hasOlder
 	plan.outcome = outcome
 	plan.snap = snap
+	if snap.Resp != nil && bifrost.IsStreamRequestType(rec.requestType) {
+		rec.reported.ObserveWebSearch(snap.Resp)
+	}
 	plan.reportedUsage, plan.reportedCost = rec.reported.Last()
 	plan.reportedWebSearch, plan.reportedWebSearchKnown = rec.reported.LastWebSearchCallsWithExplicit()
 	if !willEmit {
@@ -1677,13 +1680,16 @@ func resolveFailedAttemptBillingLocked(
 }
 
 func consumeHeldFailedAttemptLocked(rec *usageRecord, attemptSeq uint64, lc *settle.Lifecycle) (*schemas.BifrostResponse, *schemas.BifrostLLMUsage, int64, int, bool) {
-	repWS, repWSExplicit := rec.reported.LastWebSearchCallsWithExplicit()
 	if snap, isResp, ok := rec.pending.Match(attemptSeq); ok {
 		var resp *schemas.BifrostResponse
 		if isResp {
 			resp = snap.Resp
 			rec.observeFinalImageLocked(attemptSeq, resp)
+			if resp != nil && bifrost.IsStreamRequestType(rec.requestType) {
+				rec.reported.ObserveWebSearch(resp)
+			}
 		}
+		repWS, repWSExplicit := rec.reported.LastWebSearchCallsWithExplicit()
 		u := usageOf(resp, snap.Err)
 		rec.pending.Clear()
 		rec.foldedAttemptSeq = attemptSeq
@@ -1693,6 +1699,10 @@ func consumeHeldFailedAttemptLocked(rec *usageRecord, attemptSeq uint64, lc *set
 	if lc != nil {
 		if captured := lc.LatestCapturedAccounting(); captured != nil && captured.AttemptSeq == attemptSeq && captured.Snap.HasBilledUsage() {
 			resp := captured.Snap.Resp
+			if resp != nil && bifrost.IsStreamRequestType(rec.requestType) {
+				rec.reported.ObserveWebSearch(resp)
+			}
+			repWS, repWSExplicit := rec.reported.LastWebSearchCallsWithExplicit()
 			u := usageOf(resp, captured.Snap.Err)
 			rec.pending.Clear()
 			rec.foldedAttemptSeq = attemptSeq

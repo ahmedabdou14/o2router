@@ -1176,3 +1176,88 @@ func TestBootAliasesHonorGovernanceAndExplicitKeyFilters(t *testing.T) {
 		t.Fatalf("explicit key name claude-key BootAliases = %+v, want only opaque-claude", gotName)
 	}
 }
+
+func TestPinAndRestoreReviewedBootAliasesRound7(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[]}`))
+	}))
+	t.Cleanup(upstream.Close)
+
+	dir := newTestSQLiteAppDir(t, upstream.URL, map[string]any{
+		"gpt-4o-mini": map[string]any{"model_id": "gpt-4o-mini"},
+	})
+	host := newFakeWebSearchHost("o2_web_search")
+	gw, err := New(
+		WithAppDir(dir),
+		WithLogger(slog.New(slog.DiscardHandler)),
+		WithPlugin(host, schemas.PluginPlacementPreBuiltin, -190),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = gw.Close() })
+	if err := gw.Bootstrap(t.Context()); err != nil {
+		t.Fatalf("Bootstrap: %v", err)
+	}
+	br := gw.webSearch.bridge
+
+	t.Run("direct_key_skips_boot_aliases_and_key_pin", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{Value: *schemas.NewSecretVar("sk-direct")})
+		if got := br.BootAliases(ctx, schemas.OpenAI, "gpt-4o-mini"); got != nil {
+			t.Fatalf("direct-key BootAliases = %+v, want nil", got)
+		}
+		if got := br.PinReviewedBootAliases(ctx, schemas.OpenAI, "gpt-4o-mini"); got != nil {
+			t.Fatalf("direct-key PinReviewedBootAliases = %+v, want nil", got)
+		}
+		if v := ctx.Value(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys); v != nil {
+			t.Fatalf("direct-key request must not pin GovernanceIncludeOnlyKeys, got %#v", v)
+		}
+	})
+
+	t.Run("restore_respects_fallback_clear_and_replacement_while_restoring_intact_pins", func(t *testing.T) {
+		// 1. After clearCtxForFallback deletes GovernanceIncludeOnlyKeys, RestoreReviewedBootKeys
+		// must NOT resurrect the stale primary governance key list.
+		clearedCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		clearedCtx.SetValue(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys, []string{"key-1", "key-other"})
+		_ = br.PinReviewedBootAliases(clearedCtx, schemas.OpenAI, "gpt-4o-mini")
+		clearedCtx.ClearValue(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys)
+		br.RestoreReviewedBootKeys(clearedCtx)
+		if v := clearedCtx.Value(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys); v != nil {
+			t.Fatalf("cleared fallback ctx resurrected stale keys: %#v", v)
+		}
+
+		// 2. After fallback replaces GovernanceIncludeOnlyKeys with fallback keys, restore must keep them.
+		replacedCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		replacedCtx.SetValue(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys, []string{"key-1", "key-other"})
+		_ = br.PinReviewedBootAliases(replacedCtx, schemas.OpenAI, "gpt-4o-mini")
+		replacedCtx.SetValue(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys, []string{"k-fallback"})
+		br.RestoreReviewedBootKeys(replacedCtx)
+		if got, _ := replacedCtx.Value(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys).([]string); !slices.Equal(got, []string{"k-fallback"}) {
+			t.Fatalf("replaced fallback keys overwritten: got %v, want [k-fallback]", got)
+		}
+
+		// 3. When pin is still intact (both non-empty and empty), restore recovers prior value cleanly.
+		intactCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		intactCtx.SetValue(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys, []string{"key-1", "key-other"})
+		_ = br.PinReviewedBootAliases(intactCtx, schemas.OpenAI, "gpt-4o-mini")
+		if got, _ := intactCtx.Value(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys).([]string); !slices.Equal(got, []string{"key-1"}) {
+			t.Fatalf("pinned keys = %v, want [key-1]", got)
+		}
+		br.RestoreReviewedBootKeys(intactCtx)
+		if got, _ := intactCtx.Value(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys).([]string); !slices.Equal(got, []string{"key-1", "key-other"}) {
+			t.Fatalf("intact pin did not restore previous keys: got %v", got)
+		}
+
+		emptyPinCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		_ = br.PinReviewedBootAliases(emptyPinCtx, schemas.OpenAI, "unmatched-model")
+		if got, ok := emptyPinCtx.Value(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys).([]string); !ok || len(got) != 0 {
+			t.Fatalf("empty pin = (%v, %v), want ([], true)", got, ok)
+		}
+		br.RestoreReviewedBootKeys(emptyPinCtx)
+		if v := emptyPinCtx.Value(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys); v != nil {
+			t.Fatalf("empty intact pin did not clear on restore: got %#v", v)
+		}
+	})
+}

@@ -127,12 +127,16 @@ type surfaceReport struct {
 	hasNova2History            bool
 	hasClientWebSearchFunc     bool
 	hasHostedWebSearchTool     bool
+	hasHostedWebFetch          bool
+	hasUnrewritableWebFetch    bool
+	hasHostedXSearch           bool
 	hasPreviewWebSearchTool    bool
 	hasCodeInterpreterOrShell  bool
 	hasContainerIDReplay       bool
 	hasAnthropicCodeExecSearch bool
 	hasUnrewritableRawSearch   bool
 	hasLegacyWebPlugins        bool
+	hasLegacySearchParams      bool
 	forcedSearch               bool
 	forcedChoice               bool
 	forcedSpecificFunc         bool
@@ -142,6 +146,10 @@ type surfaceReport struct {
 	denyStatus int
 	denyCode   string
 	denyMsg    string
+}
+
+func (r surfaceReport) hasHostedFetchOrX() bool {
+	return r.hasHostedWebFetch || r.hasHostedXSearch
 }
 
 func (r *surfaceReport) setDeny(status int, code, msg string) {
@@ -247,10 +255,6 @@ func modelBaseName(model string) string {
 		lower = lower[:idx]
 	}
 	return lower
-}
-
-func isAntigravityAgentModel(model string) bool {
-	return strings.HasPrefix(modelBaseName(model), "antigravity-")
 }
 
 func isGeminiInteractionsAgentModel(model string) bool {
@@ -368,9 +372,9 @@ func aliasTargetsImplicitModel(alias websearchbridge.BootAlias, extra []string) 
 		(alias.ModelName != "" && isImplicitSearchModel(alias.ModelName, extra))
 }
 
-func aliasTargetsAntigravityAgent(alias websearchbridge.BootAlias) bool {
-	return (alias.ModelID != "" && isAntigravityAgentModel(alias.ModelID)) ||
-		(alias.ModelName != "" && isAntigravityAgentModel(alias.ModelName))
+func aliasTargetsGeminiInteractionsAgent(alias websearchbridge.BootAlias) bool {
+	return (alias.ModelID != "" && isGeminiInteractionsAgentModel(alias.ModelID)) ||
+		(alias.ModelName != "" && isGeminiInteractionsAgentModel(alias.ModelName))
 }
 
 func checkImplicitModels(opts scanOptions, rep *surfaceReport) {
@@ -383,13 +387,13 @@ func checkImplicitModels(opts scanOptions, rep *surfaceReport) {
 		rep.hasSearchSurface = true
 		rep.hasImplicitModelSearch = true
 	}
-	hasFetchAgent := isAntigravityAgentModel(opts.model)
+	hasFetchAgent := isGeminiInteractionsAgentModel(opts.model)
 	for _, alias := range opts.aliases {
 		if aliasTargetsImplicitModel(alias, opts.eff.AdditionalImplicit) {
 			rep.hasSearchSurface = true
 			rep.hasImplicitModelSearch = true
 		}
-		if aliasTargetsAntigravityAgent(alias) {
+		if aliasTargetsGeminiInteractionsAgent(alias) {
 			hasFetchAgent = true
 		}
 	}
@@ -476,16 +480,12 @@ func scanRawRequestJSON(raw []byte, opts scanOptions, rep *surfaceReport) {
 		if rep.denied() {
 			return
 		}
-		if gjson.GetBytes(raw, extraParamWebSearchOptions).Exists() {
-			rep.hasSearchSurface = true
-			rep.hasNativeToolSearch = true
-		}
 	} else {
-		if gjson.GetBytes(raw, extraParamSearchParameters).Exists() || gjson.GetBytes(raw, extraParamWebSearchOptions).Exists() {
-			rep.hasSearchSurface = true
-			rep.hasNativeToolSearch = true
-		}
-		scanRawLegacySearchTopKeys(raw, rep)
+		scanRawPermissiveTopKeys(raw, opts, rep)
+	}
+	if gjson.GetBytes(raw, extraParamWebSearchOptions).Exists() {
+		rep.hasSearchSurface = true
+		rep.hasNativeToolSearch = true
 	}
 
 	tools := gjson.GetBytes(raw, "tools")
@@ -496,6 +496,15 @@ func scanRawRequestJSON(raw []byte, opts scanOptions, rep *surfaceReport) {
 		scanRawToolObject(item, opts, rep)
 		return !rep.denied()
 	})
+}
+
+func scanRawPermissiveTopKeys(raw []byte, opts scanOptions, rep *surfaceReport) {
+	if gjson.GetBytes(raw, extraParamSearchParameters).Exists() {
+		rep.hasSearchSurface = true
+		rep.hasNativeToolSearch = true
+		rep.hasLegacySearchParams = true
+	}
+	scanRawLegacySearchTopKeys(raw, opts, rep)
 }
 
 func scanRawRestrictiveTopKeys(raw []byte, rep *surfaceReport) {
@@ -561,6 +570,8 @@ func scanRawToolObject(item gjson.Result, opts scanOptions, rep *surfaceReport) 
 					"Hosted URL fetch tool is denied by websearch policy.")
 				return false
 			}
+			rep.hasHostedWebFetch = true
+			rep.hasUnrewritableWebFetch = true
 		default:
 			if opts.restrictive {
 				rep.setDeny(http.StatusForbidden, "policy_websearch_unknown_tool_type",
@@ -588,12 +599,16 @@ func scanRawTypedTool(typ string, opts scanOptions, rep *surfaceReport) {
 		if !opts.eff.AllowWebFetchEffective() {
 			rep.setDeny(http.StatusForbidden, "policy_websearch_egress_tool_denied",
 				"Hosted web_fetch tool is denied by websearch policy.")
+			return
 		}
+		rep.hasHostedWebFetch = true
 	case isXSearchToolType(typ):
 		if !opts.eff.AllowXSearchEffective() {
 			rep.setDeny(http.StatusForbidden, "policy_websearch_egress_tool_denied",
 				"Hosted x_search tool is denied by websearch policy.")
+			return
 		}
+		rep.hasHostedXSearch = true
 	case isAllowedRawToolType(typ):
 		if typ == "code_interpreter" || typ == "shell" || strings.HasPrefix(typ, "code_execution") {
 			rep.hasCodeInterpreterOrShell = true
@@ -727,12 +742,16 @@ func classifyChatToolType(typ string, rawType schemas.ChatToolType, opts scanOpt
 		if !opts.eff.AllowWebFetchEffective() {
 			rep.setDeny(http.StatusForbidden, "policy_websearch_egress_tool_denied",
 				"Hosted web_fetch tool is denied by websearch policy.")
+			return
 		}
+		rep.hasHostedWebFetch = true
 	case isXSearchToolType(typ):
 		if !opts.eff.AllowXSearchEffective() {
 			rep.setDeny(http.StatusForbidden, "policy_websearch_egress_tool_denied",
 				"Hosted x_search tool is denied by websearch policy.")
+			return
 		}
+		rep.hasHostedXSearch = true
 	case typ == "" || typ == toolTypeFunction || typ == "custom":
 		return
 	case isAllowedRawToolType(typ):
@@ -959,13 +978,21 @@ func markResponsesWebSearch(ws *schemas.ResponsesToolWebSearch, rep *surfaceRepo
 }
 
 func checkResponsesFetchOrXTool(tt schemas.ResponsesToolType, opts scanOptions, rep *surfaceReport) {
-	if tt == schemas.ResponsesToolTypeWebFetch && !opts.eff.AllowWebFetchEffective() {
-		rep.setDeny(http.StatusForbidden, "policy_websearch_egress_tool_denied",
-			"Hosted web_fetch tool is denied by websearch policy.")
+	if tt == schemas.ResponsesToolTypeWebFetch {
+		if !opts.eff.AllowWebFetchEffective() {
+			rep.setDeny(http.StatusForbidden, "policy_websearch_egress_tool_denied",
+				"Hosted web_fetch tool is denied by websearch policy.")
+			return
+		}
+		rep.hasHostedWebFetch = true
 	}
-	if tt == schemas.ResponsesToolTypeXSearch && !opts.eff.AllowXSearchEffective() {
-		rep.setDeny(http.StatusForbidden, "policy_websearch_egress_tool_denied",
-			"Hosted x_search tool is denied by websearch policy.")
+	if tt == schemas.ResponsesToolTypeXSearch {
+		if !opts.eff.AllowXSearchEffective() {
+			rep.setDeny(http.StatusForbidden, "policy_websearch_egress_tool_denied",
+				"Hosted x_search tool is denied by websearch policy.")
+			return
+		}
+		rep.hasHostedXSearch = true
 	}
 }
 
@@ -1217,6 +1244,9 @@ func scanToolChangeTarget(tc *schemas.ResponsesToolChangeTarget, opts scanOption
 		if sub.hasNativeToolSearch || sub.hasSearchSurface {
 			rep.hasUnrewritableRawSearch = true
 		}
+		if sub.hasHostedWebFetch {
+			rep.hasUnrewritableWebFetch = true
+		}
 	}
 }
 
@@ -1236,6 +1266,10 @@ func scanItemEmbeddedRawTools(msg *schemas.ResponsesMessage, opts scanOptions, r
 	if !isRawPreservedItem(msg) {
 		return
 	}
+	scanVerbatimEmbeddedTools(msg, opts, rep)
+}
+
+func scanVerbatimEmbeddedTools(msg *schemas.ResponsesMessage, opts scanOptions, rep *surfaceReport) {
 	raw, err := json.Marshal(msg)
 	if err != nil {
 		if opts.restrictive {
@@ -1250,18 +1284,25 @@ func scanItemEmbeddedRawTools(msg *schemas.ResponsesMessage, opts scanOptions, r
 			"Invalid or duplicate-key raw verbatim input item.")
 		return
 	}
-	if toolsVal, ok := obj["tools"]; ok && toolsVal != nil {
-		toolsRaw, mErr := json.Marshal(toolsVal)
-		if mErr != nil {
-			rep.setDeny(http.StatusBadRequest, "policy_websearch_invalid_raw_item",
-				"Invalid tools array inside verbatim input item.")
-			return
-		}
-		var sub surfaceReport
-		scanRawToolsArrayJSON(toolsRaw, opts, &sub)
-		mergeSubSurfaceReport(rep, sub)
-		if sub.hasNativeToolSearch && !isRewritableEmbeddedToolsItem(msg) {
+	toolsVal, ok := obj["tools"]
+	if !ok || toolsVal == nil {
+		return
+	}
+	toolsRaw, mErr := json.Marshal(toolsVal)
+	if mErr != nil {
+		rep.setDeny(http.StatusBadRequest, "policy_websearch_invalid_raw_item",
+			"Invalid tools array inside verbatim input item.")
+		return
+	}
+	var sub surfaceReport
+	scanRawToolsArrayJSON(toolsRaw, opts, &sub)
+	mergeSubSurfaceReport(rep, sub)
+	if !isRewritableEmbeddedToolsItem(msg) {
+		if sub.hasNativeToolSearch {
 			rep.hasUnrewritableRawSearch = true
+		}
+		if sub.hasHostedWebFetch {
+			rep.hasUnrewritableWebFetch = true
 		}
 	}
 }
@@ -1281,18 +1322,32 @@ func isRewritableEmbeddedToolsItem(msg *schemas.ResponsesMessage) bool {
 }
 
 func mergeSubSurfaceReport(dst *surfaceReport, sub surfaceReport) {
-	dst.hasSearchSurface = dst.hasSearchSurface || sub.hasSearchSurface
-	dst.hasNativeToolSearch = dst.hasNativeToolSearch || sub.hasNativeToolSearch
-	dst.hasImplicitModelSearch = dst.hasImplicitModelSearch || sub.hasImplicitModelSearch
-	dst.hasColonOnline = dst.hasColonOnline || sub.hasColonOnline
-	dst.hasNova2History = dst.hasNova2History || sub.hasNova2History
-	dst.hasClientWebSearchFunc = dst.hasClientWebSearchFunc || sub.hasClientWebSearchFunc
-	dst.hasHostedWebSearchTool = dst.hasHostedWebSearchTool || sub.hasHostedWebSearchTool
-	dst.hasPreviewWebSearchTool = dst.hasPreviewWebSearchTool || sub.hasPreviewWebSearchTool
-	dst.hasCodeInterpreterOrShell = dst.hasCodeInterpreterOrShell || sub.hasCodeInterpreterOrShell
-	dst.hasContainerIDReplay = dst.hasContainerIDReplay || sub.hasContainerIDReplay
-	dst.hasAnthropicCodeExecSearch = dst.hasAnthropicCodeExecSearch || sub.hasAnthropicCodeExecSearch
-	dst.hasUnrewritableRawSearch = dst.hasUnrewritableRawSearch || sub.hasUnrewritableRawSearch
+	for _, flag := range []struct {
+		dst *bool
+		src bool
+	}{
+		{&dst.hasSearchSurface, sub.hasSearchSurface},
+		{&dst.hasNativeToolSearch, sub.hasNativeToolSearch},
+		{&dst.hasImplicitModelSearch, sub.hasImplicitModelSearch},
+		{&dst.hasColonOnline, sub.hasColonOnline},
+		{&dst.hasNova2History, sub.hasNova2History},
+		{&dst.hasClientWebSearchFunc, sub.hasClientWebSearchFunc},
+		{&dst.hasHostedWebSearchTool, sub.hasHostedWebSearchTool},
+		{&dst.hasHostedWebFetch, sub.hasHostedWebFetch},
+		{&dst.hasUnrewritableWebFetch, sub.hasUnrewritableWebFetch},
+		{&dst.hasHostedXSearch, sub.hasHostedXSearch},
+		{&dst.hasPreviewWebSearchTool, sub.hasPreviewWebSearchTool},
+		{&dst.hasCodeInterpreterOrShell, sub.hasCodeInterpreterOrShell},
+		{&dst.hasContainerIDReplay, sub.hasContainerIDReplay},
+		{&dst.hasAnthropicCodeExecSearch, sub.hasAnthropicCodeExecSearch},
+		{&dst.hasUnrewritableRawSearch, sub.hasUnrewritableRawSearch},
+		{&dst.hasLegacyWebPlugins, sub.hasLegacyWebPlugins},
+		{&dst.hasLegacySearchParams, sub.hasLegacySearchParams},
+	} {
+		if flag.src {
+			*flag.dst = true
+		}
+	}
 	if sub.denied() {
 		dst.setDeny(sub.denyStatus, sub.denyCode, sub.denyMsg)
 	}
@@ -1472,6 +1527,9 @@ func scanExtraParamsTools(extra map[string]any, opts scanOptions, rep *surfaceRe
 	if sub.hasNativeToolSearch {
 		rep.hasUnrewritableRawSearch = true
 	}
+	if sub.hasHostedWebFetch {
+		rep.hasUnrewritableWebFetch = true
+	}
 }
 
 func scanExtraParams(req *schemas.BifrostRequest, opts scanOptions, rep *surfaceReport) {
@@ -1483,15 +1541,22 @@ func scanExtraParams(req *schemas.BifrostRequest, opts scanOptions, rep *surface
 	if rep.denied() {
 		return
 	}
-	scanExtraLegacySearchParams(extra, rep)
+	scanExtraLegacySearchParams(extra, opts, rep)
+	scanExtraKnownSearchParams(extra, req.ResponsesRequest != nil, opts, rep)
+	if rep.denied() {
+		return
+	}
 	if !opts.restrictive {
-		markNonRestrictiveExtraSearch(extra, rep)
 		return
 	}
 	scanRestrictiveExtraParams(extra, req.ChatRequest != nil, opts, rep)
 }
 
-func scanRawLegacySearchTopKeys(raw []byte, rep *surfaceReport) {
+func isGeminiOrVertexProvider(p schemas.ModelProvider) bool {
+	return p == schemas.Gemini || p == schemas.Vertex
+}
+
+func scanRawLegacySearchTopKeys(raw []byte, opts scanOptions, rep *surfaceReport) {
 	if p := gjson.GetBytes(raw, "plugins"); p.Exists() && p.Type != gjson.Null {
 		hasWeb, malformed := inspectLegacyPluginsJSON([]byte(p.Raw))
 		if malformed {
@@ -1504,11 +1569,13 @@ func scanRawLegacySearchTopKeys(raw []byte, rep *surfaceReport) {
 			rep.hasLegacyWebPlugins = true
 		}
 	}
-	if a := gjson.GetBytes(raw, "agent"); a.Exists() && a.Type != gjson.Null {
-		if a.Type != gjson.String || strings.TrimSpace(a.String()) != "" {
-			rep.hasSearchSurface = true
-			rep.hasImplicitModelSearch = true
-			rep.hasUnrewritableRawSearch = true
+	if isGeminiOrVertexProvider(opts.baseProvider) {
+		if a := gjson.GetBytes(raw, "agent"); a.Exists() && a.Type != gjson.Null {
+			if a.Type != gjson.String || strings.TrimSpace(a.String()) != "" {
+				rep.hasSearchSurface = true
+				rep.hasImplicitModelSearch = true
+				rep.hasUnrewritableRawSearch = true
+			}
 		}
 	}
 	if cc := gjson.GetBytes(raw, "compound_custom"); cc.Exists() && cc.Type != gjson.Null {
@@ -1518,7 +1585,7 @@ func scanRawLegacySearchTopKeys(raw []byte, rep *surfaceReport) {
 	}
 }
 
-func scanExtraLegacySearchParams(extra map[string]any, rep *surfaceReport) {
+func scanExtraLegacySearchParams(extra map[string]any, opts scanOptions, rep *surfaceReport) {
 	for k, val := range extra {
 		if val == nil {
 			continue
@@ -1536,6 +1603,9 @@ func scanExtraLegacySearchParams(extra map[string]any, rep *surfaceReport) {
 				rep.hasLegacyWebPlugins = true
 			}
 		case "agent":
+			if !isGeminiOrVertexProvider(opts.baseProvider) {
+				continue
+			}
 			if s, ok := val.(string); !ok || strings.TrimSpace(s) != "" {
 				rep.hasSearchSurface = true
 				rep.hasImplicitModelSearch = true
@@ -1559,44 +1629,60 @@ func inspectLegacyPluginsValue(val any) (hasWeb, malformed bool) {
 
 func inspectLegacyPluginsJSON(raw []byte) (hasWeb, malformed bool) {
 	var entries []map[string]any
-	if err := json.Unmarshal(raw, &entries); err != nil {
+	if err := jsonv2.Unmarshal(raw, &entries); err != nil {
 		return true, true
 	}
 	for _, entry := range entries {
 		if entry == nil {
 			return true, true
 		}
+		idCount := 0
 		for k, v := range entry {
 			if !strings.EqualFold(strings.TrimSpace(k), "id") {
 				continue
 			}
+			idCount++
 			id, ok := v.(string)
-			if !ok {
+			if !ok || strings.TrimSpace(id) == "" {
 				return true, true
 			}
 			if strings.EqualFold(strings.TrimSpace(id), "web") {
 				hasWeb = true
 			}
 		}
+		if idCount != 1 {
+			return true, true
+		}
 	}
 	return hasWeb, false
 }
 
-func markNonRestrictiveExtraSearch(extra map[string]any, rep *surfaceReport) {
-	if _, ok := extra[extraParamSearchParameters]; ok {
-		rep.hasSearchSurface = true
-		rep.hasNativeToolSearch = true
-	}
-	if _, ok := extra[extraParamWebSearchOptions]; ok {
-		rep.hasSearchSurface = true
-		rep.hasNativeToolSearch = true
-	}
-	if gnt, ok := extra["gemini_native_tools"]; ok && gnt != nil {
-		markGeminiNativeExtraSearch(gnt, rep)
+func scanExtraKnownSearchParams(extra map[string]any, isResponses bool, opts scanOptions, rep *surfaceReport) {
+	for k, val := range extra {
+		if val == nil {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case extraParamSearchParameters:
+			rep.hasSearchSurface = true
+			rep.hasNativeToolSearch = true
+			rep.hasLegacySearchParams = true
+		case extraParamWebSearchOptions:
+			rep.hasSearchSurface = true
+			rep.hasNativeToolSearch = true
+			if isResponses {
+				rep.hasUnrewritableRawSearch = true
+			}
+		case "gemini_native_tools":
+			scanGeminiNativeExtraTools(val, opts, rep)
+			if rep.denied() {
+				return
+			}
+		}
 	}
 }
 
-func markGeminiNativeExtraSearch(val any, rep *surfaceReport) {
+func scanGeminiNativeExtraTools(val any, opts scanOptions, rep *surfaceReport) {
 	raw, err := json.Marshal(val)
 	if err != nil {
 		rep.hasSearchSurface = true
@@ -1612,12 +1698,39 @@ func markGeminiNativeExtraSearch(val any, rep *surfaceReport) {
 		return
 	}
 	for _, entry := range entries {
+		if entry == nil {
+			rep.hasSearchSurface = true
+			rep.hasNativeToolSearch = true
+			rep.hasUnrewritableRawSearch = true
+			return
+		}
 		for k, v := range entry {
-			if v != nil && geminiSearchToolKeys[k] {
+			if v == nil {
+				continue
+			}
+			switch {
+			case geminiSearchToolKeys[k]:
 				rep.hasSearchSurface = true
 				rep.hasNativeToolSearch = true
 				rep.hasUnrewritableRawSearch = true
-				return
+			case geminiFetchToolKeys[k]:
+				if !opts.eff.AllowWebFetchEffective() {
+					rep.setDeny(http.StatusForbidden, "policy_websearch_egress_tool_denied",
+						"Hosted URL fetch tool is denied by websearch policy.")
+					return
+				}
+				rep.hasHostedWebFetch = true
+				rep.hasUnrewritableWebFetch = true
+			case geminiSafeToolKeys[k]:
+				if k == "codeExecution" || k == "code_execution" {
+					rep.hasCodeInterpreterOrShell = true
+				}
+			default:
+				if opts.restrictive {
+					rep.setDeny(http.StatusForbidden, "policy_websearch_egress_tool_denied",
+						fmt.Sprintf("Gemini native tool %q is denied under restrictive websearch policy.", k))
+					return
+				}
 			}
 		}
 	}
@@ -1844,6 +1957,27 @@ func aliasEffectiveModel(requestModel string, a websearchbridge.BootAlias) strin
 	return requestModel
 }
 
+func aliasEffectiveWireProvider(baseProvider schemas.ModelProvider, requestModel string, a websearchbridge.BootAlias) schemas.ModelProvider {
+	if baseProvider != schemas.Azure && baseProvider != schemas.Vertex {
+		return baseProvider
+	}
+	// Bifrost routes Vertex Interactions agents (antigravity-*, deep-research-*)
+	// from the resolved wire model ID before checking Anthropic/Claude family.
+	if baseProvider == schemas.Vertex {
+		wireModel := a.ModelID
+		if wireModel == "" {
+			wireModel = requestModel
+		}
+		if isGeminiInteractionsAgentModel(wireModel) {
+			return schemas.Vertex
+		}
+	}
+	if isAnthropicBootAlias(requestModel, a) {
+		return schemas.Anthropic
+	}
+	return baseProvider
+}
+
 // effectiveSearchWireProvider maps providers whose outbound wire format
 // switches to Anthropic Messages when targeting Claude models (Azure Foundry
 // Claude and Vertex AI Claude), including boot-pinned provider key aliases.
@@ -1853,11 +1987,14 @@ func effectiveSearchWireProvider(baseProvider schemas.ModelProvider, model strin
 	if baseProvider != schemas.Azure && baseProvider != schemas.Vertex {
 		return baseProvider
 	}
+	if baseProvider == schemas.Vertex && isGeminiInteractionsAgentModel(model) {
+		return schemas.Vertex
+	}
 	if schemas.IsAnthropicModelFamily(nil, model) {
 		return schemas.Anthropic
 	}
 	for _, a := range aliases {
-		if isAnthropicBootAlias(model, a) {
+		if aliasEffectiveWireProvider(baseProvider, model, a) == schemas.Anthropic {
 			return schemas.Anthropic
 		}
 	}
