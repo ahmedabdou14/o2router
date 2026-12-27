@@ -1,6 +1,7 @@
 package pii
 
 import (
+	"iter"
 	"slices"
 	"strings"
 
@@ -13,6 +14,68 @@ const urlCitationType = "url_citation"
 type textEdit struct {
 	origStart, origEnd int
 	newStart, newEnd   int
+}
+
+type streamEditLog struct {
+	origLen int
+	newLen  int
+	edits   []textEdit
+}
+
+func appendShiftedEdits(dst, edits []textEdit, origBase, newBase int) []textEdit {
+	for _, e := range edits {
+		dst = append(dst, textEdit{
+			origStart: origBase + e.origStart, origEnd: origBase + e.origEnd,
+			newStart: newBase + e.newStart, newEnd: newBase + e.newEnd,
+		})
+	}
+	return dst
+}
+
+func (l *streamEditLog) record(origSegLen, newSegLen int, edits []textEdit) {
+	origBase, newBase := l.origLen, l.newLen
+	l.origLen += origSegLen
+	l.newLen += newSegLen
+	l.edits = appendShiftedEdits(l.edits, edits, origBase, newBase)
+}
+
+func (l *streamEditLog) withPending(pendingNewLen int, segEdits []textEdit) ([]textEdit, int) {
+	var baseEdits []textEdit
+	origBase, newBase := 0, 0
+	if l != nil {
+		baseEdits, origBase, newBase = l.edits, l.origLen, l.newLen
+	}
+	if len(segEdits) == 0 {
+		return baseEdits, newBase + pendingNewLen
+	}
+	combined := make([]textEdit, 0, len(baseEdits)+len(segEdits))
+	combined = append(combined, baseEdits...)
+	return appendShiftedEdits(combined, segEdits, origBase, newBase), newBase + pendingNewLen
+}
+
+// resolveUniqueKey returns exact if hasExact is true; otherwise it returns the
+// unique key satisfying match across sources, or exact if zero or multiple match.
+func resolveUniqueKey[K comparable](exact K, hasExact bool, match func(K) bool, sources ...iter.Seq[K]) K {
+	if hasExact {
+		return exact
+	}
+	var matched K
+	found := false
+	for _, seq := range sources {
+		for k := range seq {
+			if !match(k) {
+				continue
+			}
+			if found && matched != k {
+				return exact
+			}
+			matched, found = k, true
+		}
+	}
+	if found {
+		return matched
+	}
+	return exact
 }
 
 // remapOffsetRange maps [start, end) in an original UTF-8 string to [newStart,
@@ -58,74 +121,33 @@ func mapEditPoint(pos int, isEnd bool, edits []textEdit) int {
 	return pos + delta
 }
 
-func replKeyBounds(repl map[string]string) (maxKeyLen int, hasInnerLT bool) {
-	for k := range repl {
-		maxKeyLen = max(maxKeyLen, len(k))
-		if len(k) > 1 && strings.IndexByte(k[1:], '<') >= 0 {
-			hasInnerLT = true
-		}
-	}
-	return maxKeyLen, hasInnerLT
-}
-
-func scanPlaceholderSpan(orig string, start, limit int, hasInnerLT bool) (end, nextStart int) {
-	for j := start + 1; j < limit; j++ {
-		switch orig[j] {
-		case '>':
-			return j + 1, -1
-		case '<':
-			if !hasInnerLT {
-				return -1, j
-			}
-		}
-	}
-	return -1, -1
-}
-
 // replaceWithEdits replaces placeholder keys present in repl and returns the
 // resulting string alongside sorted UTF-8 byte edits in linear time.
 func replaceWithEdits(orig string, repl map[string]string) (string, []textEdit) {
 	if len(repl) == 0 || strings.IndexByte(orig, '<') < 0 {
 		return orig, nil
 	}
-	maxKeyLen, hasInnerLT := replKeyBounds(repl)
-	if maxKeyLen < 2 {
+	matches := placeholderPattern.FindAllStringIndex(orig, -1)
+	if len(matches) == 0 {
 		return orig, nil
 	}
 	var b strings.Builder
 	var edits []textEdit
 	at := 0
-	for i := 0; i < len(orig); {
-		lt := strings.IndexByte(orig[i:], '<')
-		if lt < 0 {
-			break
+	for _, span := range matches {
+		start, end := span[0], span[1]
+		val, ok := repl[orig[start:end]]
+		if !ok {
+			continue
 		}
-		start := i + lt
-		limit := min(len(orig), start+maxKeyLen)
-		end, nextStart := scanPlaceholderSpan(orig, start, limit, hasInnerLT)
-		if end > 0 {
-			if val, ok := repl[orig[start:end]]; ok {
-				if b.Len() == 0 {
-					b.Grow(len(orig))
-				}
-				b.WriteString(orig[at:start])
-				newStart := b.Len()
-				b.WriteString(val)
-				edits = append(edits, textEdit{origStart: start, origEnd: end, newStart: newStart, newEnd: b.Len()})
-				at, i = end, end
-				continue
-			}
+		if b.Len() == 0 {
+			b.Grow(len(orig))
 		}
-		switch {
-		case nextStart >= 0:
-			i = nextStart
-		case !hasInnerLT && end > 0:
-			i = end
-		case !hasInnerLT:
-			i = limit
-		default:
-			i = start + 1
-		}
+		b.WriteString(orig[at:start])
+		newStart := b.Len()
+		b.WriteString(val)
+		edits = append(edits, textEdit{origStart: start, origEnd: end, newStart: newStart, newEnd: b.Len()})
+		at = end
 	}
 	if len(edits) == 0 {
 		return orig, nil
@@ -134,42 +156,52 @@ func replaceWithEdits(orig string, repl map[string]string) (string, []textEdit) 
 	return b.String(), edits
 }
 
+func remapSlice[T any](items []T, remap func(T) (T, bool, bool)) ([]T, bool) {
+	var out []T
+	changed := false
+	for i, item := range items {
+		next, itemChanged, keep := remap(item)
+		if !keep {
+			if out == nil {
+				out = append(make([]T, 0, len(items)-1), items[:i]...)
+			}
+			changed = true
+			continue
+		}
+		if itemChanged {
+			if out == nil {
+				out = append(make([]T, 0, len(items)), items[:i]...)
+			}
+			changed = true
+		}
+		if out != nil {
+			out = append(out, next)
+		}
+	}
+	if !changed {
+		return items, false
+	}
+	return out, true
+}
+
 func remapChatAnnotations(anns []schemas.ChatAssistantMessageAnnotation, edits []textEdit, newLen int, dropOverlap bool) ([]schemas.ChatAssistantMessageAnnotation, bool) {
 	if len(anns) == 0 || len(edits) == 0 {
 		return anns, false
 	}
-	var out []schemas.ChatAssistantMessageAnnotation
-	changed := false
-	for i, a := range anns {
+	return remapSlice(anns, func(a schemas.ChatAssistantMessageAnnotation) (schemas.ChatAssistantMessageAnnotation, bool, bool) {
 		if a.Type != urlCitationType {
-			if out != nil {
-				out = append(out, a)
-			}
-			continue
+			return a, false, true
 		}
 		ns, ne, keep := remapOffsetRange(a.URLCitation.StartIndex, a.URLCitation.EndIndex, edits, newLen, dropOverlap)
 		if !keep {
-			if out == nil {
-				out = append(make([]schemas.ChatAssistantMessageAnnotation, 0, len(anns)-1), anns[:i]...)
-			}
-			changed = true
-			continue
+			return a, true, false
 		}
-		if ns != a.URLCitation.StartIndex || ne != a.URLCitation.EndIndex {
-			if out == nil {
-				out = append(make([]schemas.ChatAssistantMessageAnnotation, 0, len(anns)), anns[:i]...)
-			}
-			a.URLCitation.StartIndex, a.URLCitation.EndIndex = ns, ne
-			changed = true
+		if ns == a.URLCitation.StartIndex && ne == a.URLCitation.EndIndex {
+			return a, false, true
 		}
-		if out != nil {
-			out = append(out, a)
-		}
-	}
-	if !changed {
-		return anns, false
-	}
-	return out, true
+		a.URLCitation.StartIndex, a.URLCitation.EndIndex = ns, ne
+		return a, true, true
+	})
 }
 
 func remapResponsesAnnotation(a *schemas.ResponsesOutputMessageContentTextAnnotation, edits []textEdit, newLen int, dropOverlap bool) (*schemas.ResponsesOutputMessageContentTextAnnotation, bool, bool) {
@@ -192,38 +224,13 @@ func remapResponsesAnnotations(anns []schemas.ResponsesOutputMessageContentTextA
 	if len(anns) == 0 || len(edits) == 0 {
 		return anns, false
 	}
-	var out []schemas.ResponsesOutputMessageContentTextAnnotation
-	changed := false
-	for i, a := range anns {
-		if a.Type != urlCitationType || a.StartIndex == nil || a.EndIndex == nil {
-			if out != nil {
-				out = append(out, a)
-			}
-			continue
+	return remapSlice(anns, func(a schemas.ResponsesOutputMessageContentTextAnnotation) (schemas.ResponsesOutputMessageContentTextAnnotation, bool, bool) {
+		next, changed, keep := remapResponsesAnnotation(&a, edits, newLen, dropOverlap)
+		if !keep || next == nil {
+			return a, true, false
 		}
-		ns, ne, keep := remapOffsetRange(*a.StartIndex, *a.EndIndex, edits, newLen, dropOverlap)
-		if !keep {
-			if out == nil {
-				out = append(make([]schemas.ResponsesOutputMessageContentTextAnnotation, 0, len(anns)-1), anns[:i]...)
-			}
-			changed = true
-			continue
-		}
-		if ns != *a.StartIndex || ne != *a.EndIndex {
-			if out == nil {
-				out = append(make([]schemas.ResponsesOutputMessageContentTextAnnotation, 0, len(anns)), anns[:i]...)
-			}
-			a.StartIndex, a.EndIndex = new(ns), new(ne)
-			changed = true
-		}
-		if out != nil {
-			out = append(out, a)
-		}
-	}
-	if !changed {
-		return anns, false
-	}
-	return out, true
+		return *next, changed, true
+	})
 }
 
 // remapResponseCitations updates url_citation byte offsets on redacted responses
@@ -308,12 +315,7 @@ func chatMessageEdits(orig, redacted *schemas.ChatMessage, edits map[string][]te
 			newOff += 2
 		}
 		first = false
-		for _, e := range edits[*ob.Text] {
-			combined = append(combined, textEdit{
-				origStart: origOff + e.origStart, origEnd: origOff + e.origEnd,
-				newStart: newOff + e.newStart, newEnd: newOff + e.newEnd,
-			})
-		}
+		combined = appendShiftedEdits(combined, edits[*ob.Text], origOff, newOff)
 		origOff += len(*ob.Text)
 		newOff += len(*rb.Text)
 	}

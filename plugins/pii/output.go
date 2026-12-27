@@ -166,12 +166,6 @@ type outputAttemptKey struct{}
 
 // outputAttempt is the inspection state of one provider attempt. PreLLMHook
 // opens a new one, so a fallback never inherits held text.
-type streamEditLog struct {
-	origLen int
-	newLen  int
-	edits   []textEdit
-}
-
 type outputAttempt struct {
 	mu        sync.Mutex
 	stream    bool

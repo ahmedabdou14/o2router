@@ -213,9 +213,7 @@ type Masking struct {
 	mu                  sync.Mutex
 	carried             map[carryKey]string
 	chatReasoning       map[chatReasoningKey]chatReasoningIdentity
-	streamEdits         map[carryKey][]textEdit
-	streamOrigLen       map[carryKey]int
-	streamNewLen        map[carryKey]int
+	streamEdits         map[carryKey]*streamEditLog
 }
 
 func newMasking(tenant string, mode Mode, entities []Entity) *Masking {

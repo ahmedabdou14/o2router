@@ -2,6 +2,7 @@ package pii
 
 import (
 	"cmp"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -73,12 +74,7 @@ func (m *Masking) canReuseChatStream(r *schemas.BifrostChatResponse, final bool)
 		if s != nil && s.Delta != nil && s.Delta.Content != nil && *s.Delta.Content != "" {
 			k := carryKey{field: "choice" + strconv.Itoa(r.Choices[i].Index) + "." + fieldContent}
 			n := len(*s.Delta.Content)
-			if m.streamOrigLen == nil {
-				m.streamOrigLen = map[carryKey]int{}
-				m.streamNewLen = map[carryKey]int{}
-			}
-			m.streamOrigLen[k] += n
-			m.streamNewLen[k] += n
+			m.streamLog(k).record(n, n, nil)
 		}
 	}
 	return true
@@ -124,48 +120,32 @@ func tracksStreamEdits(key carryKey) bool {
 	return key.tool == 0 && (strings.HasSuffix(key.field, "."+fieldContent) || strings.HasSuffix(key.field, ".output_text"))
 }
 
+func (m *Masking) streamLog(key carryKey) *streamEditLog {
+	if m.streamEdits == nil {
+		m.streamEdits = map[carryKey]*streamEditLog{}
+	}
+	log := m.streamEdits[key]
+	if log == nil {
+		log = &streamEditLog{}
+		m.streamEdits[key] = log
+	}
+	return log
+}
+
 func (m *Masking) replaceAndRecordStream(key carryKey, seg string, inJSON bool) string {
-	if m.streamOrigLen == nil {
-		m.streamOrigLen = map[carryKey]int{}
-		m.streamNewLen = map[carryKey]int{}
-	}
-	origBase, newBase := m.streamOrigLen[key], m.streamNewLen[key]
 	replaced, edits := replaceWithEdits(seg, m.restoreMap(inJSON))
-	m.streamOrigLen[key] = origBase + len(seg)
-	m.streamNewLen[key] = newBase + len(replaced)
-	if len(edits) > 0 {
-		if m.streamEdits == nil {
-			m.streamEdits = map[carryKey][]textEdit{}
-		}
-		for _, e := range edits {
-			m.streamEdits[key] = append(m.streamEdits[key], textEdit{
-				origStart: origBase + e.origStart, origEnd: origBase + e.origEnd,
-				newStart: newBase + e.newStart, newEnd: newBase + e.newEnd,
-			})
-		}
-	}
+	m.streamLog(key).record(len(seg), len(replaced), edits)
 	return replaced
 }
 
 func (m *Masking) effectiveRestoreEdits(key carryKey, pending string, inJSON bool) ([]textEdit, int) {
-	edits, origBase, newBase := m.streamEdits[key], m.streamOrigLen[key], m.streamNewLen[key]
+	log := m.streamEdits[key]
 	carried := m.carried[key]
 	if pending == "" && carried == "" {
-		return edits, newBase
+		return log.withPending(0, nil)
 	}
 	replaced, segEdits := replaceWithEdits(carried+pending, m.restoreMap(inJSON))
-	if len(segEdits) == 0 {
-		return edits, newBase + len(replaced)
-	}
-	combined := make([]textEdit, 0, len(edits)+len(segEdits))
-	combined = append(combined, edits...)
-	for _, e := range segEdits {
-		combined = append(combined, textEdit{
-			origStart: origBase + e.origStart, origEnd: origBase + e.origEnd,
-			newStart: newBase + e.newStart, newEnd: newBase + e.newEnd,
-		})
-	}
-	return combined, newBase + len(replaced)
+	return log.withPending(len(replaced), segEdits)
 }
 
 func (m *Masking) delta(key carryKey, s *string, inJSON bool) *string {
@@ -324,12 +304,7 @@ func (m *Masking) restoreContentBlocksTracked(blocks []schemas.ChatContentBlock,
 			origBlock := *b.Text
 			replaced, es := replaceWithEdits(origBlock, replMap)
 			b.Text = &replaced
-			for _, e := range es {
-				edits = append(edits, textEdit{
-					origStart: origOff + e.origStart, origEnd: origOff + e.origEnd,
-					newStart: newOff + e.newStart, newEnd: newOff + e.newEnd,
-				})
-			}
+			edits = appendShiftedEdits(edits, es, origOff, newOff)
 			origOff += len(origBlock)
 			newOff += len(replaced)
 		}
@@ -585,48 +560,14 @@ func (m *Masking) block(b schemas.ResponsesMessageContentBlock) schemas.Response
 
 func (m *Masking) resolveResponsesRestoreKey(e *schemas.BifrostResponsesStreamResponse, pending map[carryKey]string) carryKey {
 	exact := carryKey{field: responsesKey(e)}
-	if _, ok := m.streamOrigLen[exact]; ok {
-		return exact
-	}
-	if _, ok := m.carried[exact]; ok {
-		return exact
-	}
-	if pending[exact] != "" {
-		return exact
-	}
+	_, hasCarried := m.carried[exact]
 	suffix := responsesIndexSuffix(e)
-	var matched carryKey
-	found := false
-	check := func(k carryKey) bool {
-		if k.tool != 0 || !strings.HasSuffix(k.field, suffix) {
-			return true
-		}
-		if found && matched != k {
-			found = false
-			return false
-		}
-		matched, found = k, true
-		return true
-	}
-	for k := range m.streamOrigLen {
-		if !check(k) {
-			return exact
-		}
-	}
-	for k := range m.carried {
-		if !check(k) {
-			return exact
-		}
-	}
-	for k := range pending {
-		if !check(k) {
-			return exact
-		}
-	}
-	if found {
-		return matched
-	}
-	return exact
+	return resolveUniqueKey(
+		exact,
+		m.streamEdits[exact] != nil || hasCarried || pending[exact] != "",
+		func(k carryKey) bool { return k.tool == 0 && strings.HasSuffix(k.field, suffix) },
+		maps.Keys(m.streamEdits), maps.Keys(m.carried), maps.Keys(pending),
+	)
 }
 
 func (m *Masking) responsesEvent(e *schemas.BifrostResponsesStreamResponse, pending map[carryKey]string) *schemas.BifrostResponsesStreamResponse {

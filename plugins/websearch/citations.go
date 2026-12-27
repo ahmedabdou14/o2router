@@ -28,6 +28,11 @@ type executedSearchCall struct {
 	results []SearchResult
 }
 
+type citationAnnKey struct {
+	url        string
+	start, end int
+}
+
 type groundedCitation struct {
 	startIndex int // UTF-8 byte offset inclusive
 	endIndex   int // UTF-8 byte offset exclusive
@@ -240,7 +245,7 @@ func extractGroundedCitations(text string, catalog map[string]SearchResult) []gr
 			})
 		}
 	}
-	return dedupeGroundedCitations(out)
+	return out
 }
 
 func citationTitle(res SearchResult) string {
@@ -251,35 +256,6 @@ func citationTitle(res SearchResult) string {
 		return u.Hostname()
 	}
 	return res.URL
-}
-
-func dedupeGroundedCitations(in []groundedCitation) []groundedCitation {
-	if len(in) <= 1 {
-		return in
-	}
-	slices.SortStableFunc(in, func(a, b groundedCitation) int {
-		if c := cmp.Compare(a.startIndex, b.startIndex); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(a.endIndex, b.endIndex); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.url, b.url)
-	})
-	type citeKey struct {
-		url        string
-		start, end int
-	}
-	seen := make(map[citeKey]struct{}, len(in))
-	out := make([]groundedCitation, 0, len(in))
-	for _, c := range in {
-		k := citeKey{url: c.url, start: c.startIndex, end: c.endIndex}
-		if _, dup := seen[k]; !dup {
-			seen[k] = struct{}{}
-			out = append(out, c)
-		}
-	}
-	return out
 }
 
 func applyGatewayCitations(resp *schemas.BifrostResponse, d *attemptDecision, isStream, isFinal bool) *schemas.BifrostResponse {
@@ -471,20 +447,16 @@ func chatMessagePlainText(msg *schemas.ChatMessage) string {
 
 func appendChatAnnotations(existing []schemas.ChatAssistantMessageAnnotation, cites []groundedCitation) []schemas.ChatAssistantMessageAnnotation {
 	out := slices.Clone(existing)
-	type annKey struct {
-		url        string
-		start, end int
-	}
-	seen := make(map[annKey]struct{}, len(out)+len(cites))
+	seen := make(map[citationAnnKey]struct{}, len(out)+len(cites))
 	for _, a := range out {
 		u := ""
 		if a.URLCitation.URL != nil {
 			u = *a.URLCitation.URL
 		}
-		seen[annKey{url: u, start: a.URLCitation.StartIndex, end: a.URLCitation.EndIndex}] = struct{}{}
+		seen[citationAnnKey{url: u, start: a.URLCitation.StartIndex, end: a.URLCitation.EndIndex}] = struct{}{}
 	}
 	for _, c := range cites {
-		k := annKey{url: c.url, start: c.startIndex, end: c.endIndex}
+		k := citationAnnKey{url: c.url, start: c.startIndex, end: c.endIndex}
 		if _, dup := seen[k]; dup {
 			continue
 		}
@@ -701,11 +673,7 @@ func enrichResponsesContentBlock(block schemas.ResponsesMessageContentBlock, d *
 
 func appendResponsesAnnotations(existing []schemas.ResponsesOutputMessageContentTextAnnotation, cites []groundedCitation, includeCitedText bool) ([]schemas.ResponsesOutputMessageContentTextAnnotation, bool) {
 	out := slices.Clone(existing)
-	type annKey struct {
-		url        string
-		start, end int
-	}
-	seen := make(map[annKey]struct{}, len(out)+len(cites))
+	seen := make(map[citationAnnKey]struct{}, len(out)+len(cites))
 	for _, a := range out {
 		if a.Type != annotationTypeURLCitation {
 			continue
@@ -720,11 +688,11 @@ func appendResponsesAnnotations(existing []schemas.ResponsesOutputMessageContent
 		if a.EndIndex != nil {
 			en = *a.EndIndex
 		}
-		seen[annKey{url: u, start: st, end: en}] = struct{}{}
+		seen[citationAnnKey{url: u, start: st, end: en}] = struct{}{}
 	}
 	added := false
 	for _, c := range cites {
-		k := annKey{url: c.url, start: c.startIndex, end: c.endIndex}
+		k := citationAnnKey{url: c.url, start: c.startIndex, end: c.endIndex}
 		if _, dup := seen[k]; dup {
 			continue
 		}
@@ -1175,18 +1143,36 @@ func filterWebSearchActionURLs(ws *schemas.ResponsesWebSearchToolCallAction, all
 	return &wsAct, true
 }
 
+func filterSlice[T any](in []T, keep func(T) bool) ([]T, bool) {
+	if len(in) == 0 {
+		return in, false
+	}
+	var kept []T
+	for i, item := range in {
+		if !keep(item) {
+			if kept == nil {
+				kept = append(make([]T, 0, len(in)-1), in[:i]...)
+			}
+			continue
+		}
+		if kept != nil {
+			kept = append(kept, item)
+		}
+	}
+	if kept == nil {
+		return in, false
+	}
+	return kept, true
+}
+
 func filterResponsesBlockCitations(b schemas.ResponsesMessageContentBlock, allowURL func(string) bool) (schemas.ResponsesMessageContentBlock, bool) {
 	if b.ResponsesOutputMessageContentText == nil || len(b.Annotations) == 0 {
 		return b, false
 	}
-	kept := make([]schemas.ResponsesOutputMessageContentTextAnnotation, 0, len(b.Annotations))
-	for _, a := range b.Annotations {
-		if a.Type == annotationTypeURLCitation && (a.URL == nil || !allowURL(*a.URL)) {
-			continue
-		}
-		kept = append(kept, a)
-	}
-	if len(kept) == len(b.Annotations) {
+	kept, changed := filterSlice(b.Annotations, func(a schemas.ResponsesOutputMessageContentTextAnnotation) bool {
+		return a.Type != annotationTypeURLCitation || (a.URL != nil && allowURL(*a.URL))
+	})
+	if !changed {
 		return b, false
 	}
 	tm := *b.ResponsesOutputMessageContentText
@@ -1196,27 +1182,13 @@ func filterResponsesBlockCitations(b schemas.ResponsesMessageContentBlock, allow
 }
 
 func filterChatAnnotationSlice(anns []schemas.ChatAssistantMessageAnnotation, allowURL func(string) bool) ([]schemas.ChatAssistantMessageAnnotation, bool) {
-	kept := make([]schemas.ChatAssistantMessageAnnotation, 0, len(anns))
-	for _, a := range anns {
-		if a.Type == annotationTypeURLCitation && (a.URLCitation.URL == nil || !allowURL(*a.URLCitation.URL)) {
-			continue
-		}
-		kept = append(kept, a)
-	}
-	return kept, len(kept) != len(anns)
+	return filterSlice(anns, func(a schemas.ChatAssistantMessageAnnotation) bool {
+		return a.Type != annotationTypeURLCitation || (a.URLCitation.URL != nil && allowURL(*a.URLCitation.URL))
+	})
 }
 
 func filterSchemaSearchResults(in []schemas.SearchResult, allowURL func(string) bool) ([]schemas.SearchResult, bool) {
-	if len(in) == 0 {
-		return in, false
-	}
-	kept := make([]schemas.SearchResult, 0, len(in))
-	for _, r := range in {
-		if r.URL != "" && allowURL(r.URL) {
-			kept = append(kept, r)
-		}
-	}
-	return kept, len(kept) != len(in)
+	return filterSlice(in, func(r schemas.SearchResult) bool { return r.URL != "" && allowURL(r.URL) })
 }
 
 func filterSchemaVideoResults(in []schemas.VideoResult, allowURL func(string) bool) ([]schemas.VideoResult, bool) {
@@ -1242,14 +1214,5 @@ func filterSchemaVideoResults(in []schemas.VideoResult, allowURL func(string) bo
 }
 
 func filterStringURLSlice(in []string, allowURL func(string) bool) ([]string, bool) {
-	if len(in) == 0 {
-		return in, false
-	}
-	kept := make([]string, 0, len(in))
-	for _, u := range in {
-		if allowURL(u) {
-			kept = append(kept, u)
-		}
-	}
-	return kept, len(kept) != len(in)
+	return filterSlice(in, allowURL)
 }

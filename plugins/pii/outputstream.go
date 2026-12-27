@@ -3,6 +3,7 @@ package pii
 import (
 	"bytes"
 	"cmp"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -130,43 +131,22 @@ func (s *streamInspection) recordStreamEdits(f outputField, origSegLen, newSegLe
 		log = &streamEditLog{}
 		s.a.edits[f] = log
 	}
-	origBase, newBase := log.origLen, log.newLen
-	log.origLen += origSegLen
-	log.newLen += newSegLen
-	for _, e := range edits {
-		log.edits = append(log.edits, textEdit{
-			origStart: origBase + e.origStart, origEnd: origBase + e.origEnd,
-			newStart: newBase + e.newStart, newEnd: newBase + e.newEnd,
-		})
-	}
+	log.record(origSegLen, newSegLen, edits)
 }
 
 func (s *streamInspection) effectiveStreamEdits(f outputField) ([]textEdit, int, string, error) {
-	var edits []textEdit
-	origBase, newBase := 0, 0
-	if log := s.a.edits[f]; log != nil {
-		edits, origBase, newBase = log.edits, log.origLen, log.newLen
-	}
+	log := s.a.edits[f]
 	w := s.a.windows[f]
 	if w == nil || w.released >= len(w.raw) {
-		return edits, newBase, "", nil
+		edits, newLen := log.withPending(0, nil)
+		return edits, newLen, "", nil
 	}
 	pendingOut, segEdits, err := s.previewWindowRedaction(w)
 	if err != nil {
 		return nil, 0, "", err
 	}
-	if len(segEdits) == 0 {
-		return edits, newBase + len(pendingOut), pendingOut, nil
-	}
-	combined := make([]textEdit, 0, len(edits)+len(segEdits))
-	combined = append(combined, edits...)
-	for _, e := range segEdits {
-		combined = append(combined, textEdit{
-			origStart: origBase + e.origStart, origEnd: origBase + e.origEnd,
-			newStart: newBase + e.newStart, newEnd: newBase + e.newEnd,
-		})
-	}
-	return combined, newBase + len(pendingOut), pendingOut, nil
+	edits, newLen := log.withPending(len(pendingOut), segEdits)
+	return edits, newLen, pendingOut, nil
 }
 
 func (s *streamInspection) previewWindowRedaction(w *outputWindow) (string, []textEdit, error) {
@@ -175,7 +155,8 @@ func (s *streamInspection) previewWindowRedaction(w *outputWindow) (string, []te
 		return "", nil, nil
 	}
 	if w.whole {
-		return s.previewWholeWindowRedaction(w, origSegLen)
+		out, _, edits, err := s.previewWholeWindowRedaction(w, origSegLen)
+		return out, edits, err
 	}
 	text := string(w.raw)
 	spans, err := s.p.findOutput(s.ctx, s.m, []string{text})
@@ -186,35 +167,35 @@ func (s *streamInspection) previewWindowRedaction(w *outputWindow) (string, []te
 	return out, edits, nil
 }
 
-func (s *streamInspection) previewWholeWindowRedaction(w *outputWindow, origSegLen int) (string, []textEdit, error) {
+func (s *streamInspection) previewWholeWindowRedaction(w *outputWindow, origSegLen int) (string, []mappedValue, []textEdit, error) {
 	before, text := unescapeJSON(string(w.raw[:w.released])), string(w.raw[w.released:])
 	if before == "" {
 		clean, found, err := s.p.cleanTexts(s.ctx, s.m, []string{text})
 		if err != nil {
-			return "", nil, err
+			return "", nil, nil, err
 		}
 		out := clean.rebuild(text)
 		if len(found) == 0 {
-			return out, nil, nil
+			return out, nil, nil, nil
 		}
 		if es := clean.edits[text]; len(es) > 0 && out == clean.replaced[text] {
-			return out, es, nil
+			return out, found, es, nil
 		}
-		return out, []textEdit{{origStart: 0, origEnd: origSegLen, newStart: 0, newEnd: len(out)}}, nil
+		return out, found, []textEdit{{origStart: 0, origEnd: origSegLen, newStart: 0, newEnd: len(out)}}, nil
 	}
 	plain := before + unescapeJSON(text)
 	spans, err := s.p.findOutput(s.ctx, s.m, []string{plain})
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	out, found, edits := redactRangeWithEdits(plain, len(before), len(plain), spans[0])
 	if len(found) == 0 {
-		return text, nil, nil
+		return text, nil, nil, nil
 	}
 	if len(plain)-len(before) == origSegLen {
-		return out, edits, nil
+		return out, found, edits, nil
 	}
-	return out, []textEdit{{origStart: 0, origEnd: origSegLen, newStart: 0, newEnd: len(out)}}, nil
+	return out, found, []textEdit{{origStart: 0, origEnd: origSegLen, newStart: 0, newEnd: len(out)}}, nil
 }
 
 // release returns the text of w that is now safe to send, or all of it when the
@@ -274,45 +255,15 @@ func (s *streamInspection) rest(f outputField, w *outputWindow) (string, error) 
 
 func (s *streamInspection) releaseWhole(f outputField, w *outputWindow) (string, error) {
 	origSegLen := len(w.raw) - w.released
-	before, text := unescapeJSON(string(w.raw[:w.released])), string(w.raw[w.released:])
+	out, found, edits, err := s.previewWholeWindowRedaction(w, origSegLen)
 	w.advance(len(w.raw))
-	if before == "" {
-		clean, found, err := s.p.cleanTexts(s.ctx, s.m, []string{text})
-		if err != nil {
-			return "", err
-		}
-		out := clean.rebuild(text)
-		if err := s.p.reportFindings(s.r, found); err != nil {
-			return "", err
-		}
-		switch {
-		case len(found) == 0:
-			s.recordStreamEdits(f, origSegLen, len(out), nil)
-		case len(clean.edits[text]) > 0 && out == clean.replaced[text]:
-			s.recordStreamEdits(f, origSegLen, len(out), clean.edits[text])
-		default:
-			s.recordStreamEdits(f, origSegLen, len(out), []textEdit{{origStart: 0, origEnd: origSegLen, newStart: 0, newEnd: len(out)}})
-		}
-		return out, nil
-	}
-	plain := before + unescapeJSON(text)
-	spans, err := s.p.findOutput(s.ctx, s.m, []string{plain})
 	if err != nil {
 		return "", err
-	}
-	out, found, edits := redactRangeWithEdits(plain, len(before), len(plain), spans[0])
-	if len(found) == 0 {
-		s.recordStreamEdits(f, origSegLen, len(text), nil)
-		return text, nil
 	}
 	if err := s.p.reportFindings(s.r, found); err != nil {
 		return "", err
 	}
-	if len(plain)-len(before) == origSegLen {
-		s.recordStreamEdits(f, origSegLen, len(out), edits)
-	} else {
-		s.recordStreamEdits(f, origSegLen, len(out), []textEdit{{origStart: 0, origEnd: origSegLen, newStart: 0, newEnd: len(out)}})
-	}
+	s.recordStreamEdits(f, origSegLen, len(out), edits)
 	return out, nil
 }
 
@@ -718,37 +669,13 @@ func (s *streamInspection) event(in *schemas.BifrostResponsesStreamResponse, fin
 
 func (s *streamInspection) resolveResponsesField(e *schemas.BifrostResponsesStreamResponse) outputField {
 	exact := outputField{name: responsesKey(e)}
-	if s.a.edits[exact] != nil || s.a.windows[exact] != nil {
-		return exact
-	}
 	suffix := responsesIndexSuffix(e)
-	var matched outputField
-	found := false
-	check := func(f outputField) bool {
-		if f.choice != 0 || f.index != 0 || !strings.HasSuffix(f.name, suffix) {
-			return true
-		}
-		if found && matched != f {
-			found = false
-			return false
-		}
-		matched, found = f, true
-		return true
-	}
-	for f := range s.a.edits {
-		if !check(f) {
-			return exact
-		}
-	}
-	for f := range s.a.windows {
-		if !check(f) {
-			return exact
-		}
-	}
-	if found {
-		return matched
-	}
-	return exact
+	return resolveUniqueKey(
+		exact,
+		s.a.edits[exact] != nil || s.a.windows[exact] != nil,
+		func(f outputField) bool { return f.choice == 0 && f.index == 0 && strings.HasSuffix(f.name, suffix) },
+		maps.Keys(s.a.edits), maps.Keys(s.a.windows),
+	)
 }
 
 func (s *streamInspection) remapEventAnnotation(e *schemas.BifrostResponsesStreamResponse) (bool, error) {
