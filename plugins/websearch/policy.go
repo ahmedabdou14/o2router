@@ -57,29 +57,9 @@ type compiledRule struct {
 
 // CompiledPolicy is an immutable compiled snapshot of live-reloadable policy fields.
 type CompiledPolicy struct {
-	mode                   string
-	defaultChain           []string
+	base                   EffectivePolicy
 	llmProviderModes       map[string]string
 	rules                  []compiledRule
-	airgapMode             bool
-	vpcOnly                bool
-	onDenied               string
-	allowUpstreamState     bool
-	allowedDomains         []string
-	blockedDomains         []string
-	gatewayMaxUses         int
-	explicitMaxUses        *int
-	sensitivityRank        map[string]int
-	highestSensitivityRank int
-	defaultSensitivity     string
-	maxSensitivity         string
-	allowClientRaise       bool
-	allowClientOverride    bool
-	allowCodeExecSearch    bool
-	allowWebFetch          *bool
-	allowXSearch           *bool
-	additionalImplicit     []string
-	allowedExtraParams     map[string]bool
 	gatewayRestrictive     bool
 	allowsGatewayExecution bool
 }
@@ -145,29 +125,32 @@ func CompilePolicy(pc PolicyConfig, knownProviders map[string]bool) (*CompiledPo
 		return nil, err
 	}
 	cp := &CompiledPolicy{
-		mode:                   pc.Mode,
-		defaultChain:           slices.Clone(pc.DefaultChain),
-		llmProviderModes:       provModes,
-		rules:                  rules,
-		airgapMode:             pc.AirgapMode,
-		vpcOnly:                pc.VPCOnly,
-		onDenied:               pc.OnDenied,
-		allowUpstreamState:     pc.AllowUpstreamState,
-		allowedDomains:         allowedDomains,
-		blockedDomains:         blockedDomains,
-		gatewayMaxUses:         pc.GatewayMaxUses,
-		explicitMaxUses:        clonePtr(pc.MaxUses),
-		sensitivityRank:        ranks,
-		highestSensitivityRank: max(len(ranks)-1, 0),
-		defaultSensitivity:     strings.ToLower(strings.TrimSpace(pc.DefaultSensitivity)),
-		maxSensitivity:         strings.ToLower(strings.TrimSpace(pc.MaxSensitivity)),
-		allowClientRaise:       *pc.AllowClientRaiseSensitivity,
-		allowClientOverride:    pc.AllowClientOverride,
-		allowCodeExecSearch:    pc.AllowCodeExecutionSearch,
-		allowWebFetch:          clonePtr(pc.AllowWebFetch),
-		allowXSearch:           clonePtr(pc.AllowXSearch),
-		additionalImplicit:     normalizeStringList(pc.AdditionalImplicitSearchModels),
-		allowedExtraParams:     toLowerSet(pc.AllowedExtraParams),
+		base: EffectivePolicy{
+			Mode:                   pc.Mode,
+			Chain:                  slices.Clone(pc.DefaultChain),
+			AirgapMode:             pc.AirgapMode,
+			VPCOnly:                pc.VPCOnly,
+			OnDenied:               pc.OnDenied,
+			AllowUpstreamState:     pc.AllowUpstreamState,
+			AllowedDomains:         allowedDomains,
+			BlockedDomains:         blockedDomains,
+			ExplicitMaxUses:        clonePtr(pc.MaxUses),
+			GatewayMaxUses:         pc.GatewayMaxUses,
+			AllowWebFetch:          clonePtr(pc.AllowWebFetch),
+			AllowXSearch:           clonePtr(pc.AllowXSearch),
+			AllowCodeExecSearch:    pc.AllowCodeExecutionSearch,
+			AllowClientOverride:    pc.AllowClientOverride,
+			AllowClientRaise:       *pc.AllowClientRaiseSensitivity,
+			DefaultSensitivity:     strings.ToLower(strings.TrimSpace(pc.DefaultSensitivity)),
+			MaxSensitivity:         strings.ToLower(strings.TrimSpace(pc.MaxSensitivity)),
+			SensitivityRank:        ranks,
+			HighestSensitivityRank: max(len(ranks)-1, 0),
+			AdditionalImplicit:     normalizeStringList(pc.AdditionalImplicitSearchModels),
+			AllowedExtraParams:     toLowerSet(pc.AllowedExtraParams),
+			HasAnyRestrictiveRule:  slices.ContainsFunc(rules, func(r compiledRule) bool { return r.isRestrictive() }),
+		},
+		llmProviderModes: provModes,
+		rules:            rules,
 	}
 	cp.gatewayRestrictive = cp.computeGatewayRestrictive()
 	cp.allowsGatewayExecution = cp.computeAllowsGatewayExecution()
@@ -219,6 +202,7 @@ func compileRules(in []RuleConfig, knownProviders map[string]bool) ([]compiledRu
 		}
 		out = append(out, cr)
 	}
+	slices.SortStableFunc(out, func(a, b compiledRule) int { return strings.Compare(a.id, b.id) })
 	return out, nil
 }
 
@@ -287,8 +271,7 @@ func parseRuleScope(raw string) (ruleScope, error) {
 }
 
 func (cp *CompiledPolicy) computeGatewayRestrictive() bool {
-	if isPolicyRestrictiveFields(cp.airgapMode, cp.mode, cp.vpcOnly, cp.maxSensitivity,
-		len(cp.allowedDomains) > 0, len(cp.blockedDomains) > 0, cp.explicitMaxUses, cp.allowWebFetch, cp.allowXSearch) {
+	if cp.base.IsRestrictive() || cp.base.HasAnyRestrictiveRule {
 		return true
 	}
 	for _, mode := range cp.llmProviderModes {
@@ -296,15 +279,15 @@ func (cp *CompiledPolicy) computeGatewayRestrictive() bool {
 			return true
 		}
 	}
-	return slices.ContainsFunc(cp.rules, func(r compiledRule) bool { return r.isRestrictive() })
+	return false
 }
 
 func (cp *CompiledPolicy) computeAllowsGatewayExecution() bool {
-	if cp.airgapMode {
+	if cp.base.AirgapMode {
 		return false
 	}
 	isGW := func(m string) bool { return m == ModeNativeWithFallback || m == ModeGatewayOnly }
-	if isGW(cp.mode) {
+	if isGW(cp.base.Mode) {
 		return true
 	}
 	for _, m := range cp.llmProviderModes {
@@ -373,35 +356,17 @@ func (e EffectivePolicy) GatewayBudget() int {
 
 // Evaluate computes the resolved policy for id and targetProvider.
 func (cp *CompiledPolicy) Evaluate(id schemas.Identity, targetProvider string) EffectivePolicy {
-	mode := cp.mode
+	eff := cp.base
 	if m, ok := cp.llmProviderModes[strings.ToLower(strings.TrimSpace(targetProvider))]; ok {
-		mode = m
+		eff.Mode = m
 	}
-	eff := EffectivePolicy{
-		Mode:                   mode,
-		Chain:                  slices.Clone(cp.defaultChain),
-		Denied:                 mode == ModeDeny || cp.airgapMode,
-		AirgapMode:             cp.airgapMode,
-		VPCOnly:                cp.vpcOnly,
-		OnDenied:               cp.onDenied,
-		AllowUpstreamState:     cp.allowUpstreamState,
-		AllowedDomains:         slices.Clone(cp.allowedDomains),
-		BlockedDomains:         slices.Clone(cp.blockedDomains),
-		ExplicitMaxUses:        clonePtr(cp.explicitMaxUses),
-		GatewayMaxUses:         cp.gatewayMaxUses,
-		AllowWebFetch:          clonePtr(cp.allowWebFetch),
-		AllowXSearch:           clonePtr(cp.allowXSearch),
-		AllowCodeExecSearch:    cp.allowCodeExecSearch,
-		AllowClientOverride:    cp.allowClientOverride,
-		AllowClientRaise:       cp.allowClientRaise,
-		DefaultSensitivity:     cp.defaultSensitivity,
-		MaxSensitivity:         cp.maxSensitivity,
-		SensitivityRank:        cp.sensitivityRank,
-		HighestSensitivityRank: cp.highestSensitivityRank,
-		AdditionalImplicit:     cp.additionalImplicit,
-		AllowedExtraParams:     cp.allowedExtraParams,
-		HasAnyRestrictiveRule:  slices.ContainsFunc(cp.rules, func(r compiledRule) bool { return r.isRestrictive() }),
-	}
+	eff.Denied = eff.Mode == ModeDeny || eff.AirgapMode
+	eff.Chain = slices.Clone(eff.Chain)
+	eff.AllowedDomains = slices.Clone(eff.AllowedDomains)
+	eff.BlockedDomains = slices.Clone(eff.BlockedDomains)
+	eff.ExplicitMaxUses = clonePtr(eff.ExplicitMaxUses)
+	eff.AllowWebFetch = clonePtr(eff.AllowWebFetch)
+	eff.AllowXSearch = clonePtr(eff.AllowXSearch)
 	if len(cp.rules) == 0 {
 		return eff
 	}
@@ -522,32 +487,12 @@ func applySelectedRuleFields(eff *EffectivePolicy, rules []compiledRule) {
 	); ok {
 		eff.AllowUpstreamState = up
 	}
-	if ch, ok := selectScopedChain(rules); ok {
+	if ch, ok := selectBestScoped(rules,
+		func(r compiledRule) ([]string, bool) { return slices.Clone(r.chain), len(r.chain) > 0 },
+		intersectChain,
+	); ok {
 		eff.Chain = ch
 	}
-}
-
-func selectScopedChain(rules []compiledRule) ([]string, bool) {
-	var bestScope ruleScope
-	var candidates []compiledRule
-	for _, r := range rules {
-		if len(r.chain) == 0 || r.scope < bestScope {
-			continue
-		}
-		if r.scope > bestScope {
-			bestScope, candidates = r.scope, candidates[:0]
-		}
-		candidates = append(candidates, r)
-	}
-	if len(candidates) == 0 {
-		return nil, false
-	}
-	slices.SortFunc(candidates, func(a, b compiledRule) int { return strings.Compare(a.id, b.id) })
-	chain := slices.Clone(candidates[0].chain)
-	for _, c := range candidates[1:] {
-		chain = intersectChain(chain, c.chain)
-	}
-	return chain, true
 }
 
 type searchModeBits uint8
@@ -754,13 +699,7 @@ func parseAndNormalizeDomain(raw string) (string, error) {
 	if err != nil || ascii == "" {
 		return "", fmt.Errorf("invalid domain %q", raw)
 	}
-	ascii = strings.ToLower(ascii)
-	for label := range strings.SplitSeq(ascii, ".") {
-		if label == "" || label[0] == '-' || label[len(label)-1] == '-' {
-			return "", fmt.Errorf("invalid domain %q: malformed label", raw)
-		}
-	}
-	return ascii, nil
+	return strings.ToLower(ascii), nil
 }
 
 func validateAndNormalizeDomainList(in []string) ([]string, error) {

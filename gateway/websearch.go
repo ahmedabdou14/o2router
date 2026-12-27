@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,7 +14,6 @@ import (
 	"net/url"
 	"reflect"
 	"runtime"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -60,7 +58,6 @@ type pinnedReviewedKeysState struct {
 
 type webSearchRuntime struct {
 	host             websearchbridge.Host
-	bridge           *webSearchBridge
 	cacheGuard       *webSearchCacheGuardPlugin
 	postBuiltin      *webSearchPostBuiltinPlugin
 	syntheticTools   []websearchbridge.SyntheticTool
@@ -71,15 +68,17 @@ type webSearchRuntime struct {
 	hasPIIOutputGate func() bool
 	wsTracker        *realtimeConnTracker
 
-	bootDone atomic.Bool
+	bootDone       atomic.Bool
+	hasConfigStore atomic.Bool
 
 	mu                   sync.Mutex
 	internedProviders    map[*registry.Provider]struct{}
 	internedProviderKeys map[*registry.ProviderKey]struct{}
 	internedMCPClients   map[*registry.MCPClient]struct{}
 	bootKeyAliases       map[string]schemas.KeyAliases
-	bootProviderKeys     map[schemas.ModelProvider]map[string]bootKeyInfo
 }
+
+var _ websearchbridge.Bridge = (*webSearchRuntime)(nil)
 
 func newWebSearchRuntime(host websearchbridge.Host, srv *bifrostserver.BifrostHTTPServer, policy *policyReload, plugins []pluginEntry, log *slog.Logger) *webSearchRuntime {
 	if host == nil {
@@ -103,12 +102,10 @@ func newWebSearchRuntime(host websearchbridge.Host, srv *bifrostserver.BifrostHT
 		internedProviderKeys: make(map[*registry.ProviderKey]struct{}),
 		internedMCPClients:   make(map[*registry.MCPClient]struct{}),
 		bootKeyAliases:       make(map[string]schemas.KeyAliases),
-		bootProviderKeys:     make(map[schemas.ModelProvider]map[string]bootKeyInfo),
 	}
-	ws.bridge = &webSearchBridge{ws: ws}
 	ws.cacheGuard = &webSearchCacheGuardPlugin{ws: ws}
 	ws.postBuiltin = &webSearchPostBuiltinPlugin{ws: ws}
-	host.SetBridge(ws.bridge)
+	host.SetBridge(ws)
 	return ws
 }
 
@@ -162,17 +159,19 @@ func (ws *webSearchRuntime) internProvider(rec *registry.Provider) **struct{} {
 		if ws.isSyntheticInjectedTool(it) {
 			continue
 		}
-		if err := ws.validateOperatorInjectedTool(it, false); err != nil {
+		if err := ws.validateOperatorInjectedTool(it); err != nil {
 			ws.log.Error("o2router: websearch stripped colliding operator injected tool",
 				"provider", string(rec.Name), "tool", effectiveInjectedAlias(it))
 			continue
 		}
 		filtered = append(filtered, it)
 	}
-	for _, s := range ws.syntheticTools {
-		filtered = append(filtered, schemas.InjectedTool{
-			Name: s.Name, MCPClientName: mcp.BifrostMCPClientKey, ToolName: s.Name,
-		})
+	if ws.hasConfigStore.Load() {
+		for _, s := range ws.syntheticTools {
+			filtered = append(filtered, schemas.InjectedTool{
+				Name: s.Name, MCPClientName: mcp.BifrostMCPClientKey, ToolName: s.Name,
+			})
+		}
 	}
 	rec.Config.InjectedTools = filtered
 	return nil
@@ -185,33 +184,12 @@ func (ws *webSearchRuntime) internProviderKey(rec *registry.ProviderKey) **struc
 	k := bootAliasKey(rec.Provider, rec.Key.ID)
 	ws.mu.Lock()
 	if !ws.bootDone.Load() {
-		cloned := cloneKeyAliases(rec.Key.Aliases)
-		ws.bootKeyAliases[k] = cloned
-		ws.recordProviderKeyLocked(rec.Provider, rec.Key, cloned)
+		ws.bootKeyAliases[k] = cloneKeyAliases(rec.Key.Aliases)
 	} else {
-		pinned := cloneKeyAliases(ws.bootKeyAliases[k])
-		rec.Key.Aliases = pinned
-		ws.recordProviderKeyLocked(rec.Provider, rec.Key, pinned)
+		rec.Key.Aliases = cloneKeyAliases(ws.bootKeyAliases[k])
 	}
 	ws.mu.Unlock()
 	return nil
-}
-
-func (ws *webSearchRuntime) recordProviderKeyLocked(provider schemas.ModelProvider, key schemas.Key, aliases schemas.KeyAliases) {
-	byKey := ws.bootProviderKeys[provider]
-	if byKey == nil {
-		byKey = make(map[string]bootKeyInfo)
-		ws.bootProviderKeys[provider] = byKey
-	}
-	vllmModel := ""
-	if key.VLLMKeyConfig != nil {
-		vllmModel = key.VLLMKeyConfig.ModelName
-	}
-	byKey[key.ID] = bootKeyInfo{
-		name: key.Name, enabled: clonePtr(key.Enabled), aliases: aliases,
-		models: slices.Clone(key.Models), blacklisted: slices.Clone(key.BlacklistedModels),
-		vllmModelName: vllmModel,
-	}
 }
 
 func (ws *webSearchRuntime) internMCPClient(rec *registry.MCPClient) **struct{} {
@@ -253,7 +231,7 @@ func isCodeModeToolName(name string) bool {
 	}
 }
 
-func (ws *webSearchRuntime) validateOperatorInjectedTool(it schemas.InjectedTool, hasCodeMode bool) error {
+func (ws *webSearchRuntime) validateOperatorInjectedTool(it schemas.InjectedTool) error {
 	if strings.TrimSpace(it.MCPClientName) == mcp.BifrostMCPClientKey {
 		return fmt.Errorf("injected tool cannot reference reserved MCP client %q", mcp.BifrostMCPClientKey)
 	}
@@ -264,10 +242,44 @@ func (ws *webSearchRuntime) validateOperatorInjectedTool(it schemas.InjectedTool
 	if ws.host != nil && (ws.host.IsSyntheticToolName(alias) || ws.host.IsReservedToolName(alias)) {
 		return fmt.Errorf("injected tool name %q collides with websearch tool", alias)
 	}
-	if !hasCodeMode && isCodeModeToolName(alias) {
+	if isCodeModeToolName(alias) {
 		return fmt.Errorf("injected tool name %q collides with reserved CodeMode tool name", alias)
 	}
 	return nil
+}
+
+func (ws *webSearchRuntime) isReservedMCPTarget(ctx context.Context, id string, includePendingOAuth bool) bool {
+	if ws == nil || id == "" {
+		return false
+	}
+	if id == mcp.BifrostMCPClientKey {
+		return true
+	}
+	if ws.srv == nil || ws.srv.Config == nil {
+		return false
+	}
+	if live := ws.srv.Config.LiveStore; live != nil {
+		if rec, ok := live.Collections.MCPClients.Get(id); ok && mcpIdentityIsReserved(rec.Config.ID, rec.Config.Name) {
+			return true
+		}
+	}
+	store := ws.srv.Config.ConfigStore
+	if store == nil {
+		return false
+	}
+	if row, err := store.GetMCPClientByID(ctx, id); err == nil && row != nil && mcpIdentityIsReserved(row.ClientID, row.Name) {
+		return true
+	}
+	return includePendingOAuth && isReservedOAuthMCPTarget(ctx, store, id)
+}
+
+func isReservedOAuthMCPTarget(ctx context.Context, store configstore.ConfigStore, id string) bool {
+	if oauthCfg, err := store.GetOauthConfigByID(ctx, id); err == nil && oauthCfg != nil &&
+		oauthCfg.MCPClientConfigJSON != nil && oauthConfigTargetsReservedMCP(*oauthCfg.MCPClientConfigJSON) {
+		return true
+	}
+	byOAuth, err := store.GetMCPClientByOauthConfigID(ctx, id)
+	return err == nil && byOAuth != nil && mcpIdentityIsReserved(byOAuth.ClientID, byOAuth.Name)
 }
 
 func isUnsafeSemanticCachePlacement(name string, placement *schemas.PluginPlacement, order *int) bool {
@@ -288,6 +300,7 @@ func (ws *webSearchRuntime) validatePreBootstrap(ctx context.Context, cfg *lib.C
 	if ws == nil || cfg == nil {
 		return nil
 	}
+	ws.hasConfigStore.Store(cfg.ConfigStore != nil)
 	if err := ws.validatePreBootstrapStore(ctx, cfg.ConfigStore); err != nil {
 		return err
 	}
@@ -307,34 +320,29 @@ func (ws *webSearchRuntime) validatePreBootstrapStore(ctx context.Context, store
 	if store == nil {
 		return nil
 	}
-	hasCodeMode, err := ws.validatePreBootstrapMCPClients(ctx, store)
-	if err != nil {
+	if err := ws.validatePreBootstrapMCPClients(ctx, store); err != nil {
 		return err
 	}
 	if err := ws.validatePreBootstrapPendingOAuth(ctx, store); err != nil {
 		return err
 	}
-	if err := ws.validatePreBootstrapProviders(ctx, store, hasCodeMode); err != nil {
+	if err := ws.validatePreBootstrapProviders(ctx, store); err != nil {
 		return err
 	}
 	return ws.validatePreBootstrapPlugins(ctx, store)
 }
 
-func (ws *webSearchRuntime) validatePreBootstrapMCPClients(ctx context.Context, store configstore.ConfigStore) (bool, error) {
+func (ws *webSearchRuntime) validatePreBootstrapMCPClients(ctx context.Context, store configstore.ConfigStore) error {
 	rows, err := store.GetMCPClients(ctx)
 	if err != nil {
-		return false, fmt.Errorf("o2router: websearch inspect mcp clients: %w", err)
+		return fmt.Errorf("o2router: websearch inspect mcp clients: %w", err)
 	}
-	hasCodeMode := false
 	for _, row := range rows {
 		if mcpIdentityIsReserved(row.ClientID, row.Name) {
-			return false, fmt.Errorf("o2router: websearch: MCP client %q uses reserved internal identifier %q", row.Name, mcp.BifrostMCPClientKey)
-		}
-		if row.IsCodeModeClient && !row.Disabled {
-			hasCodeMode = true
+			return fmt.Errorf("o2router: websearch: MCP client %q uses reserved internal identifier %q", row.Name, mcp.BifrostMCPClientKey)
 		}
 	}
-	return hasCodeMode, nil
+	return nil
 }
 
 func (ws *webSearchRuntime) validatePreBootstrapPendingOAuth(ctx context.Context, store configstore.ConfigStore) error {
@@ -372,14 +380,14 @@ func oauthConfigTargetsReservedMCP(rawJSON string) bool {
 		strings.TrimSpace(parsed.ClientID) == mcp.BifrostMCPClientKey
 }
 
-func (ws *webSearchRuntime) validatePreBootstrapProviders(ctx context.Context, store configstore.ConfigStore, hasCodeMode bool) error {
+func (ws *webSearchRuntime) validatePreBootstrapProviders(ctx context.Context, store configstore.ConfigStore) error {
 	providers, err := store.GetProvidersConfig(ctx)
 	if err != nil {
 		return fmt.Errorf("o2router: websearch inspect providers: %w", err)
 	}
 	for name, cfg := range providers {
 		for _, it := range cfg.InjectedTools {
-			if err := ws.validateOperatorInjectedTool(it, hasCodeMode); err != nil {
+			if err := ws.validateOperatorInjectedTool(it); err != nil {
 				return fmt.Errorf("o2router: websearch: provider %q: %w", name, err)
 			}
 		}
@@ -431,26 +439,22 @@ func (ws *webSearchRuntime) postBootstrap() error {
 	}
 	ws.srv.Client.SetTracer(&retryRestoreTracer{Tracer: ws.srv.TracingMiddleware.GetTracer()})
 	// Re-check MaxAgentDepth warning now that ClientSettings are loaded.
-	ws.host.SetBridge(ws.bridge)
+	ws.host.SetBridge(ws)
 	return nil
 }
 
-type webSearchBridge struct{ ws *webSearchRuntime }
-
-var _ websearchbridge.Bridge = (*webSearchBridge)(nil)
-
-func (b *webSearchBridge) CurrentPolicySnapshot() *livepolicy.Snapshot {
-	if b == nil || b.ws == nil || b.ws.policy == nil {
+func (ws *webSearchRuntime) CurrentPolicySnapshot() *livepolicy.Snapshot {
+	if ws == nil || ws.policy == nil {
 		return nil
 	}
-	return b.ws.policy.active.Current()
+	return ws.policy.active.Current()
 }
 
-func (b *webSearchBridge) BaseProvider(_ *schemas.BifrostContext, p schemas.ModelProvider) schemas.ModelProvider {
-	if b == nil || b.ws == nil || b.ws.srv == nil || b.ws.srv.Config == nil || b.ws.srv.Config.LiveStore == nil {
+func (ws *webSearchRuntime) BaseProvider(_ *schemas.BifrostContext, p schemas.ModelProvider) schemas.ModelProvider {
+	if ws == nil || ws.srv == nil || ws.srv.Config == nil || ws.srv.Config.LiveStore == nil {
 		return p
 	}
-	if rec, ok := b.ws.srv.Config.LiveStore.Collections.Providers.Get(string(p)); ok &&
+	if rec, ok := ws.srv.Config.LiveStore.Collections.Providers.Get(string(p)); ok &&
 		rec.Config.CustomProviderConfig != nil && rec.Config.CustomProviderConfig.BaseProviderType != "" {
 		return rec.Config.CustomProviderConfig.BaseProviderType
 	}
@@ -465,19 +469,19 @@ func hasDirectKey(ctx *schemas.BifrostContext) bool {
 	return ok
 }
 
-func (b *webSearchBridge) BootAliases(ctx *schemas.BifrostContext, p schemas.ModelProvider, model string) []websearchbridge.BootAlias {
-	if b == nil || b.ws == nil || p == "" || model == "" || hasDirectKey(ctx) {
+func (ws *webSearchRuntime) BootAliases(ctx *schemas.BifrostContext, p schemas.ModelProvider, model string) []websearchbridge.BootAlias {
+	if ws == nil || p == "" || model == "" || hasDirectKey(ctx) {
 		return nil
 	}
-	keys, _, _ := b.ws.eligibleProviderKeys(ctx, p, b.BaseProvider(ctx, p), model)
+	keys, _, _ := ws.eligibleProviderKeys(ctx, p, ws.BaseProvider(ctx, p), model)
 	return bootAliasesFromKeys(keys, model)
 }
 
-func (b *webSearchBridge) PinReviewedBootAliases(ctx *schemas.BifrostContext, p schemas.ModelProvider, model string) []websearchbridge.BootAlias {
-	if b == nil || b.ws == nil || p == "" || model == "" || hasDirectKey(ctx) {
+func (ws *webSearchRuntime) PinReviewedBootAliases(ctx *schemas.BifrostContext, p schemas.ModelProvider, model string) []websearchbridge.BootAlias {
+	if ws == nil || p == "" || model == "" || hasDirectKey(ctx) {
 		return nil
 	}
-	keys, keyIDs, fromLiveStore := b.ws.eligibleProviderKeys(ctx, p, b.BaseProvider(ctx, p), model)
+	keys, keyIDs, fromLiveStore := ws.eligibleProviderKeys(ctx, p, ws.BaseProvider(ctx, p), model)
 	if ctx != nil && fromLiveStore {
 		if len(keyIDs) == 0 {
 			keyIDs = make([]string, 0, 1)
@@ -494,7 +498,7 @@ func (b *webSearchBridge) PinReviewedBootAliases(ctx *schemas.BifrostContext, p 
 	return bootAliasesFromKeys(keys, model)
 }
 
-func (b *webSearchBridge) RestoreReviewedBootKeys(ctx *schemas.BifrostContext) {
+func (ws *webSearchRuntime) RestoreReviewedBootKeys(ctx *schemas.BifrostContext) {
 	if ctx == nil {
 		return
 	}
@@ -580,23 +584,11 @@ func (f keyEligibilityFilter) matches(id, name string) bool {
 }
 
 func (ws *webSearchRuntime) eligibleProviderKeys(ctx *schemas.BifrostContext, p, baseProvider schemas.ModelProvider, model string) ([]bootKeyInfo, []string, bool) {
-	filter := newKeyEligibilityFilter(ctx)
-	if ws.srv != nil && ws.srv.Config != nil && ws.srv.Config.LiveStore != nil {
-		keys, keyIDs := ws.eligibleLiveStoreKeys(p, baseProvider, model, filter)
-		return keys, keyIDs, true
+	if ws.srv == nil || ws.srv.Config == nil || ws.srv.Config.LiveStore == nil {
+		return nil, []string{}, false
 	}
-	ws.mu.Lock()
-	defer ws.mu.Unlock()
-	byKey := ws.bootProviderKeys[p]
-	keys := make([]bootKeyInfo, 0, len(byKey))
-	keyIDs := make([]string, 0, len(byKey))
-	for id, ki := range byKey {
-		if filter.matches(id, ki.name) && ki.canServeModel(baseProvider, model) {
-			keys = append(keys, ki)
-			keyIDs = append(keyIDs, id)
-		}
-	}
-	return keys, keyIDs, false
+	keys, keyIDs := ws.eligibleLiveStoreKeys(p, baseProvider, model, newKeyEligibilityFilter(ctx))
+	return keys, keyIDs, true
 }
 
 func (ws *webSearchRuntime) eligibleLiveStoreKeys(p, baseProvider schemas.ModelProvider, model string, filter keyEligibilityFilter) ([]bootKeyInfo, []string) {
@@ -652,8 +644,8 @@ func bootAliasFromConfig(ac *schemas.AliasConfig) (websearchbridge.BootAlias, bo
 	return ba, ba.ModelID != "" || ba.ModelName != "" || ba.ModelFamily != ""
 }
 
-func (b *webSearchBridge) ModelCaps(ctx *schemas.BifrostContext, p schemas.ModelProvider, model string) websearchbridge.ModelCapabilities {
-	base := b.BaseProvider(ctx, p)
+func (ws *webSearchRuntime) ModelCaps(ctx *schemas.BifrostContext, p schemas.ModelProvider, model string) websearchbridge.ModelCapabilities {
+	base := ws.BaseProvider(ctx, p)
 	caps := schemas.ResolveModelCaps(base, schemas.ResolveCanonicalModel(nil, model))
 	return websearchbridge.ModelCapabilities{
 		SupportsForcedToolChoice:  caps.SupportsForcedToolChoice,
@@ -661,11 +653,11 @@ func (b *webSearchBridge) ModelCaps(ctx *schemas.BifrostContext, p schemas.Model
 	}
 }
 
-func (b *webSearchBridge) HasPIIOutputGate() bool {
-	return b != nil && b.ws != nil && b.ws.hasPIIOutputGate != nil && b.ws.hasPIIOutputGate()
+func (ws *webSearchRuntime) HasPIIOutputGate() bool {
+	return ws != nil && ws.hasPIIOutputGate != nil && ws.hasPIIOutputGate()
 }
 
-func (b *webSearchBridge) HasExpectedBodySHA256(ctx *schemas.BifrostContext) bool {
+func (ws *webSearchRuntime) HasExpectedBodySHA256(ctx *schemas.BifrostContext) bool {
 	if ctx == nil {
 		return false
 	}
@@ -673,12 +665,12 @@ func (b *webSearchBridge) HasExpectedBodySHA256(ctx *schemas.BifrostContext) boo
 	return digest != ""
 }
 
-func (b *webSearchBridge) HasCodeModeMCPClients() bool {
-	if b == nil || b.ws == nil || b.ws.srv == nil || b.ws.srv.Config == nil || b.ws.srv.Config.LiveStore == nil {
+func (ws *webSearchRuntime) HasCodeModeMCPClients() bool {
+	if ws == nil || ws.srv == nil || ws.srv.Config == nil || ws.srv.Config.LiveStore == nil {
 		return false
 	}
 	found := false
-	b.ws.srv.Config.LiveStore.Collections.MCPClients.Range(func(rec *registry.MCPClient) bool {
+	ws.srv.Config.LiveStore.Collections.MCPClients.Range(func(rec *registry.MCPClient) bool {
 		if !rec.Config.Disabled && rec.Config.IsCodeModeClient {
 			found = true
 			return false
@@ -696,7 +688,7 @@ type cacheOverrideState struct {
 	origKey, origType, origNoStore any
 }
 
-func (b *webSearchBridge) StampCacheIsolation(ctx *schemas.BifrostContext) {
+func (ws *webSearchRuntime) StampCacheIsolation(ctx *schemas.BifrostContext) {
 	if ctx == nil {
 		return
 	}
@@ -710,9 +702,7 @@ func (b *webSearchBridge) StampCacheIsolation(ctx *schemas.BifrostContext) {
 	if prefix == "" {
 		prefix = "o2ws"
 	}
-	var rnd [8]byte
-	_, _ = rand.Read(rnd[:])
-	ctx.SetValue(semanticcache.CacheKey, prefix+":o2ws-nocache-"+hex.EncodeToString(rnd[:]))
+	ctx.SetValue(semanticcache.CacheKey, prefix+":o2ws-nocache-"+rand.Text())
 	ctx.SetValue(semanticcache.CacheTypeKey, semanticcache.CacheTypeDirect)
 	ctx.SetValue(semanticcache.CacheNoStoreKey, true)
 	ctx.SetValue(cacheOverrideStateKey{}, &cacheOverrideState{
@@ -730,7 +720,7 @@ func restoreCtxKey(ctx *schemas.BifrostContext, key any, had bool, orig any) {
 	ctx.ClearValue(key)
 }
 
-func (b *webSearchBridge) RestoreCacheIsolation(ctx *schemas.BifrostContext) {
+func (ws *webSearchRuntime) RestoreCacheIsolation(ctx *schemas.BifrostContext) {
 	if ctx == nil {
 		return
 	}
@@ -744,7 +734,7 @@ func (b *webSearchBridge) RestoreCacheIsolation(ctx *schemas.BifrostContext) {
 	ctx.ClearValue(cacheOverrideStateKey{})
 }
 
-func (b *webSearchBridge) IsCacheIsolated(ctx *schemas.BifrostContext) bool {
+func (ws *webSearchRuntime) IsCacheIsolated(ctx *schemas.BifrostContext) bool {
 	if ctx == nil {
 		return false
 	}
@@ -752,11 +742,11 @@ func (b *webSearchBridge) IsCacheIsolated(ctx *schemas.BifrostContext) bool {
 	return st != nil && !st.restored.Load()
 }
 
-func (b *webSearchBridge) MaxAgentDepth() int {
-	if b == nil || b.ws == nil || b.ws.srv == nil || b.ws.srv.Config == nil {
+func (ws *webSearchRuntime) MaxAgentDepth() int {
+	if ws == nil || ws.srv == nil || ws.srv.Config == nil {
 		return 0
 	}
-	if cs := b.ws.srv.Config.ClientSettings(); cs != nil {
+	if cs := ws.srv.Config.ClientSettings(); cs != nil {
 		return cs.MCPAgentDepth
 	}
 	return 0
@@ -880,20 +870,20 @@ func (s *webSearchDiscoveryStore) DeleteDiscovery(ctx context.Context, client *s
 	return nil
 }
 
+type trackedConn struct {
+	get      func() net.Conn
+	fallback bool
+}
+
 type realtimeConnTracker struct {
-	mu       sync.Mutex
-	nextID   uint64
-	tcpConns map[uint64]weak.Pointer[net.TCPConn]
-	tlsConns map[uint64]weak.Pointer[tls.Conn]
-	fallback map[uint64]net.Conn
+	mu            sync.Mutex
+	nextID        uint64
+	conns         map[uint64]trackedConn
+	fallbackCount int
 }
 
 func newRealtimeConnTracker() *realtimeConnTracker {
-	return &realtimeConnTracker{
-		tcpConns: make(map[uint64]weak.Pointer[net.TCPConn]),
-		tlsConns: make(map[uint64]weak.Pointer[tls.Conn]),
-		fallback: make(map[uint64]net.Conn),
-	}
+	return &realtimeConnTracker{conns: make(map[uint64]trackedConn)}
 }
 
 func (tr *realtimeConnTracker) addLocked(conn net.Conn) (uint64, bool) {
@@ -904,18 +894,31 @@ func (tr *realtimeConnTracker) addLocked(conn net.Conn) (uint64, bool) {
 	id := tr.nextID
 	switch c := conn.(type) {
 	case *net.TCPConn:
-		tr.tcpConns[id] = weak.Make(c)
+		wp := weak.Make(c)
+		tr.conns[id] = trackedConn{get: func() net.Conn {
+			if v := wp.Value(); v != nil {
+				return v
+			}
+			return nil
+		}}
 		runtime.AddCleanup(c, func(entryID uint64) { tr.remove(entryID) }, id)
 		return id, true
 	case *tls.Conn:
-		tr.tlsConns[id] = weak.Make(c)
+		wp := weak.Make(c)
+		tr.conns[id] = trackedConn{get: func() net.Conn {
+			if v := wp.Value(); v != nil {
+				return v
+			}
+			return nil
+		}}
 		runtime.AddCleanup(c, func(entryID uint64) { tr.remove(entryID) }, id)
 		return id, true
 	default:
-		if len(tr.fallback) >= maxFallbackTrackedConns {
+		if tr.fallbackCount >= maxFallbackTrackedConns {
 			return 0, false
 		}
-		tr.fallback[id] = conn
+		tr.fallbackCount++
+		tr.conns[id] = trackedConn{get: func() net.Conn { return conn }, fallback: true}
 		return id, true
 	}
 }
@@ -925,32 +928,24 @@ func (tr *realtimeConnTracker) remove(id uint64) {
 		return
 	}
 	tr.mu.Lock()
-	delete(tr.tcpConns, id)
-	delete(tr.tlsConns, id)
-	delete(tr.fallback, id)
+	if entry, ok := tr.conns[id]; ok {
+		if entry.fallback {
+			tr.fallbackCount--
+		}
+		delete(tr.conns, id)
+	}
 	tr.mu.Unlock()
 }
 
 func (tr *realtimeConnTracker) drainLocked() []net.Conn {
-	out := make([]net.Conn, 0, len(tr.tcpConns)+len(tr.tlsConns)+len(tr.fallback))
-	for _, wp := range tr.tcpConns {
-		if c := wp.Value(); c != nil {
+	out := make([]net.Conn, 0, len(tr.conns))
+	for _, entry := range tr.conns {
+		if c := entry.get(); c != nil {
 			out = append(out, c)
 		}
 	}
-	for _, wp := range tr.tlsConns {
-		if c := wp.Value(); c != nil {
-			out = append(out, c)
-		}
-	}
-	for _, c := range tr.fallback {
-		if c != nil {
-			out = append(out, c)
-		}
-	}
-	clear(tr.tcpConns)
-	clear(tr.tlsConns)
-	clear(tr.fallback)
+	clear(tr.conns)
+	tr.fallbackCount = 0
 	return out
 }
 
@@ -994,7 +989,7 @@ func (g *Gateway) withWebSearchHeaders(next fasthttp.RequestHandler) fasthttp.Re
 			next(ctx)
 			return
 		}
-		input.FromTrustedProxy = peerInTrustedPrefixes(ctx.RemoteAddr(), trusted)
+		input.FromTrustedProxy = netutil.MatchPeer(ctx.RemoteAddr(), trusted)
 		ctx.SetUserValue(websearchctx.EdgeInputKey{}, input)
 		g.guardRealtimeAndWebSocket(ctx, next)
 	}
@@ -1040,32 +1035,6 @@ func deleteWebSearchPrivateHeaders(h *fasthttp.RequestHeader) {
 		h.Del(name)
 		h.Del(bifrostExtraHeaderPref + name)
 	}
-}
-
-func peerInTrustedPrefixes(addr net.Addr, prefixes []netip.Prefix) bool {
-	if len(prefixes) == 0 || addr == nil {
-		return false
-	}
-	var ip netip.Addr
-	switch a := addr.(type) {
-	case *net.TCPAddr:
-		if a != nil {
-			ip, _ = netip.AddrFromSlice(a.IP)
-		}
-	case *net.UDPAddr:
-		if a != nil {
-			ip, _ = netip.AddrFromSlice(a.IP)
-		}
-	default:
-		if host, _, err := net.SplitHostPort(addr.String()); err == nil {
-			ip, _ = netip.ParseAddr(host)
-		}
-	}
-	if !ip.IsValid() {
-		return false
-	}
-	ip = ip.Unmap()
-	return slices.ContainsFunc(prefixes, func(p netip.Prefix) bool { return p.Contains(ip) })
 }
 
 func (g *Gateway) guardRealtimeAndWebSocket(ctx *fasthttp.RequestCtx, next fasthttp.RequestHandler) {

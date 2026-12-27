@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"golang.org/x/text/language"
 )
 
 type wireProtocol uint8
@@ -292,8 +293,10 @@ func normalizeCountryCode(raw string) (string, error) {
 	if c == "" {
 		return "", nil
 	}
-	if len(c) == 2 && c[0] >= 'A' && c[0] <= 'Z' && c[1] >= 'A' && c[1] <= 'Z' {
-		return c, nil
+	if len(c) == 2 {
+		if r, err := language.ParseRegion(c); err == nil && r.IsCountry() {
+			return r.Canonicalize().String(), nil
+		}
 	}
 	return "", fmt.Errorf("invalid country code %q: must be a 2-letter ISO-3166-1 alpha-2 code", raw)
 }

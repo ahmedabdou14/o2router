@@ -1,6 +1,9 @@
 package netutil
 
-import "testing"
+import (
+	"net"
+	"testing"
+)
 
 func TestIsLoopbackHost(t *testing.T) {
 	t.Parallel()
@@ -30,5 +33,22 @@ func TestParseClientCIDRs(t *testing.T) {
 		if _, err := ParseClientCIDRs([]string{catchAll}, true); err == nil {
 			t.Errorf("%q with forbidCatchAll: expected error", catchAll)
 		}
+	}
+}
+
+func TestMatchPeer(t *testing.T) {
+	t.Parallel()
+	prefixes, err := ParseClientCIDRs([]string{"10.0.0.0/8", "127.0.0.1/32"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !MatchPeer(&net.TCPAddr{IP: net.ParseIP("10.1.2.3"), Port: 80}, prefixes) {
+		t.Fatal("expected 10.1.2.3 matched")
+	}
+	if !MatchPeer(&net.TCPAddr{IP: net.ParseIP("::ffff:127.0.0.1"), Port: 80}, prefixes) {
+		t.Fatal("expected IPv4-mapped loopback matched")
+	}
+	if MatchPeer(&net.TCPAddr{IP: net.ParseIP("192.168.1.1"), Port: 80}, prefixes) || MatchPeer(nil, prefixes) {
+		t.Fatal("unexpected peer match")
 	}
 }

@@ -384,19 +384,18 @@ func (p *Plugin) executeBoundedSearch(ctx *schemas.BifrostContext, req *schemas.
 	ch := make(chan backendCallResult, 1)
 	handedOff = true
 	go func() {
+		var res backendCallResult
+		// Hold the semaphore slot until the backend goroutine genuinely exits,
+		// then publish res so callers never observe stale in_flight counts.
 		defer func() {
 			if r := recover(); r != nil {
 				p.logger.Error("websearch backend recovered panic", "tool", modelTool, "panic_type", fmt.Sprintf("%T", r))
-				release()
-				ch <- backendCallResult{err: errors.New("search backend panicked")}
-				return
+				res = backendCallResult{err: errors.New("search backend panicked")}
 			}
-			// Hold the semaphore slot until the backend goroutine genuinely exits.
 			release()
+			ch <- res
 		}()
-		resp, err := p.registry.Execute(callCtx, chain, vpcOnly, searchReq, checkLive, onAttempt)
-		release()
-		ch <- backendCallResult{resp: resp, err: err}
+		res.resp, res.err = p.registry.Execute(callCtx, chain, vpcOnly, searchReq, checkLive, onAttempt)
 	}()
 
 	select {

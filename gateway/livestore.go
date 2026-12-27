@@ -8,6 +8,7 @@ import (
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
+	"github.com/tiendc/go-deepcopy"
 )
 
 // buildLiveStore composes provider_relay and websearch record-claim Interns
@@ -56,79 +57,17 @@ func buildLiveStore(rt *providerRelayRuntime, ws *webSearchRuntime) (*livestore.
 	return live, nil
 }
 
-// cloneKeyAliases deep-clones schemas.KeyAliases, using SecretVar.Clone so
-// unexported env/vault reference fields survive cloning.
+// cloneKeyAliases deep-clones schemas.KeyAliases, preserving unexported
+// SecretVar env/vault reference fields with distinct pointers.
 func cloneKeyAliases(src schemas.KeyAliases) schemas.KeyAliases {
 	if len(src) == 0 {
 		return nil
 	}
-	out := make(schemas.KeyAliases, len(src))
-	for k, v := range src {
-		out[k] = cloneAliasConfig(v)
+	var out schemas.KeyAliases
+	if err := deepcopy.Copy(&out, src); err != nil {
+		panic(fmt.Errorf("o2router: clone key aliases: %w", err))
 	}
 	return out
-}
-
-func cloneAliasConfig(src schemas.AliasConfig) schemas.AliasConfig {
-	out := schemas.AliasConfig{
-		ModelID:               src.ModelID,
-		ModelName:             clonePtr(src.ModelName),
-		ModelFamily:           clonePtr(src.ModelFamily),
-		Description:           src.Description,
-		Region:                cloneSecretVar(src.Region),
-		ProjectID:             cloneSecretVar(src.ProjectID),
-		UseAnthropicEndpoints: clonePtr(src.UseAnthropicEndpoints),
-		UseOpenAIEndpoints:    clonePtr(src.UseOpenAIEndpoints),
-		ServiceTier:           clonePtr(src.ServiceTier),
-	}
-	if a := src.AzureAliasCfg; a != nil {
-		out.AzureAliasCfg = &schemas.AzureAliasCfg{
-			APIVersion:            clonePtr(a.APIVersion),
-			AnthropicVersion:      clonePtr(a.AnthropicVersion),
-			Endpoint:              cloneSecretVar(a.Endpoint),
-			UseSpeechEndpoints:    clonePtr(a.UseSpeechEndpoints),
-			UseVoiceLiveEndpoints: clonePtr(a.UseVoiceLiveEndpoints),
-		}
-	}
-	if v := src.VertexAliasCfg; v != nil {
-		out.VertexAliasCfg = &schemas.VertexAliasCfg{
-			ProjectID:         cloneSecretVar(v.ProjectID),
-			ProjectNumber:     cloneSecretVar(v.ProjectNumber),
-			ForceSingleRegion: clonePtr(v.ForceSingleRegion),
-			VertexEndpoint:    clonePtr(v.VertexEndpoint),
-		}
-	}
-	if b := src.BedrockAliasCfg; b != nil {
-		out.BedrockAliasCfg = &schemas.BedrockAliasCfg{
-			InferenceProfileARN: cloneSecretVar(b.InferenceProfileARN),
-		}
-	}
-	if r := src.ReplicateAliasCfg; r != nil {
-		out.ReplicateAliasCfg = &schemas.ReplicateAliasCfg{
-			UseDeploymentsEndpoint: clonePtr(r.UseDeploymentsEndpoint),
-		}
-	}
-	if b := src.BasetenAliasCfg; b != nil {
-		out.BasetenAliasCfg = &schemas.BasetenAliasCfg{
-			DeploymentURL: cloneSecretVar(b.DeploymentURL),
-		}
-	}
-	return out
-}
-
-func cloneSecretVar(s *schemas.SecretVar) *schemas.SecretVar {
-	if s == nil {
-		return nil
-	}
-	return s.Clone()
-}
-
-func clonePtr[T any](p *T) *T {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
 }
 
 func keyAliasesEqual(a, b schemas.KeyAliases) bool {

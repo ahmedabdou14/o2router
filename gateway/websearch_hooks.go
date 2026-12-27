@@ -73,12 +73,12 @@ func (p *webSearchCacheGuardPlugin) PreLLMHook(ctx *schemas.BifrostContext, req 
 }
 
 func (p *webSearchCacheGuardPlugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
-	if p.ws == nil || p.ws.bridge == nil || ctx == nil {
+	if p.ws == nil || ctx == nil {
 		return resp, bifrostErr, nil
 	}
 	isStream := resp != nil && bifrost.IsStreamRequestType(resp.GetExtraFields().RequestType)
 	if bifrostErr != nil || !isStream || bifrost.IsFinalChunk(ctx) {
-		p.ws.bridge.RestoreCacheIsolation(ctx)
+		p.ws.RestoreCacheIsolation(ctx)
 	}
 	return resp, bifrostErr, nil
 }
