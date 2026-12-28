@@ -1,0 +1,76 @@
+---
+title: Govern and route web search
+description: Enforce airgap, VPC, domain and sensitivity policies on provider-native web search, and execute opt-in gateway-managed search backends with failover.
+---
+
+import ConfigExample from '../../../../components/ConfigExample.astro';
+
+Use `plugins.websearch` to control web search across OpenAI, Anthropic, Gemini, xAI, Perplexity, and Bedrock models. It governs provider-native search tools, blocks hidden or implicit search egress in restricted environments, and optionally runs gateway-managed search backends with ordered failover.
+
+## Example
+
+Allow provider-native web search when the model supports it, fall back to a gateway-managed Brave and SearXNG chain when it does not, and restrict results to two domains.
+
+<ConfigExample id="plugins/websearch" />
+
+## Modes
+
+| Mode | Behavior |
+| --- | --- |
+| `native_with_fallback` | Keeps provider-native web search when the target supports it and policy permits it; otherwise strips native search and runs the gateway-managed chain through the canonical `o2_web_search` tool. |
+| `gateway_only` | Always strips provider-native web search and executes search inside O2 Router through the configured backend chain. |
+| `native_only` | Permits only provider-native web search and never injects gateway-managed search tools. |
+| `deny` | Refuses (or strips when `on_denied: strip`) every web search surface. |
+
+Set `llm_provider_modes` to override the global mode per LLM provider, and use `rules` to override mode, chain, domain filters, sensitivity ceilings, or `airgap_mode` and `vpc_only` per `customer`, `team`, `vk`, or `user`.
+
+## Sovereignty and egress controls
+
+- **`airgap_mode: true`**: blocks all provider-native and gateway-managed web search, including implicit-search models, stored upstream containers or responses, and WebSocket realtime sessions.
+- **`vpc_only: true`**: blocks public provider-native search (stamping `disable_search: true` on Perplexity Chat and Sonar Responses across retries and tool continuations, and rejecting unsuppressible non-Sonar Perplexity Responses models) and runs only gateway backends marked `vpc_safe: true`, which enforce dial-only private egress (`require_private: true`) without ambient proxies or redirects.
+- **Per-request opt-out**: callers can send `X-O2Router-WebSearch: off` to disable both native search and extra gateway tools for a single request.
+- **Sensitivity ceilings**: configure `sensitivity_levels`, `default_sensitivity`, and `max_sensitivity` to block search on confidential or restricted requests. Verified JWT sensitivity claims cannot be lowered by caller headers; when caller headers are trusted (`trusted_proxies` or `allow_client_raise_sensitivity: true`), the highest sensitivity tier across `default_sensitivity`, verified JWT claims, and caller headers applies.
+- **PII protection**: `plugins.websearch` runs at `PreBuiltin` order `-190`, after `plugins.pii` (`-200`), so masked input tokens reach search backends instead of raw PII.
+
+## Citations, sources, and client options
+
+When O2 Router executes a search through a gateway-managed backend, it preserves caller search constraints (`allowed_domains`, `blocked_domains`, `max_uses`, `search_context_size`, `user_location.approximate.country`, `time_range_filter`, Perplexity `search_recency_filter` and `search_domain_filter`, and `openrouter:web_search`). Caller domain lists are intersected with policy allowlists and unioned with policy blocklists; `max_uses` is clamped to the policy ceiling.
+
+When provider-native search runs under domain rules, O2 Router enforces native filters where the upstream wire supports them:
+
+- **OpenAI and Azure Responses** (`web_search`): `allowed_domains` and `external_web_access: false`. OpenAI Chat Completions falls back to gateway search under domain rules.
+- **xAI Responses** (`web_search`): `allowed_domains` (up to 5 domains).
+- **Anthropic** (including Claude models on Azure and Vertex): either `allowed_domains` or `blocked_domains` (not both simultaneously) and `max_uses` on `web_search` and permitted `web_fetch` tools (pinning `web_search_20250305` and `web_fetch_20250910`, stripping 2026-only `use_cache` and `response_inclusion` options unless `allow_code_execution_search: true`).
+- **Gemini and Vertex** (non-Claude models, excluding Interactions agents such as `deep-research-*`, `antigravity-*`, and custom `agent` parameters, which follow Interactions routing and require `allow_web_fetch`): `blocked_domains`.
+- **Perplexity** (Chat and Sonar Responses): `search_domain_filter` allowlist or blocklist (up to 20 domains, preserved across Bifrost retries and tool continuations).
+
+If a provider cannot enforce the effective domain policy natively, `native_with_fallback` automatically routes search through the gateway backend chain and `native_only` returns `403`. When `allow_web_fetch: true` is paired with domain or `max_uses` rules, providers that cannot enforce `web_fetch` filters natively (such as Gemini `url_context` and `openrouter:web_fetch`) are rejected fail-closed. Post-response filtering also strips disallowed URLs and Gemini search entry point HTML from live responses and stored Responses reads and replays (`retrieve`, streaming `retrieve`, `cancel`, `input_items`), covering native citations, search sources, `web_fetch` results, and Gemini URL context metadata.
+
+Gateway search responses include grounded `url_citation` annotations with UTF-8 byte offsets (`start_index`, `end_index`) matching only URLs returned by the sanitized search catalog:
+
+- **Chat Completions** (`/v1/chat/completions`): attaches `url_citation` annotations on `choices[].message.annotations` (unary) and on the finishing `choices[].delta.annotations` chunk (streaming).
+- **Responses** (`/v1/responses`): attaches `url_citation` annotations to `output_text` blocks and adds `web_search_call` items (prepended on unary responses, and appended on streaming `response.completed` events so previously streamed `output_index` values stay intact). Pass `include: ["web_search_call.action.sources"]` to include the full list of fetched URLs on `web_search_call.action.sources`.
+- **Anthropic and Gemini wires** (`/anthropic/v1/messages`, Gemini `generateContent`): on unary responses, populates `web_search_call` sources and cited text spans so Bifrost translates them into Anthropic `server_tool_use` / `web_search_tool_result` / `citations` blocks and Gemini `groundingMetadata`. On streaming Anthropic and Gemini responses, Bifrost's streaming converters do not synthesize separate server-tool SSE frames from `response.completed`.
+
+When `plugins.pii` runs alongside web search, `encrypted_index` fields are preserved and `url_citation` byte offsets are remapped across unary and streaming output redaction and input restoration; citations overlapping a redacted PII span are dropped.
+
+## Backends, failover, and metering
+
+Built-in backend types are `searxng`, `brave`, `tavily`, `exa`, `custom` (HTTPS JSON with dot-path result extraction), and `sdk`. Non-loopback backends require HTTPS by default even when `vpc_safe: true` or `require_private: true` is set; set `allow_http: true` explicitly for plaintext internal endpoints. HTTP `429` and `503` responses with `Retry-After` headers place the rate-limited backend on a temporary per-backend cooldown (capped at 60 seconds, defaulting to 5 seconds on `429`) so subsequent calls fail over immediately to healthy backends in the chain.
+
+Go embedders can register custom search backends or wrap built-in chains using `o2router.WithFactory(websearch.Factory(...))` with `websearch.WithBackend`, `websearch.WrapBackend`, and `websearch.WrapChain`. Return an error wrapped with `websearch.ErrFallback` to continue to the next backend in the chain.
+
+OpenTelemetry metrics are recorded under `o2router.websearch.requests`, `o2router.websearch.backend.calls`, `o2router.websearch.backend.latency`, `o2router.websearch.backend.abandoned`, and `o2router.websearch.in_flight`. When `plugins.usage` is enabled, settled usage events and CloudEvents payloads record both gateway-managed and provider-native search calls in `web_search_calls`.
+
+## Check the result
+
+1. Enable `plugins.websearch` with `O2ROUTER_BRAVE_SEARCH_KEY` set and restart the gateway.
+2. Send a Chat Completions or Responses request with web search enabled against a model without native web search.
+3. Inspect the response headers `X-O2Router-WebSearch-Mode`, `X-O2Router-WebSearch-Provider`, and `X-O2Router-WebSearch-Tool` to confirm the gateway executed the search through `o2_web_search`.
+4. Inspect `GET /api/o2router/status` on the [admin listener](/docs/configuration/#secret-free-inspection-endpoints) under `modules.websearch` for secret-free execution and policy counters.
+
+## Related
+
+- [Mask or block PII](/docs/plugins/pii/)
+- [Configure the MCP guard](/docs/plugins/mcpguard/)
+- [Architecture](/docs/architecture/)

@@ -53,6 +53,7 @@ var (
 	errOutputStream      = errors.New("pii: stream cannot be held for inspection")
 	errOutputPanic       = errors.New("pii: panic during output inspection")
 	errOutputDropped     = errors.New("pii: output already withheld")
+	errOutputSkipChunk   = errors.New("pii: skip dropped annotation event")
 	errOutputTooLong     = errors.New("pii: held output is too long")
 	errOutputReopened    = errors.New("pii: stream went on after it closed a field")
 	errAnalyzerContract  = errors.New("pii: analyzer returned an invalid result")
@@ -175,6 +176,7 @@ type outputAttempt struct {
 	retries   int
 	paused    bool
 	windows   map[outputField]*outputWindow
+	edits     map[outputField]*streamEditLog
 	clean     map[[32]byte]struct{} // texts already inspected
 }
 
@@ -227,6 +229,7 @@ func (p *Plugin) openOutput(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 		stream:  bifrost.IsStreamRequestType(req.RequestType),
 		exempt:  carriesNoText(req.RequestType),
 		windows: map[outputField]*outputWindow{},
+		edits:   map[outputField]*streamEditLog{},
 		clean:   map[[32]byte]struct{}{},
 	}
 	ctx.SetValue(outputAttemptKey{}, a)
@@ -271,6 +274,9 @@ func (p *Plugin) guardOutput(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 		}
 	}()
 	if resp == nil {
+		if isSkipStreamError(bifrostErr) {
+			return nil, bifrostErr
+		}
 		return nil, p.guardError(ctx, a, holder, bifrostErr)
 	}
 	if a == nil || holder == nil || holder.get() == nil {
@@ -280,6 +286,8 @@ func (p *Plugin) guardOutput(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 	switch {
 	case errors.Is(err, errOutputDropped):
 		return nil, droppedChunk()
+	case errors.Is(err, errOutputSkipChunk):
+		return nil, skipStreamChunk()
 	case err != nil:
 		return p.outputFailure(ctx, a, resp, bifrostErr, err)
 	case !g.enforces():
@@ -585,12 +593,13 @@ func (m *Masking) withoutCallerValues(text string, spans []Span) []Span {
 	})
 }
 
-// redactRange returns text[from:to] with every span replaced, and what the spans
-// held. The marker never has the form of a placeholder, or Restore would put a
-// caller's value in its place.
-func redactRange(text string, from, to int, spans []Span) (string, []mappedValue) {
+// redactRangeWithEdits returns text[from:to] with every span replaced, what the
+// spans held, and sorted UTF-8 byte edits relative to from. The marker never
+// has the form of a placeholder, or Restore would put a caller's value in its place.
+func redactRangeWithEdits(text string, from, to int, spans []Span) (string, []mappedValue, []textEdit) {
 	var b strings.Builder
 	var found []mappedValue
+	var edits []textEdit
 	at := from
 	for _, s := range spans {
 		if s.End <= at || s.Start >= to {
@@ -599,19 +608,29 @@ func redactRange(text string, from, to int, spans []Span) (string, []mappedValue
 		if s.Start > at {
 			b.WriteString(text[at:s.Start])
 		}
+		origStart := max(s.Start, at) - from
+		origEnd := min(s.End, to) - from
+		newStart := b.Len()
 		b.WriteString("[REDACTED_" + string(s.Entity) + "]")
+		edits = append(edits, textEdit{origStart: origStart, origEnd: origEnd, newStart: newStart, newEnd: b.Len()})
 		found = append(found, mappedValue{entity: s.Entity, text: text[s.Start:s.End]})
 		at = min(s.End, to)
 	}
 	if len(found) == 0 {
-		return text[from:to], nil
+		return text[from:to], nil, nil
 	}
 	b.WriteString(text[at:to])
-	return b.String(), found
+	return b.String(), found, edits
 }
 
-// cleanedTexts maps each text that held sensitive data to its redacted form.
-type cleanedTexts map[string]string
+// cleanedTexts maps each text that held sensitive data to its redacted form
+// alongside per-string UTF-8 byte edits for citation offset remapping.
+type cleanedTexts struct {
+	replaced map[string]string
+	edits    map[string][]textEdit
+}
+
+func (c cleanedTexts) empty() bool { return len(c.replaced) == 0 }
 
 // cleanTexts inspects texts, including the strings of any JSON document among
 // them, and returns the replacements and what was found.
@@ -628,16 +647,22 @@ func (p *Plugin) cleanTexts(ctx context.Context, m *Masking, texts []string) (cl
 	}
 	spans, err := p.findOutput(ctx, m, units)
 	if err != nil {
-		return nil, nil, err
+		return cleanedTexts{}, nil, err
 	}
-	clean := cleanedTexts{}
+	clean := cleanedTexts{
+		replaced: map[string]string{},
+		edits:    map[string][]textEdit{},
+	}
 	var found []mappedValue
 	for i, u := range units {
 		if len(spans[i]) == 0 {
 			continue
 		}
-		redacted, values := redactRange(u, 0, len(u), spans[i])
-		clean[u] = redacted
+		redacted, values, edits := redactRangeWithEdits(u, 0, len(u), spans[i])
+		clean.replaced[u] = redacted
+		if len(edits) > 0 {
+			clean.edits[u] = edits
+		}
 		found = append(found, values...)
 	}
 	return clean, found, nil
@@ -661,7 +686,7 @@ func eachUnit(text string, depth int, fn func(string)) {
 }
 
 func (c cleanedTexts) rebuild(text string) string {
-	if len(c) == 0 {
+	if c.empty() {
 		return text
 	}
 	return c.rebuildAt(text, 0)
@@ -683,7 +708,7 @@ func (c cleanedTexts) rebuildAt(text string, depth int) string {
 		}
 		return text
 	}
-	if out, ok := c[unescapeJSON(text)]; ok {
+	if out, ok := c.replaced[unescapeJSON(text)]; ok {
 		return out
 	}
 	return text

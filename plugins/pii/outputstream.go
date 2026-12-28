@@ -3,8 +3,10 @@ package pii
 import (
 	"bytes"
 	"cmp"
+	"maps"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -113,12 +115,92 @@ type streamInspection struct {
 	m        *Masking
 	windowed map[string]bool
 	pushed   map[outputField]bool // fields this chunk has text for
+	pending  map[carryKey]string  // unreleased redacted text previewed for mid-stream annotations
 	held     bool                 // text arrived and none of it may be sent yet
+}
+
+func (s *streamInspection) recordStreamEdits(f outputField, origSegLen, newSegLen int, edits []textEdit) {
+	if s.p.output.mode != OutputRedact {
+		return
+	}
+	if s.a.edits == nil {
+		s.a.edits = map[outputField]*streamEditLog{}
+	}
+	log := s.a.edits[f]
+	if log == nil {
+		log = &streamEditLog{}
+		s.a.edits[f] = log
+	}
+	log.record(origSegLen, newSegLen, edits)
+}
+
+func (s *streamInspection) effectiveStreamEdits(f outputField) ([]textEdit, int, string, error) {
+	log := s.a.edits[f]
+	w := s.a.windows[f]
+	if w == nil || w.released >= len(w.raw) {
+		edits, newLen := log.withPending(0, nil)
+		return edits, newLen, "", nil
+	}
+	pendingOut, segEdits, err := s.previewWindowRedaction(w)
+	if err != nil {
+		return nil, 0, "", err
+	}
+	edits, newLen := log.withPending(len(pendingOut), segEdits)
+	return edits, newLen, pendingOut, nil
+}
+
+func (s *streamInspection) previewWindowRedaction(w *outputWindow) (string, []textEdit, error) {
+	origSegLen := len(w.raw) - w.released
+	if origSegLen <= 0 {
+		return "", nil, nil
+	}
+	if w.whole {
+		out, _, edits, err := s.previewWholeWindowRedaction(w, origSegLen)
+		return out, edits, err
+	}
+	text := string(w.raw)
+	spans, err := s.p.findOutput(s.ctx, s.m, []string{text})
+	if err != nil {
+		return "", nil, err
+	}
+	out, _, edits := redactRangeWithEdits(text, w.released, len(w.raw), spans[0])
+	return out, edits, nil
+}
+
+func (s *streamInspection) previewWholeWindowRedaction(w *outputWindow, origSegLen int) (string, []mappedValue, []textEdit, error) {
+	before, text := unescapeJSON(string(w.raw[:w.released])), string(w.raw[w.released:])
+	if before == "" {
+		clean, found, err := s.p.cleanTexts(s.ctx, s.m, []string{text})
+		if err != nil {
+			return "", nil, nil, err
+		}
+		out := clean.rebuild(text)
+		if len(found) == 0 {
+			return out, nil, nil, nil
+		}
+		if es := clean.edits[text]; len(es) > 0 && out == clean.replaced[text] {
+			return out, found, es, nil
+		}
+		return out, found, []textEdit{{origStart: 0, origEnd: origSegLen, newStart: 0, newEnd: len(out)}}, nil
+	}
+	plain := before + unescapeJSON(text)
+	spans, err := s.p.findOutput(s.ctx, s.m, []string{plain})
+	if err != nil {
+		return "", nil, nil, err
+	}
+	out, found, edits := redactRangeWithEdits(plain, len(before), len(plain), spans[0])
+	if len(found) == 0 {
+		return text, nil, nil, nil
+	}
+	if len(plain)-len(before) == origSegLen {
+		return out, found, edits, nil
+	}
+	return out, found, []textEdit{{origStart: 0, origEnd: origSegLen, newStart: 0, newEnd: len(out)}}, nil
 }
 
 // release returns the text of w that is now safe to send, or all of it when the
 // field has ended.
-func (s *streamInspection) release(w *outputWindow, ended bool) (string, error) {
+func (s *streamInspection) release(f outputField, w *outputWindow, ended bool) (string, error) {
 	end := len(w.raw)
 	if !ended {
 		stride := outputStrideLocal
@@ -132,7 +214,7 @@ func (s *streamInspection) release(w *outputWindow, ended bool) (string, error) 
 		w.judged = w.boundary
 	}
 	if w.whole {
-		return s.releaseWhole(w)
+		return s.releaseWhole(f, w)
 	}
 	text := string(w.raw)
 	spans, err := s.p.findOutput(s.ctx, s.m, []string{text})
@@ -153,42 +235,36 @@ func (s *streamInspection) release(w *outputWindow, ended bool) (string, error) 
 	if end <= w.released {
 		return "", nil
 	}
-	out, found := redactRange(text, w.released, end, spans[0])
+	origSegLen := end - w.released
+	out, found, edits := redactRangeWithEdits(text, w.released, end, spans[0])
 	if err := s.p.reportFindings(s.r, found); err != nil {
 		return "", err
 	}
+	s.recordStreamEdits(f, origSegLen, len(out), edits)
 	w.advance(end)
 	return out, nil
 }
 
 // rest returns everything w still holds, because its field has ended.
-func (s *streamInspection) rest(w *outputWindow) (string, error) {
+func (s *streamInspection) rest(f outputField, w *outputWindow) (string, error) {
 	if w.released == len(w.raw) {
 		return "", nil
 	}
-	return s.release(w, true)
+	return s.release(f, w, true)
 }
 
-func (s *streamInspection) releaseWhole(w *outputWindow) (string, error) {
-	before, text := unescapeJSON(string(w.raw[:w.released])), string(w.raw[w.released:])
+func (s *streamInspection) releaseWhole(f outputField, w *outputWindow) (string, error) {
+	origSegLen := len(w.raw) - w.released
+	out, found, edits, err := s.previewWholeWindowRedaction(w, origSegLen)
 	w.advance(len(w.raw))
-	if before == "" {
-		clean, found, err := s.p.cleanTexts(s.ctx, s.m, []string{text})
-		if err != nil {
-			return "", err
-		}
-		return clean.rebuild(text), s.p.reportFindings(s.r, found)
-	}
-	plain := before + unescapeJSON(text)
-	spans, err := s.p.findOutput(s.ctx, s.m, []string{plain})
 	if err != nil {
 		return "", err
 	}
-	out, found := redactRange(plain, len(before), len(plain), spans[0])
-	if len(found) == 0 {
-		return text, nil
+	if err := s.p.reportFindings(s.r, found); err != nil {
+		return "", err
 	}
-	return out, s.p.reportFindings(s.r, found)
+	s.recordStreamEdits(f, origSegLen, len(out), edits)
+	return out, nil
 }
 
 func (s *streamInspection) window(f outputField) *outputWindow {
@@ -218,10 +294,11 @@ func (s *streamInspection) push(f outputField, text *string) (*string, error) {
 		}
 		s.p.recordOutputError(s.ctx, errOutputTooLong)
 		out := string(w.raw[w.released:])
+		s.recordStreamEdits(f, len(out), len(out), nil)
 		w.advance(len(w.raw))
 		return &out, nil
 	}
-	out, err := s.release(w, false)
+	out, err := s.release(f, w, false)
 	s.held = s.held || *text != "" && out == ""
 	return &out, err
 }
@@ -277,9 +354,38 @@ func (s *streamInspection) choices(in []schemas.BifrostResponseChoice, final boo
 		}
 	}
 	for i := range out {
+		if err := s.remapChoiceCitations(&out[i]); err != nil {
+			return nil, err
+		}
 		s.markWindowed(&out[i])
 	}
 	return out, nil
+}
+
+func (s *streamInspection) remapChoiceCitations(c *schemas.BifrostResponseChoice) error {
+	if s.p.output.mode != OutputRedact || c.ChatStreamResponseChoice == nil || c.Delta == nil || len(c.Delta.Annotations) == 0 {
+		return nil
+	}
+	f := outputField{choice: c.Index, name: fieldContent}
+	edits, newLen, pending, err := s.effectiveStreamEdits(f)
+	if err != nil {
+		return err
+	}
+	if pending != "" {
+		if s.pending == nil {
+			s.pending = map[carryKey]string{}
+		}
+		s.pending[carryKey{field: "choice" + strconv.Itoa(c.Index) + "." + fieldContent}] = pending
+	}
+	next, changed := remapChatAnnotations(c.Delta.Annotations, edits, newLen, true)
+	if !changed {
+		return nil
+	}
+	sc, d := *c.ChatStreamResponseChoice, *c.Delta
+	d.Annotations = next
+	sc.Delta = &d
+	c.ChatStreamResponseChoice = &sc
+	return nil
 }
 
 func (s *streamInspection) choice(c *schemas.BifrostResponseChoice) (err error) {
@@ -340,7 +446,7 @@ func (s *streamInspection) flushEarlier(c *schemas.BifrostResponseChoice) error 
 		return f.choice == c.Index && chatPhase(f.name) < phase && !s.pushed[f] && w.released < len(w.raw)
 	}) {
 		w := s.a.windows[f]
-		rest, err := s.rest(w)
+		rest, err := s.rest(f, w)
 		if err != nil {
 			return err
 		}
@@ -381,7 +487,7 @@ func (s *streamInspection) reasoningDetails(choice int, d *schemas.ChatStreamRes
 			if !signed(*r) || !holdsKind(*r, w.kind) {
 				continue
 			}
-			rest, err := s.rest(w)
+			rest, err := s.rest(f, w)
 			if err != nil {
 				return err
 			}
@@ -420,7 +526,7 @@ func (s *streamInspection) finishChoice(c *schemas.BifrostResponseChoice, final 
 	for _, f := range s.fields(func(f outputField, _ *outputWindow) bool { return f.choice == c.Index }) {
 		w := s.a.windows[f]
 		w.closed = true
-		rest, err := s.rest(w)
+		rest, err := s.rest(f, w)
 		if err != nil {
 			return err
 		}
@@ -537,6 +643,9 @@ func (s *streamInspection) event(in *schemas.BifrostResponsesStreamResponse, fin
 		*text = out
 		s.windowed[*out] = true
 		if !final {
+			if _, err := s.remapEventAnnotation(&e); err != nil {
+				return nil, nil, err
+			}
 			return &e, nil, nil
 		}
 	}
@@ -545,7 +654,54 @@ func (s *streamInspection) event(in *schemas.BifrostResponsesStreamResponse, fin
 		return &e, nil, nil
 	}
 	tails, err := s.closeFields(&e, in, final)
-	return &e, tails, err
+	if err != nil {
+		return nil, nil, err
+	}
+	droppedAnn, err := s.remapEventAnnotation(&e)
+	if err != nil {
+		return nil, nil, err
+	}
+	if droppedAnn && !final && len(tails) == 0 && e.Type == schemas.ResponsesStreamResponseTypeOutputTextAnnotationAdded {
+		return nil, nil, errOutputSkipChunk
+	}
+	return &e, tails, nil
+}
+
+func (s *streamInspection) resolveResponsesField(e *schemas.BifrostResponsesStreamResponse) outputField {
+	exact := outputField{name: responsesKey(e)}
+	suffix := responsesIndexSuffix(e)
+	return resolveUniqueKey(
+		exact,
+		s.a.edits[exact] != nil || s.a.windows[exact] != nil,
+		func(f outputField) bool { return f.choice == 0 && f.index == 0 && strings.HasSuffix(f.name, suffix) },
+		maps.Keys(s.a.edits), maps.Keys(s.a.windows),
+	)
+}
+
+func (s *streamInspection) remapEventAnnotation(e *schemas.BifrostResponsesStreamResponse) (bool, error) {
+	if s.p.output.mode != OutputRedact || e.Annotation == nil || e.Annotation.Type != urlCitationType {
+		return false, nil
+	}
+	f := s.resolveResponsesField(e)
+	edits, newLen, pending, err := s.effectiveStreamEdits(f)
+	if err != nil {
+		return false, err
+	}
+	if pending != "" {
+		if s.pending == nil {
+			s.pending = map[carryKey]string{}
+		}
+		s.pending[carryKey{field: f.name}] = pending
+	}
+	remapped, changed, keep := remapResponsesAnnotation(e.Annotation, edits, newLen, true)
+	if !keep {
+		e.Annotation = nil
+		return true, nil
+	}
+	if changed {
+		e.Annotation = remapped
+	}
+	return false, nil
 }
 
 // closeFields takes the rest of every field that e, the cleaned copy of in, ends.
@@ -555,7 +711,7 @@ func (s *streamInspection) closeFields(e, in *schemas.BifrostResponsesStreamResp
 		w := s.a.windows[f]
 		// Without an item ID the key can come back for another item.
 		w.closed = w.closed || e.ItemID != nil && *e.ItemID != "" && responsesKey(e) == f.name
-		rest, err := s.rest(w)
+		rest, err := s.rest(f, w)
 		switch {
 		case err != nil:
 			return nil, err
@@ -707,6 +863,7 @@ func (a *outputAttempt) startRetry(ctx *schemas.BifrostContext) {
 // discard drops held text. The caller holds a.mu.
 func (a *outputAttempt) discard(ctx *schemas.BifrostContext) {
 	clear(a.windows)
+	clear(a.edits)
 	a.resume(ctx)
 }
 
@@ -733,4 +890,12 @@ func droppedChunk() *schemas.BifrostError {
 	err := outputError(http.StatusUnprocessableEntity, outputCodeBlocked, "The model response was withheld.")
 	err.StreamControl = &schemas.StreamControl{SkipStream: new(true)}
 	return err
+}
+
+func skipStreamChunk() *schemas.BifrostError {
+	return &schemas.BifrostError{StreamControl: &schemas.StreamControl{SkipStream: new(true)}}
+}
+
+func isSkipStreamError(err *schemas.BifrostError) bool {
+	return err != nil && err.StreamControl != nil && err.StreamControl.SkipStream != nil && *err.StreamControl.SkipStream
 }

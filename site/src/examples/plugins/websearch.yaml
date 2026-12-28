@@ -1,0 +1,17 @@
+plugins:
+  websearch:
+    enabled: true
+    mode: native_with_fallback
+    default_chain: [brave, searxng]
+    allowed_domains: [docs.example.com, status.example.com]
+    search_providers:
+      brave:
+        type: brave
+        api_key: env.O2ROUTER_BRAVE_SEARCH_KEY
+        timeout: 8s
+      searxng:
+        type: searxng
+        url: https://search.internal.example/search
+        vpc_safe: true
+        require_private: true
+        timeout: 8s

@@ -30,7 +30,7 @@ With no `o2router.yaml`, every plugin and the admin listener stay off, and `edge
 client
   -> edge (edge guard: /livez, /readyz, route table, body budget, header and CIDR checks)
   -> HTTPTransportPreAuthHook: jwtauth, then apikeys
-  -> PreBuiltin plugins: scrub, routing, pii
+  -> PreBuiltin plugins: scrub, routing, pii, websearch
   -> built-in governance, logging, semantic cache, telemetry
   -> PostBuiltin plugins: compaction, limits, cachesalt, mcpguard, usage
   -> provider
@@ -49,11 +49,12 @@ Plugins run in ascending order inside each placement on the way in, and in rever
 | 3 | `plugins.apikeys` | `PreBuiltin` | `-950` | Verifies `sk-inl-` keys after `jwtauth` and installs the key's Grant before governance reads it |
 | 4 | `plugins.routing` | `PreBuiltin` | `-300` | Rewrites targets and fallback chains before other plugins see them |
 | 5 | `plugins.pii` | `PreBuiltin` | `-200` | Masks PII before built-in logging and caching |
-| 6 | `plugins.compaction` | `PostBuiltin` | `-510` | Checks configured fallback context budgets before downstream limits and usage |
-| 7 | `plugins.limits` | `PostBuiltin` | `-500` | Runs after governance resolves key, team, and customer |
-| 8 | `plugins.cachesalt` | `PostBuiltin` | `-450` | Stamps the tenant cache salt and enforces ZDR async blocking after governance |
-| 9 | `plugins.mcpguard` | `PostBuiltin` | `-400` | Routes MCP connections through the SSRF relay and applies tool allowlists |
-| 10 | `plugins.usage` | `PostBuiltin` | `math.MaxInt` | Innermost, so it sees resolved model names and final token usage |
+| 6 | `plugins.websearch` | `PreBuiltin` | `-190` | Enforces fail-closed search policy, isolates semantic cache, and executes gateway search backends |
+| 7 | `plugins.compaction` | `PostBuiltin` | `-510` | Checks configured fallback context budgets before downstream limits and usage |
+| 8 | `plugins.limits` | `PostBuiltin` | `-500` | Runs after governance resolves key, team, and customer |
+| 9 | `plugins.cachesalt` | `PostBuiltin` | `-450` | Stamps the tenant cache salt and enforces ZDR async blocking after governance |
+| 10 | `plugins.mcpguard` | `PostBuiltin` | `-400` | Routes MCP connections through the SSRF relay and applies tool allowlists |
+| 11 | `plugins.usage` | `PostBuiltin` | `math.MaxInt` | Innermost, so it sees resolved model names and final token usage |
 
 With [live policy](/docs/settings/process-and-egress/#reload-policy-without-restarting) on, the gateway also runs its own `o2router.policy` hook before `scrub`. It fixes the policy revision for each request and never touches a response.
 

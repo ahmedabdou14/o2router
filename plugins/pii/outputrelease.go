@@ -232,7 +232,7 @@ func (p *Plugin) inspectOutput(ctx *schemas.BifrostContext, a *outputAttempt, ho
 	if out, err = p.inspectFields(ctx, a, &holder.release, m, out, s.windowed); err != nil || !p.output.enforces() {
 		return out, err
 	}
-	out = p.restoreOutput(ctx, out)
+	out = p.restoreOutputPending(ctx, out, s.pending)
 	if !a.stream {
 		return out, holder.release.attestTexts(out)
 	}
@@ -371,7 +371,7 @@ func (p *Plugin) releaseAdded(ctx *schemas.BifrostContext, holder *maskingHolder
 		replaceBody(resp, refusal)
 		return
 	}
-	if len(clean) == 0 {
+	if clean.empty() {
 		return
 	}
 	v, err := decodeOutput(resp.Body)

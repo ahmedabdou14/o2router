@@ -47,6 +47,7 @@ require (
 	golang.org/x/sys v0.51.0
 	golang.org/x/text v0.44.0
 	google.golang.org/protobuf v1.36.12
+	mvdan.cc/xurls/v2 v2.7.0
 )
 
 require (
