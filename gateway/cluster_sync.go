@@ -31,11 +31,12 @@ const resubscribeDelay = time.Second
 // It exists only when clustering is on with a bus other than noop, so a
 // standalone gateway starts no goroutine and wraps no handler.
 type clusterSync struct {
-	srv    *bifrostserver.BifrostHTTPServer
-	bus    cluster.EventBus
-	nodeID string
-	log    *slog.Logger
-	stats  *syncStats
+	srv       *bifrostserver.BifrostHTTPServer
+	bus       cluster.EventBus
+	nodeID    string
+	log       *slog.Logger
+	stats     *syncStats
+	webSearch *webSearchRuntime
 
 	config    bool
 	reconcile time.Duration
@@ -255,6 +256,7 @@ func (g *Gateway) newClusterSync(passphrase string) error {
 	s := &clusterSync{
 		srv: g.srv, bus: g.bus, nodeID: g.nodeID, log: g.log,
 		stats:     newSyncStats(g.opts.meter),
+		webSearch: g.webSearch,
 		config:    c != nil && c.ConfigStore != nil,
 		reconcile: g.clusterCfg.ReconcileInterval,
 		cursors:   g.cursors,

@@ -358,6 +358,9 @@ func (s *clusterSync) resyncMCPClients(ctx context.Context) error {
 		s.srv.Config.ConfigStore.GetMCPClients, func(r *tables.TableMCPClient) string { return r.ClientID },
 		func(id string) error { return s.syncMCPClient(ctx, id, false, false) },
 		func(id string) error {
+			if s.isReservedWebSearchMCPClient(ctx, id) {
+				return nil
+			}
 			err := s.syncMCPClient(ctx, id, true, false)
 			s.evictMCPClientCaches(ctx, id)
 			return err
@@ -388,6 +391,9 @@ func (s *clusterSync) resyncVirtualMCPs(ctx context.Context) error {
 // refill from the store on next use.
 func (s *clusterSync) resyncMCPCaches(ctx context.Context) error {
 	for _, id := range held(s.live().MCPClients, registry.MCPClientID) {
+		if s.isReservedWebSearchMCPClient(ctx, id) {
+			continue
+		}
 		s.evictMCPClientCaches(ctx, id)
 	}
 	return s.srv.ReloadVirtualKeys(ctx, held(s.live().VirtualKeys, func(v *registry.VirtualKey) string { return v.ID }), peerRefresh...)

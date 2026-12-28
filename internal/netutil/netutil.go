@@ -4,7 +4,9 @@ package netutil
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
+	"slices"
 	"strings"
 )
 
@@ -39,4 +41,31 @@ func ParseClientCIDRs(raw []string, forbidCatchAll bool) ([]netip.Prefix, error)
 		out = append(out, p)
 	}
 	return out, nil
+}
+
+// MatchPeer reports whether addr's unmapped IP falls within any prefix in prefixes.
+func MatchPeer(addr net.Addr, prefixes []netip.Prefix) bool {
+	if len(prefixes) == 0 || addr == nil {
+		return false
+	}
+	var ip netip.Addr
+	switch a := addr.(type) {
+	case *net.TCPAddr:
+		if a != nil {
+			ip, _ = netip.AddrFromSlice(a.IP)
+		}
+	case *net.UDPAddr:
+		if a != nil {
+			ip, _ = netip.AddrFromSlice(a.IP)
+		}
+	default:
+		if host, _, err := net.SplitHostPort(addr.String()); err == nil {
+			ip, _ = netip.ParseAddr(host)
+		}
+	}
+	if !ip.IsValid() {
+		return false
+	}
+	ip = ip.Unmap()
+	return slices.ContainsFunc(prefixes, func(p netip.Prefix) bool { return p.Contains(ip) })
 }

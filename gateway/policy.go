@@ -133,7 +133,11 @@ func (g *Gateway) ReloadPolicy(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return p.publish(ctx, cfg, false)
+	if err := p.publish(ctx, cfg, false); err != nil {
+		return err
+	}
+	g.closeRealtimeConnsIfRestrictive()
+	return nil
 }
 
 func (p *policyReload) pin(next fasthttp.RequestHandler) fasthttp.RequestHandler {

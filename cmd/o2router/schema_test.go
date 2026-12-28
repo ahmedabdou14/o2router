@@ -30,6 +30,7 @@ import (
 	"github.com/ahmedabdou14/o2router/plugins/routing"
 	"github.com/ahmedabdou14/o2router/plugins/scrub"
 	"github.com/ahmedabdou14/o2router/plugins/usage"
+	"github.com/ahmedabdou14/o2router/plugins/websearch"
 )
 
 var updateSchema = flag.Bool("update", false, "rewrite the published o2router.yaml schema")
@@ -44,6 +45,7 @@ var pluginConfigs = map[string]reflect.Type{
 	"routing":    reflect.TypeFor[routing.Config](),
 	"compaction": reflect.TypeFor[compaction.Config](),
 	"pii":        reflect.TypeFor[pii.Config](),
+	"websearch":  reflect.TypeFor[websearch.Config](),
 	"limits":     reflect.TypeFor[limits.Config](),
 	"cachesalt":  reflect.TypeFor[cachesalt.Config](),
 	"mcpguard":   reflect.TypeFor[mcpguard.Config](),

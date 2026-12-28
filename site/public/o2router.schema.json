@@ -1462,6 +1462,356 @@
           },
           "additionalProperties": false
         },
+        "websearch": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "allow_webrtc_realtime": {
+              "type": "boolean"
+            },
+            "search_providers": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string"
+                  },
+                  "url": {
+                    "type": "string"
+                  },
+                  "api_key": {
+                    "type": "string"
+                  },
+                  "timeout": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ],
+                    "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+                  },
+                  "allow_http": {
+                    "type": "boolean"
+                  },
+                  "allow_private": {
+                    "type": "boolean"
+                  },
+                  "require_private": {
+                    "type": "boolean"
+                  },
+                  "vpc_safe": {
+                    "type": "boolean"
+                  },
+                  "headers": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    }
+                  },
+                  "method": {
+                    "type": "string"
+                  },
+                  "auth": {
+                    "type": "string"
+                  },
+                  "query_param": {
+                    "type": "string"
+                  },
+                  "results_path": {
+                    "type": "string"
+                  },
+                  "title_path": {
+                    "type": "string"
+                  },
+                  "url_path": {
+                    "type": "string"
+                  },
+                  "snippet_path": {
+                    "type": "string"
+                  },
+                  "date_path": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "tools": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  },
+                  "chain": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "allowed_domains": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "blocked_domains": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "max_uses": {
+                    "type": [
+                      "null",
+                      "integer"
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "max_results": {
+              "type": "integer"
+            },
+            "max_output_bytes": {
+              "type": "integer"
+            },
+            "per_call_timeout": {
+              "type": [
+                "string",
+                "integer"
+              ],
+              "description": "Go duration such as 30s or 1h30m, or integer nanoseconds"
+            },
+            "max_concurrent_searches": {
+              "type": "integer"
+            },
+            "mode": {
+              "type": "string"
+            },
+            "default_chain": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "string"
+              }
+            },
+            "llm_provider_modes": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "rules": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "object",
+                "properties": {
+                  "scope": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "mode": {
+                    "type": "string"
+                  },
+                  "chain": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "deny": {
+                    "type": "boolean"
+                  },
+                  "airgap_mode": {
+                    "type": "boolean"
+                  },
+                  "vpc_only": {
+                    "type": "boolean"
+                  },
+                  "on_denied": {
+                    "type": "string"
+                  },
+                  "allow_upstream_state": {
+                    "type": [
+                      "null",
+                      "boolean"
+                    ]
+                  },
+                  "default_sensitivity": {
+                    "type": "string"
+                  },
+                  "max_sensitivity": {
+                    "type": "string"
+                  },
+                  "allowed_domains": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "blocked_domains": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "max_uses": {
+                    "type": [
+                      "null",
+                      "integer"
+                    ]
+                  },
+                  "allow_web_fetch": {
+                    "type": [
+                      "null",
+                      "boolean"
+                    ]
+                  },
+                  "allow_x_search": {
+                    "type": [
+                      "null",
+                      "boolean"
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "airgap_mode": {
+              "type": "boolean"
+            },
+            "vpc_only": {
+              "type": "boolean"
+            },
+            "on_denied": {
+              "type": "string"
+            },
+            "allow_upstream_state": {
+              "type": "boolean"
+            },
+            "allowed_domains": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "string"
+              }
+            },
+            "blocked_domains": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "string"
+              }
+            },
+            "gateway_max_uses": {
+              "type": "integer"
+            },
+            "max_uses": {
+              "type": [
+                "null",
+                "integer"
+              ]
+            },
+            "sensitivity_levels": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "string"
+              }
+            },
+            "default_sensitivity": {
+              "type": "string"
+            },
+            "max_sensitivity": {
+              "type": "string"
+            },
+            "allow_client_raise_sensitivity": {
+              "type": [
+                "null",
+                "boolean"
+              ]
+            },
+            "allow_client_override": {
+              "type": "boolean"
+            },
+            "allow_code_execution_search": {
+              "type": "boolean"
+            },
+            "allow_web_fetch": {
+              "type": [
+                "null",
+                "boolean"
+              ]
+            },
+            "allow_x_search": {
+              "type": [
+                "null",
+                "boolean"
+              ]
+            },
+            "additional_implicit_search_models": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "string"
+              }
+            },
+            "allowed_extra_params": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
         "compaction": {
           "type": "object",
           "properties": {
