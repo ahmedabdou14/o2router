@@ -244,8 +244,8 @@ func TestWebSearchLiveStoreAndAdminGuards(t *testing.T) {
 func TestRetryRestoreTracerRestoresOnConvertorSpan(t *testing.T) {
 	t.Parallel()
 
-	inner := tracing.NewTracer(nil, nil, nil)
-	tr := &retryRestoreTracer{Tracer: inner}
+	tr := &retryRestoreTracer{Tracer: tracing.NewTracer(nil, nil, sharedBifrostLogger)}
+	t.Cleanup(tr.Stop)
 
 	extra := map[string]any{}
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)

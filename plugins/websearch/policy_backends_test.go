@@ -436,6 +436,48 @@ func TestBuiltinHTTPBackends(t *testing.T) {
 	})
 }
 
+func TestBackendRejectedCredentialsFailOver(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		status       int
+		wantFailover bool
+	}{
+		{status: http.StatusUnauthorized, wantFailover: true},
+		{status: http.StatusForbidden, wantFailover: true},
+		{status: http.StatusBadRequest},
+	}
+	for _, tt := range tests {
+		t.Run(http.StatusText(tt.status), func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tt.status)
+			}))
+			defer srv.Close()
+
+			nextCalled := false
+			reg, err := NewBackendRegistry(
+				map[string]ProviderConfig{
+					"first": {Type: "searxng", URL: srv.URL, AllowHTTP: true},
+					"next":  {Type: "sdk"},
+				},
+				loopbackDeps(),
+				WithBackend("next", stubBackend{name: "next", fn: func(context.Context, SearchRequest) (SearchResponse, error) {
+					nextCalled = true
+					return SearchResponse{Results: []SearchResult{{Title: "OK", URL: "https://ok.example"}}}, nil
+				}}),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = reg.Execute(t.Context(), []string{"first", "next"}, false, SearchRequest{Query: "q"}, nil, nil)
+			if nextCalled != tt.wantFailover || (err == nil) != tt.wantFailover {
+				t.Fatalf("HTTP %d: next backend called = %t, err = %v, want failover %t", tt.status, nextCalled, err, tt.wantFailover)
+			}
+		})
+	}
+}
+
 func TestBackendFailoverCooldownsMiddlewareAndOptions(t *testing.T) {
 	t.Parallel()
 
