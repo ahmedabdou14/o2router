@@ -31,7 +31,7 @@ RUN --network=none ["lychee", "--offline", "--include-fragments", "--no-progress
 # Dependabot bumps only literal "FROM image:tag@sha256:digest" lines, one directory per pull
 # request. This keeps every base image pinned that way, listed in .github/dependabot.yml, and at
 # one version and digest across the Dockerfiles. Compose images must be pinned too.
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS pins
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS pins
 WORKDIR /repo
 COPY . .
 RUN --network=none <<'SH'

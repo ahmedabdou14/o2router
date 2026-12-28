@@ -94,7 +94,7 @@ RUN --mount=type=cache,id=o2router-go-api-build,target=/root/.cache/go-build \
     -o /out/o2router ./cmd/o2router
 RUN --network=none sh dev/security/go-notices.sh /out/notices/go ./cmd/o2router
 
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS runtime
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS runtime
 RUN --mount=type=bind,source=dev/security/alpine-notices.sh,target=/alpine-notices.sh \
     apk upgrade --no-cache \
     && apk add --no-cache tzdata \

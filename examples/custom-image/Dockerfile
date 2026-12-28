@@ -31,7 +31,7 @@ RUN --mount=type=cache,id=o2router-go-custom-build,target=/root/.cache/go-build 
 RUN --network=none sh /src/o2router/dev/security/go-notices.sh /out/notices/go . \
     && test -s /out/notices/go/github.com/maximhq/bifrost/transports/v2@*/LICENSE
 
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS runtime
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS runtime
 RUN --mount=type=bind,source=dev/security/alpine-notices.sh,target=/alpine-notices.sh \
     apk add --no-cache tzdata \
     && sh /alpine-notices.sh \

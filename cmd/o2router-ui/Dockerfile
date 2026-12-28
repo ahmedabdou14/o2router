@@ -51,7 +51,7 @@ RUN --network=none --mount=type=cache,id=o2router-go-ui-build,target=/root/.cach
     -o /out/o2router-ui ./cmd/o2router-ui
 RUN --network=none CGO_ENABLED=0 sh dev/security/go-notices.sh /out/notices/go ./cmd/o2router-ui
 
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS runtime
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS runtime
 RUN --mount=type=bind,source=dev/security/alpine-notices.sh,target=/alpine-notices.sh \
     apk upgrade --no-cache && sh /alpine-notices.sh
 COPY --from=build /out/o2router-ui /usr/local/bin/o2router-ui

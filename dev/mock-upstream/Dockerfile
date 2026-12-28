@@ -13,7 +13,7 @@ FROM source AS build
 RUN --network=none --mount=type=cache,id=o2router-go-mock-build,target=/root/.cache/go-build \
     go build -trimpath -ldflags "-s -w" -o /out/mock-upstream ./dev/mock-upstream
 
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS runtime
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS runtime
 COPY --from=build /out/mock-upstream /usr/local/bin/mock-upstream
 EXPOSE 8090
 USER 65534:65534
