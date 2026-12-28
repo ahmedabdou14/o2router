@@ -5,7 +5,7 @@
 FROM golangci/golangci-lint:v2.16.0@sha256:8e228091f8898f4c47250baee41ec2a45efe3a4e8d34872a3d041b05ce86ff93 AS golangci-lint
 
 # The pinned upstream Bifrost UI on its own, so an overlay edit does not fetch it again.
-FROM node:26-alpine@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS ui-upstream
+FROM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS ui-upstream
 RUN apk add --no-cache git
 WORKDIR /src
 COPY dashboard/web/build.mjs dashboard/web/upstream.json dashboard/web/
