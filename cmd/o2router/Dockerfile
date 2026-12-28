@@ -40,7 +40,9 @@ for port in 6379 7000 7001 7002; do
   until valkey-cli -p "$port" ping >/dev/null 2>&1; do sleep 0.1; done
 done
 valkey-cli --cluster create 127.0.0.1:7000 127.0.0.1:7001 127.0.0.1:7002 --cluster-yes >/dev/null
-until valkey-cli -p 7000 cluster info | grep -q cluster_state:ok; do sleep 0.1; done
+for port in 7000 7001 7002; do
+  until valkey-cli -p "$port" cluster info | grep -q cluster_state:ok; do sleep 0.1; done
+done
 export O2ROUTER_TEST_VALKEY_URL=redis://127.0.0.1:6379 \
   O2ROUTER_TEST_VALKEY_CLUSTER_URL='redis://127.0.0.1:7000?cluster=true'
 cd /tmp
