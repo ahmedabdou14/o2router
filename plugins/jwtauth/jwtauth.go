@@ -24,6 +24,7 @@ import (
 	"github.com/ahmedabdou14/o2router/internal/budgetsubject"
 	"github.com/ahmedabdou14/o2router/internal/egress"
 	"github.com/ahmedabdou14/o2router/internal/oidcutil"
+	"github.com/ahmedabdou14/o2router/internal/websearchctx"
 	"github.com/ahmedabdou14/o2router/plugin"
 )
 
@@ -49,6 +50,9 @@ type IssuerMapping struct {
 	UserClaim    string            `json:"user_claim,omitempty" yaml:"user_claim,omitempty"`
 	UserIDPrefix string            `json:"user_id_prefix,omitempty" yaml:"user_id_prefix,omitempty"`
 	EmailClaim   string            `json:"email_claim,omitempty" yaml:"email_claim,omitempty"`
+	// SensitivityClaim names a verified JWT claim whose string value is
+	// recorded on the request context for websearch sensitivity ceilings.
+	SensitivityClaim string `json:"sensitivity_claim,omitempty" yaml:"sensitivity_claim,omitempty"`
 	// AdmitUsersWithoutVK serves a verified user that no virtual key covers
 	// as a key-less request, which no grant restricts, even when Bifrost
 	// enforces auth on inference. Off, Bifrost refuses such a user.
@@ -366,7 +370,7 @@ func (p *Plugin) HTTPTransportPreAuthHook(ctx *schemas.BifrostContext, req *sche
 }
 
 func (p *Plugin) verifyToken(ctx context.Context, entry *issuerEntry, issuer, token string) (oidcutil.Claims, *schemas.HTTPResponse) {
-	strictClaims := entry.cfg.SubjectClaim != "" || entry.mtlsBinding != MTLSBindingOff
+	strictClaims := entry.cfg.SubjectClaim != "" || entry.cfg.SensitivityClaim != "" || entry.mtlsBinding != MTLSBindingOff
 	verify := entry.verifier.Verify
 	if strictClaims {
 		verify = entry.verifier.VerifyStrictClaims
@@ -429,6 +433,11 @@ func (p *Plugin) applyClaims(ctx *schemas.BifrostContext, req *schemas.HTTPReque
 	}
 	if email := claims.StringClaim(cfg.EmailClaim); email != "" {
 		ctx.SetValue(schemas.BifrostContextKeyUserEmail, email) //nolint:staticcheck // consumed by Bifrost attribution and O2 Router plugins
+	}
+	if cfg.SensitivityClaim != "" {
+		if sens := strings.TrimSpace(claims.StringClaim(cfg.SensitivityClaim)); sens != "" {
+			websearchctx.SetJWTSensitivity(ctx, sens)
+		}
 	}
 }
 

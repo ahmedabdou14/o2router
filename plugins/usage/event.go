@@ -72,6 +72,7 @@ type Event struct {
 	AudioSeconds       float64   `json:"audio_seconds,omitempty"`
 	Characters         int       `json:"characters,omitempty"`
 	ImageCount         int       `json:"image_count,omitempty"`
+	WebSearchCalls     int       `json:"web_search_calls,omitempty"`
 	CostMicroUSD       int64     `json:"cost_micro_usd"`
 	WastedInputTokens  int       `json:"wasted_input_tokens,omitempty"`
 	WastedOutputTokens int       `json:"wasted_output_tokens,omitempty"`
@@ -139,6 +140,7 @@ type CloudEventData struct {
 	AudioSeconds       float64  `json:"audio_seconds,omitempty"`
 	Characters         int      `json:"characters,omitempty"`
 	ImageCount         int      `json:"image_count,omitempty"`
+	WebSearchCalls     int      `json:"web_search_calls,omitempty"`
 	CostMicroUSD       int64    `json:"cost_micro_usd"`
 	WastedInputTokens  int      `json:"wasted_input_tokens,omitempty"`
 	WastedOutputTokens int      `json:"wasted_output_tokens,omitempty"`
@@ -188,6 +190,7 @@ func NewCloudEvent(e Event) CloudEvent {
 			AudioSeconds:       e.AudioSeconds,
 			Characters:         e.Characters,
 			ImageCount:         e.ImageCount,
+			WebSearchCalls:     e.WebSearchCalls,
 			CostMicroUSD:       e.CostMicroUSD,
 			WastedInputTokens:  e.WastedInputTokens,
 			WastedOutputTokens: e.WastedOutputTokens,

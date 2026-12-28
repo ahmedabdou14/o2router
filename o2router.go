@@ -39,6 +39,10 @@ func WithPlugin(p schemas.BasePlugin, placement schemas.PluginPlacement, order i
 	return gateway.WithPlugin(p, placement, order)
 }
 
+// WithFactory registers or overrides a named plugin factory used when
+// o2router.yaml loads plugins.
+func WithFactory(f plugin.Factory) Option { return gateway.WithFactory(f) }
+
 // WithEgress sets the outbound HTTP policy for the gateway and its plugins. It
 // replaces the egress section of o2router.yaml and TLS_CA_FILE.
 func WithEgress(eg EgressOptions) Option { return gateway.WithEgress(eg) }

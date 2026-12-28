@@ -63,13 +63,14 @@ var (
 // address, including an IPv4 address embedded in 6to4 or NAT64, must pass the
 // address checks before a dial.
 type Policy struct {
-	allowPrivate bool
-	hosts        []hostMatcher
-	allow        []netip.Prefix
-	deny         []netip.Prefix
-	resolver     Resolver
-	dialer       *net.Dialer
-	lookupLimit  time.Duration
+	allowPrivate   bool
+	requirePrivate bool
+	hosts          []hostMatcher
+	allow          []netip.Prefix
+	deny           []netip.Prefix
+	resolver       Resolver
+	dialer         *net.Dialer
+	lookupLimit    time.Duration
 }
 
 type hostMatcher struct {
@@ -88,7 +89,12 @@ func NewPolicy(opts Options) (*Policy, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &Policy{allowPrivate: opts.AllowPrivate, resolver: opts.Resolver, lookupLimit: dial}
+	p := &Policy{
+		allowPrivate:   opts.AllowPrivate,
+		requirePrivate: opts.RequirePrivate,
+		resolver:       opts.Resolver,
+		lookupLimit:    dial,
+	}
 	for _, raw := range opts.AllowedHosts {
 		m, err := parseHostMatcher(raw)
 		if err != nil {
@@ -222,6 +228,15 @@ func (p *Policy) checkOne(addr netip.Addr) error {
 		if c.Contains(addr) {
 			return fmt.Errorf("%w: %s", ErrBlocked, addr)
 		}
+	}
+	if p.requirePrivate {
+		if hardBlocked(addr) {
+			return fmt.Errorf("%w: %s", ErrBlocked, addr)
+		}
+		if addr.IsPrivate() {
+			return nil
+		}
+		return fmt.Errorf("%w: %s", ErrBlocked, addr)
 	}
 	for _, c := range p.allow {
 		if c.Contains(addr) {

@@ -247,3 +247,22 @@ func TestFactoriesCannotChangeEachOthersEgress(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestWithFactoryOverridesDefaultFactory(t *testing.T) {
+	var o options
+	called := ""
+	base := []plugin.Factory{{Name: "custom", New: func(context.Context, any, plugin.Deps) (schemas.BasePlugin, error) {
+		called = "base"
+		return stubPlugin{}, nil
+	}}}
+	WithFactory(plugin.Factory{Name: "custom", New: func(context.Context, any, plugin.Deps) (schemas.BasePlugin, error) {
+		called = "override"
+		return stubPlugin{}, nil
+	}})(&o)
+	if err := o.loadPlugins(t.Context(), map[string]any{"custom": map[string]any{"enabled": true}}, "o2router.yaml", base); err != nil {
+		t.Fatal(err)
+	}
+	if called != "override" {
+		t.Fatalf("called = %q, want override", called)
+	}
+}

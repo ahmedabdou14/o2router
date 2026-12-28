@@ -73,6 +73,7 @@ type options struct {
 	providerRelayCfg *ProviderRelayConfig
 	auditSinks       []AuditSink
 	plugins          []pluginEntry
+	factoryOverrides []plugin.Factory
 	routes           []publicRoute
 	policy           *policySource
 }
@@ -181,6 +182,16 @@ func WithPlugin(p schemas.BasePlugin, placement schemas.PluginPlacement, order i
 				placement: placement,
 				order:     order,
 			})
+		}
+	}
+}
+
+// WithFactory registers or overrides a named plugin factory used when
+// o2router.yaml loads plugins.
+func WithFactory(f plugin.Factory) Option {
+	return func(o *options) {
+		if f.Name != "" && f.New != nil {
+			o.factoryOverrides = append(o.factoryOverrides, f)
 		}
 	}
 }
