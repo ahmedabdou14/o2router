@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -270,17 +271,19 @@ func TestAcquireTimeoutIsPoolBusy(t *testing.T) {
 		t.Fatalf("short store timeout = %v", err)
 	}
 	// callerBudget measures a matching deadline a little under the store timeout.
-	matched, stopMatch := context.WithTimeout(context.Background(), 150*time.Millisecond)
-	time.Sleep(2 * time.Millisecond)
-	effective := callerBudget(matched, 150*time.Millisecond)
-	err = classifyAcquireErr(matched, context.DeadlineExceeded, 0, 4, effective, effective, 150*time.Millisecond)
-	stopMatch()
-	if effective+acquireBudgetSlack < 150*time.Millisecond {
-		t.Fatalf("matching deadline was %s under the store timeout", 150*time.Millisecond-effective)
-	}
-	if errors.Is(err, errPoolBusy) || !serverUnreachable(err) {
-		t.Fatalf("matching deadline effective=%s err=%v", effective, err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		matched, stop := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer stop()
+		time.Sleep(2 * time.Millisecond)
+		effective := callerBudget(matched, 150*time.Millisecond)
+		err := classifyAcquireErr(matched, context.DeadlineExceeded, 0, 4, effective, effective, 150*time.Millisecond)
+		if effective+acquireBudgetSlack < 150*time.Millisecond {
+			t.Fatalf("matching deadline was %s under the store timeout", 150*time.Millisecond-effective)
+		}
+		if errors.Is(err, errPoolBusy) || !serverUnreachable(err) {
+			t.Fatalf("matching deadline effective=%s err=%v", effective, err)
+		}
+	})
 	// The pool freed 100ms ago. The server has not had time to answer.
 	err = classifyAcquireErr(context.Background(), context.DeadlineExceeded, 3, 4, 100*time.Millisecond, 2*time.Second, 2*time.Second)
 	if !errors.Is(err, errPoolBusy) {
@@ -325,18 +328,20 @@ func TestReadyStaysFalseWhileSchemaIsBlocked(t *testing.T) {
 
 func TestReadyFollowsTheOutageGate(t *testing.T) {
 	t.Parallel()
-	s, _, started := storeWithBlockedDial(t, 1, 2*time.Second)
-	holdPoolSlot(t, s, started)
-	s.schemaReady.Store(true)
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	got := make(chan bool, 1)
-	go func() { got <- s.ready(ctx) }()
-	time.Sleep(20 * time.Millisecond)
-	s.armDown()
-	if <-got {
-		t.Fatal("ready while the gate is refusing traffic")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		s, _, started := storeWithBlockedDial(t, 1, 2*time.Second)
+		holdPoolSlot(t, s, started)
+		s.schemaReady.Store(true)
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		got := make(chan bool, 1)
+		go func() { got <- s.ready(ctx) }()
+		synctest.Wait()
+		s.armDown()
+		if <-got {
+			t.Fatal("ready while the gate is refusing traffic")
+		}
+	})
 }
 
 func TestReadyStaysFalseWhileDegraded(t *testing.T) {
@@ -392,13 +397,15 @@ func TestReadyPingSkippedOnlyBelowTheQueryBudget(t *testing.T) {
 	if !readyPingSkipped(90*time.Millisecond, 150*time.Millisecond) {
 		t.Fatal("90ms of a 150ms budget should skip the ping")
 	}
-	matched, stop := context.WithTimeout(context.Background(), 150*time.Millisecond)
-	time.Sleep(2 * time.Millisecond)
-	left := callerBudget(matched, 150*time.Millisecond)
-	stop()
-	if readyPingSkipped(left, 150*time.Millisecond) {
-		t.Fatalf("matching deadline %s skipped the ping", left)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		matched, stop := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		time.Sleep(2 * time.Millisecond)
+		left := callerBudget(matched, 150*time.Millisecond)
+		stop()
+		if readyPingSkipped(left, 150*time.Millisecond) {
+			t.Fatalf("matching deadline %s skipped the ping", left)
+		}
+	})
 }
 
 func storeWithBlockedDial(t *testing.T, maxConns int32, queryTimeout time.Duration) (*PostgresStore, *atomic.Int32, <-chan struct{}) {

@@ -345,21 +345,22 @@ func TestClusterSync_RelayWritesReachPeers(t *testing.T) {
 // for a row written elsewhere to become readable.
 func TestClusterSync_UpdateOfAMissingRowDoesNotWait(t *testing.T) {
 	t.Parallel()
-	_, b, bus := clusterPair(t)
+	bus := cluster.NewMemoryBus("", 1000)
+	receiver := clusterNodes(t, cluster.Config{}, bus)[0]
 	kinds := []string{"virtual_key", "team", "customer", "model_config", "routing_rule", "webhook", "pricing_override"}
 	start := time.Now()
 	for _, kind := range kinds {
-		ev := cluster.Event{NodeID: "node-a", Type: kind + ".updated", TargetType: kind, TargetID: "missing-" + kind}
+		ev := cluster.Event{NodeID: "peer", Type: kind + ".updated", TargetType: kind, TargetID: "missing-" + kind}
 		if _, err := bus.Publish(t.Context(), cluster.TopicConfig, ev); err != nil {
 			t.Fatal(err)
 		}
 	}
-	eventually(t, "b to apply every update", func() bool { return syncCounters(t, b)["config_applied"] == int64(len(kinds)) })
+	eventually(t, "every update to be applied", func() bool { return syncCounters(t, receiver)["config_applied"] == int64(len(kinds)) })
 	if elapsed := time.Since(start); elapsed >= lib.DBLookupMaxRetries*lib.DBLookupDelay {
 		t.Fatalf("applying %d updates of missing rows took %s", len(kinds), elapsed)
 	}
-	if got := syncCounters(t, b); got["config_errors"] != 0 {
-		t.Fatalf("b counters = %v", got)
+	if got := syncCounters(t, receiver); got["config_errors"] != 0 {
+		t.Fatalf("receiver counters = %v", got)
 	}
 }
 
@@ -499,7 +500,7 @@ func TestClusterSync_KVReplicatesSealed(t *testing.T) {
 
 func TestClusterSync_Readiness(t *testing.T) {
 	t.Parallel()
-	a, _, _ := clusterPair(t)
+	a := clusterNodes(t, cluster.Config{}, cluster.NewMemoryBus("", 1000))[0]
 	var noop []*testkit.Harness
 	for range 2 {
 		h := testkit.Prepare(t, nil, adminOn, gateway.WithCluster(cluster.Config{Enabled: true, Backend: "noop", OnNonScalable: "warn"}))

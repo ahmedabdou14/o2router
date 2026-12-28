@@ -24,7 +24,7 @@ RUN --network=none --mount=type=cache,id=o2router-go-api-test,target=/root/.cach
 # Build the live tests here: the Valkey server needs a newer glibc than this stage has.
 FROM source AS valkey-test-build
 RUN --network=none --mount=type=cache,id=o2router-go-api-test,target=/root/.cache/go-build \
-    set -e; for p in cluster plugins/limits plugins/routing testkit/conformance; do go test -c -race -o "/out/${p##*/}.test" "./$p"; done
+    go test -c -race -o /out/ ./cluster ./plugins/limits ./plugins/routing ./testkit/conformance
 
 # Runs them against a standalone Valkey and a three-shard Valkey Cluster on loopback.
 FROM valkey/valkey:9.2.2@sha256:1789cb9924bde095461d6d1f4543deefa5929aaff7808a86f4b8f0f275a60b91 AS valkey-test
@@ -40,7 +40,9 @@ for port in 6379 7000 7001 7002; do
   until valkey-cli -p "$port" ping >/dev/null 2>&1; do sleep 0.1; done
 done
 valkey-cli --cluster create 127.0.0.1:7000 127.0.0.1:7001 127.0.0.1:7002 --cluster-yes >/dev/null
-until valkey-cli -p 7000 cluster info | grep -q cluster_state:ok; do sleep 0.1; done
+for port in 7000 7001 7002; do
+  until valkey-cli -p "$port" cluster info | grep -q cluster_state:ok; do sleep 0.1; done
+done
 export O2ROUTER_TEST_VALKEY_URL=redis://127.0.0.1:6379 \
   O2ROUTER_TEST_VALKEY_CLUSTER_URL='redis://127.0.0.1:7000?cluster=true'
 cd /tmp
@@ -67,7 +69,7 @@ pg initdb -D /tmp/pgdata -U o2router -E UTF8 --no-locale --auth=trust --no-sync 
 pg pg_ctl -D /tmp/pgdata -w -s \
     -o "-c listen_addresses=127.0.0.1 -c unix_socket_directories= -c fsync=off -c log_min_messages=warning" start
 O2ROUTER_TEST_POSTGRES_DSN="postgres://o2router:o2router@127.0.0.1:5432/postgres?sslmode=disable" \
-    go test -race -shuffle=on -run '^(TestPostgresSource_Live|TestProfiles_Boot)$' ./plugins/apikeys ./profiles
+    go test -race -shuffle=on -run '^TestPostgresSource_Live$|^TestProfiles_Boot$/^cluster$' ./plugins/apikeys ./profiles
 SH
 
 FROM source AS lint

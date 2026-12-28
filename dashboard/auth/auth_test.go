@@ -766,16 +766,18 @@ func TestBFF_RPInitiatedLogout(t *testing.T) {
 			"IdP unreachable": func(idp *mockOIDC, cfg *auth.Config) { cfg.RPInitiatedLogout = true; idp.srv.Close() },
 		}
 		for name, setup := range cases {
-			idp := newMockOIDC(t, "admin@example.com", nil)
-			cfg := testConfig(idp.srv.URL)
-			setup(idp, &cfg)
-			m, err := auth.New(cfg, idp.srv.Client(), slog.New(slog.DiscardHandler))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if loc, apiURL := logout(t, m); loc != "/login" || apiURL != "" {
-				t.Errorf("%s: Location %q, logout_url %q, want a local /login", name, loc, apiURL)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				idp := newMockOIDC(t, "admin@example.com", nil)
+				cfg := testConfig(idp.srv.URL)
+				setup(idp, &cfg)
+				m, err := auth.New(cfg, idp.srv.Client(), slog.New(slog.DiscardHandler))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if loc, apiURL := logout(t, m); loc != "/login" || apiURL != "" {
+					t.Errorf("%s: Location %q, logout_url %q, want a local /login", name, loc, apiURL)
+				}
+			})
 		}
 	})
 }
