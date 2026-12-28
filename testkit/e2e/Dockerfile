@@ -26,7 +26,7 @@ RUN --network=none --mount=type=cache,id=o2router-go-e2e-build,target=/root/.cac
     go build -trimpath -o /out/o2router ./cmd/o2router \
     && CGO_ENABLED=0 go build -trimpath -o /out/mock-upstream ./dev/mock-upstream
 
-FROM mcr.microsoft.com/playwright:v1.65.2-noble@sha256:d25b33f3d4d72b7cdc149823ebe8ced8df5d9cd2ceb543cfc92e1bfac071d2e5 AS test
+FROM mcr.microsoft.com/playwright:v1.66.1-noble@sha256:6e51ecafc37cbc4a35e851b5610767561f89e7f0de7d2e91032b74a24f854199 AS test
 WORKDIR /e2e
 COPY testkit/e2e/package.json testkit/e2e/package-lock.json ./
 RUN --mount=type=cache,id=o2router-npm-e2e,target=/root/.npm \
