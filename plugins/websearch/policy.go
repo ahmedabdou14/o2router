@@ -1,0 +1,863 @@
+package websearch
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/maximhq/bifrost/core/schemas"
+	"golang.org/x/net/idna"
+
+	"github.com/ahmedabdou14/o2router/internal/websearchctx"
+)
+
+type ruleScope int
+
+const (
+	scopeCustomer ruleScope = 1
+	scopeTeam     ruleScope = 2
+	scopeVK       ruleScope = 3
+	scopeUser     ruleScope = 4
+)
+
+var (
+	strictDomainProfile = idna.New(
+		idna.MapForLookup(),
+		idna.StrictDomainName(true),
+		idna.VerifyDNSLength(true),
+		idna.ValidateLabels(true),
+	)
+	modeStrictness = map[string]int{
+		ModeNativeOnly:         1,
+		ModeNativeWithFallback: 2,
+		ModeGatewayOnly:        3,
+		ModeDeny:               4,
+	}
+)
+
+type compiledRule struct {
+	scope              ruleScope
+	id                 string
+	mode               string
+	chain              []string
+	deny               bool
+	airgapMode         bool
+	vpcOnly            bool
+	onDenied           string
+	allowUpstreamState *bool
+	defaultSensitivity string
+	maxSensitivity     string
+	allowedDomains     []string
+	blockedDomains     []string
+	maxUses            *int
+	allowWebFetch      *bool
+	allowXSearch       *bool
+}
+
+// CompiledPolicy is an immutable compiled snapshot of live-reloadable policy fields.
+type CompiledPolicy struct {
+	base                   EffectivePolicy
+	llmProviderModes       map[string]string
+	rules                  []compiledRule
+	gatewayRestrictive     bool
+	allowsGatewayExecution bool
+}
+
+// EffectivePolicy is the resolved policy for one request and target LLM provider.
+type EffectivePolicy struct {
+	Mode                   string
+	Chain                  []string
+	Denied                 bool
+	AirgapMode             bool
+	VPCOnly                bool
+	OnDenied               string
+	AllowUpstreamState     bool
+	AllowedDomains         []string
+	AllowedDomainsDenyAll  bool
+	BlockedDomains         []string
+	ExplicitMaxUses        *int
+	GatewayMaxUses         int
+	AllowWebFetch          *bool
+	AllowXSearch           *bool
+	AllowCodeExecSearch    bool
+	AllowClientOverride    bool
+	AllowClientRaise       bool
+	DefaultSensitivity     string
+	MaxSensitivity         string
+	SensitivityRank        map[string]int
+	HighestSensitivityRank int
+	AdditionalImplicit     []string
+	AllowedExtraParams     map[string]bool
+	IdentityUnresolved     bool
+	HasAnyRestrictiveRule  bool
+}
+
+// CompilePolicy validates and compiles live-reloadable policy fields against knownProviders.
+func CompilePolicy(pc PolicyConfig, knownProviders map[string]bool) (*CompiledPolicy, error) {
+	applyPolicyDefaults(&pc)
+	if err := validateMode(pc.Mode); err != nil {
+		return nil, err
+	}
+	if err := validateOnDenied(pc.OnDenied); err != nil {
+		return nil, err
+	}
+	if err := validateChainRefs(pc.DefaultChain, knownProviders); err != nil {
+		return nil, fmt.Errorf("default_chain: %w", err)
+	}
+	if pc.MaxUses != nil && *pc.MaxUses < 0 {
+		return nil, errors.New("max_uses must be >= 0")
+	}
+	allowedDomains, blockedDomains, err := validateDomainPair(pc.AllowedDomains, pc.BlockedDomains)
+	if err != nil {
+		return nil, err
+	}
+	ranks, err := validateSensitivityConfig(pc)
+	if err != nil {
+		return nil, err
+	}
+	provModes, err := compileProviderModes(pc.LLMProviderModes)
+	if err != nil {
+		return nil, err
+	}
+	rules, err := compileRules(pc.Rules, knownProviders)
+	if err != nil {
+		return nil, err
+	}
+	cp := &CompiledPolicy{
+		base: EffectivePolicy{
+			Mode:                   pc.Mode,
+			Chain:                  slices.Clone(pc.DefaultChain),
+			AirgapMode:             pc.AirgapMode,
+			VPCOnly:                pc.VPCOnly,
+			OnDenied:               pc.OnDenied,
+			AllowUpstreamState:     pc.AllowUpstreamState,
+			AllowedDomains:         allowedDomains,
+			BlockedDomains:         blockedDomains,
+			ExplicitMaxUses:        clonePtr(pc.MaxUses),
+			GatewayMaxUses:         pc.GatewayMaxUses,
+			AllowWebFetch:          clonePtr(pc.AllowWebFetch),
+			AllowXSearch:           clonePtr(pc.AllowXSearch),
+			AllowCodeExecSearch:    pc.AllowCodeExecutionSearch,
+			AllowClientOverride:    pc.AllowClientOverride,
+			AllowClientRaise:       *pc.AllowClientRaiseSensitivity,
+			DefaultSensitivity:     strings.ToLower(strings.TrimSpace(pc.DefaultSensitivity)),
+			MaxSensitivity:         strings.ToLower(strings.TrimSpace(pc.MaxSensitivity)),
+			SensitivityRank:        ranks,
+			HighestSensitivityRank: max(len(ranks)-1, 0),
+			AdditionalImplicit:     normalizeStringList(pc.AdditionalImplicitSearchModels),
+			AllowedExtraParams:     toLowerSet(pc.AllowedExtraParams),
+			HasAnyRestrictiveRule:  slices.ContainsFunc(rules, func(r compiledRule) bool { return r.isRestrictive() }),
+		},
+		llmProviderModes: provModes,
+		rules:            rules,
+	}
+	cp.gatewayRestrictive = cp.computeGatewayRestrictive()
+	cp.allowsGatewayExecution = cp.computeAllowsGatewayExecution()
+	return cp, nil
+}
+
+// IsGatewayRestrictive reports whether any global, provider, or scoped rule restricts search.
+func (cp *CompiledPolicy) IsGatewayRestrictive() bool { return cp != nil && cp.gatewayRestrictive }
+
+// AllowsGatewayExecution reports whether any global, provider, or scoped rule can invoke gateway search.
+func (cp *CompiledPolicy) AllowsGatewayExecution() bool {
+	return cp != nil && cp.allowsGatewayExecution
+}
+
+func validateDomainPair(allowed, blocked []string) (normAllowed, normBlocked []string, err error) {
+	if normAllowed, err = validateAndNormalizeDomainList(allowed); err != nil {
+		return nil, nil, fmt.Errorf("allowed_domains: %w", err)
+	}
+	if normBlocked, err = validateAndNormalizeDomainList(blocked); err != nil {
+		return nil, nil, fmt.Errorf("blocked_domains: %w", err)
+	}
+	return normAllowed, normBlocked, nil
+}
+
+func compileProviderModes(in map[string]string) (map[string]string, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(in))
+	for prov, mode := range in {
+		key := strings.ToLower(strings.TrimSpace(prov))
+		if key == "" {
+			return nil, errors.New("llm_provider_modes: empty provider key")
+		}
+		if err := validateMode(mode); err != nil {
+			return nil, fmt.Errorf("llm_provider_modes[%q]: %w", prov, err)
+		}
+		out[key] = mode
+	}
+	return out, nil
+}
+
+func compileRules(in []RuleConfig, knownProviders map[string]bool) ([]compiledRule, error) {
+	out := make([]compiledRule, 0, len(in))
+	for i, r := range in {
+		cr, err := compileOneRule(r, knownProviders)
+		if err != nil {
+			return nil, fmt.Errorf("rules[%d]: %w", i, err)
+		}
+		out = append(out, cr)
+	}
+	slices.SortStableFunc(out, func(a, b compiledRule) int { return strings.Compare(a.id, b.id) })
+	return out, nil
+}
+
+func compileOneRule(r RuleConfig, knownProviders map[string]bool) (compiledRule, error) {
+	scope, err := parseRuleScope(r.Scope)
+	if err != nil {
+		return compiledRule{}, err
+	}
+	id := strings.TrimSpace(r.ID)
+	if id == "" {
+		return compiledRule{}, errors.New("id is required")
+	}
+	if r.Mode != "" {
+		if err := validateMode(r.Mode); err != nil {
+			return compiledRule{}, err
+		}
+	}
+	if r.OnDenied != "" {
+		if err := validateOnDenied(r.OnDenied); err != nil {
+			return compiledRule{}, err
+		}
+	}
+	if err := validateChainRefs(r.Chain, knownProviders); err != nil {
+		return compiledRule{}, fmt.Errorf("chain: %w", err)
+	}
+	if r.MaxUses != nil && *r.MaxUses < 0 {
+		return compiledRule{}, errors.New("max_uses must be >= 0")
+	}
+	allowedDomains, blockedDomains, err := validateDomainPair(r.AllowedDomains, r.BlockedDomains)
+	if err != nil {
+		return compiledRule{}, err
+	}
+	return compiledRule{
+		scope:              scope,
+		id:                 id,
+		mode:               r.Mode,
+		chain:              slices.Clone(r.Chain),
+		deny:               r.Deny,
+		airgapMode:         r.AirgapMode,
+		vpcOnly:            r.VPCOnly,
+		onDenied:           r.OnDenied,
+		allowUpstreamState: clonePtr(r.AllowUpstreamState),
+		defaultSensitivity: strings.ToLower(strings.TrimSpace(r.DefaultSensitivity)),
+		maxSensitivity:     strings.ToLower(strings.TrimSpace(r.MaxSensitivity)),
+		allowedDomains:     allowedDomains,
+		blockedDomains:     blockedDomains,
+		maxUses:            clonePtr(r.MaxUses),
+		allowWebFetch:      clonePtr(r.AllowWebFetch),
+		allowXSearch:       clonePtr(r.AllowXSearch),
+	}, nil
+}
+
+func parseRuleScope(raw string) (ruleScope, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "customer":
+		return scopeCustomer, nil
+	case "team":
+		return scopeTeam, nil
+	case "vk", "virtual_key":
+		return scopeVK, nil
+	case "user":
+		return scopeUser, nil
+	default:
+		return 0, fmt.Errorf("invalid scope %q", raw)
+	}
+}
+
+func (cp *CompiledPolicy) computeGatewayRestrictive() bool {
+	if cp.base.IsRestrictive() || cp.base.HasAnyRestrictiveRule {
+		return true
+	}
+	for _, mode := range cp.llmProviderModes {
+		if mode == ModeDeny || mode == ModeGatewayOnly {
+			return true
+		}
+	}
+	return false
+}
+
+func (cp *CompiledPolicy) computeAllowsGatewayExecution() bool {
+	if cp.base.AirgapMode {
+		return false
+	}
+	isGW := func(m string) bool { return m == ModeNativeWithFallback || m == ModeGatewayOnly }
+	if isGW(cp.base.Mode) {
+		return true
+	}
+	for _, m := range cp.llmProviderModes {
+		if isGW(m) {
+			return true
+		}
+	}
+	return slices.ContainsFunc(cp.rules, func(r compiledRule) bool {
+		return !r.airgapMode && !r.deny && isGW(r.mode)
+	})
+}
+
+func (r compiledRule) isRestrictive() bool {
+	return r.deny || isPolicyRestrictiveFields(r.airgapMode, r.mode, r.vpcOnly, r.maxSensitivity,
+		len(r.allowedDomains) > 0, len(r.blockedDomains) > 0, r.maxUses, r.allowWebFetch, r.allowXSearch)
+}
+
+// IsRestrictive returns the canonical non-circular restrictiveness predicate.
+func (e EffectivePolicy) IsRestrictive() bool {
+	return e.Denied || isPolicyRestrictiveFields(e.AirgapMode, e.Mode, e.VPCOnly, e.MaxSensitivity,
+		len(e.AllowedDomains) > 0 || e.AllowedDomainsDenyAll, len(e.BlockedDomains) > 0,
+		e.ExplicitMaxUses, e.AllowWebFetch, e.AllowXSearch)
+}
+
+func isPolicyRestrictiveFields(airgap bool, mode string, vpcOnly bool, maxSens string, hasAllowed, hasBlocked bool, maxUses *int, allowFetch, allowX *bool) bool {
+	return airgap || vpcOnly || maxSens != "" || hasAllowed || hasBlocked || maxUses != nil ||
+		mode == ModeDeny || mode == ModeGatewayOnly ||
+		(allowFetch != nil && !*allowFetch) || (allowX != nil && !*allowX)
+}
+
+// AllowWebFetchEffective returns whether hosted web_fetch is allowed.
+func (e EffectivePolicy) AllowWebFetchEffective() bool {
+	if e.AirgapMode || e.VPCOnly || e.SearchDenied() {
+		return false
+	}
+	if e.AllowWebFetch != nil {
+		return *e.AllowWebFetch
+	}
+	return !e.IsRestrictive()
+}
+
+// AllowXSearchEffective returns whether hosted x_search is allowed.
+func (e EffectivePolicy) AllowXSearchEffective() bool {
+	if e.AirgapMode || e.VPCOnly || e.SearchDenied() || e.Mode == ModeGatewayOnly {
+		return false
+	}
+	if e.AllowXSearch != nil {
+		return *e.AllowXSearch
+	}
+	return !e.IsRestrictive()
+}
+
+// SearchDenied reports whether web search is unconditionally denied.
+func (e EffectivePolicy) SearchDenied() bool {
+	return e.Denied || e.AirgapMode || e.Mode == ModeDeny || e.AllowedDomainsDenyAll ||
+		(e.ExplicitMaxUses != nil && *e.ExplicitMaxUses == 0)
+}
+
+// GatewayBudget returns the active per-request search call budget.
+func (e EffectivePolicy) GatewayBudget() int {
+	if e.ExplicitMaxUses != nil {
+		return *e.ExplicitMaxUses
+	}
+	return e.GatewayMaxUses
+}
+
+// Evaluate computes the resolved policy for id and targetProvider.
+func (cp *CompiledPolicy) Evaluate(id schemas.Identity, targetProvider string) EffectivePolicy {
+	eff := cp.base
+	if m, ok := cp.llmProviderModes[strings.ToLower(strings.TrimSpace(targetProvider))]; ok {
+		eff.Mode = m
+	}
+	eff.Denied = eff.Mode == ModeDeny || eff.AirgapMode
+	eff.Chain = slices.Clone(eff.Chain)
+	eff.AllowedDomains = slices.Clone(eff.AllowedDomains)
+	eff.BlockedDomains = slices.Clone(eff.BlockedDomains)
+	eff.ExplicitMaxUses = clonePtr(eff.ExplicitMaxUses)
+	eff.AllowWebFetch = clonePtr(eff.AllowWebFetch)
+	eff.AllowXSearch = clonePtr(eff.AllowXSearch)
+	if len(cp.rules) == 0 {
+		return eff
+	}
+	if id == nil {
+		eff.IdentityUnresolved = true
+		return eff
+	}
+	var matched []compiledRule
+	for _, r := range cp.rules {
+		if ruleMatchesIdentity(r, id) {
+			matched = append(matched, r)
+		}
+	}
+	if len(matched) == 0 {
+		return eff
+	}
+	applyMonotonicRules(&eff, matched)
+	applySelectedRuleFields(&eff, matched)
+	return eff
+}
+
+func ruleMatchesIdentity(r compiledRule, id schemas.Identity) bool {
+	switch r.scope {
+	case scopeUser:
+		u := id.User()
+		return u != nil && u.ID == r.id
+	case scopeVK:
+		vk := id.VirtualKey()
+		return vk != nil && (vk.ID == r.id || vk.Name == r.id)
+	case scopeTeam:
+		return slices.ContainsFunc(id.Teams(), func(t schemas.EntityRef) bool { return t.ID == r.id || t.Name == r.id })
+	case scopeCustomer:
+		return slices.ContainsFunc(id.Customers(), func(c schemas.EntityRef) bool { return c.ID == r.id || c.Name == r.id })
+	default:
+		return false
+	}
+}
+
+func applyMonotonicRules(eff *EffectivePolicy, rules []compiledRule) {
+	for _, r := range rules {
+		if r.deny || r.mode == ModeDeny || r.airgapMode {
+			eff.Denied = true
+		}
+		eff.AirgapMode = eff.AirgapMode || r.airgapMode
+		eff.VPCOnly = eff.VPCOnly || r.vpcOnly
+		if r.maxSensitivity != "" {
+			eff.MaxSensitivity = pickSensitivity(eff.MaxSensitivity, r.maxSensitivity, eff.SensitivityRank, true)
+		}
+		if r.defaultSensitivity != "" {
+			eff.DefaultSensitivity = pickSensitivity(eff.DefaultSensitivity, r.defaultSensitivity, eff.SensitivityRank, false)
+		}
+		if r.maxUses != nil {
+			eff.ExplicitMaxUses = minIntPtr(eff.ExplicitMaxUses, r.maxUses)
+		}
+		if len(r.allowedDomains) > 0 {
+			eff.AllowedDomains, eff.AllowedDomainsDenyAll = intersectDomainLists(eff.AllowedDomains, eff.AllowedDomainsDenyAll, r.allowedDomains)
+		}
+		if len(r.blockedDomains) > 0 {
+			eff.BlockedDomains = unionDomainLists(eff.BlockedDomains, r.blockedDomains)
+		}
+		eff.AllowWebFetch = combineOptionalBoolStrict(eff.AllowWebFetch, r.allowWebFetch)
+		eff.AllowXSearch = combineOptionalBoolStrict(eff.AllowXSearch, r.allowXSearch)
+	}
+}
+
+func selectBestScoped[T any](rules []compiledRule, extract func(compiledRule) (T, bool), tieBreak func(cur, cand T) T) (T, bool) {
+	var bestScope ruleScope
+	var best T
+	var found bool
+	for _, r := range rules {
+		val, ok := extract(r)
+		if !ok || r.scope < bestScope {
+			continue
+		}
+		if r.scope > bestScope || !found {
+			bestScope, best, found = r.scope, val, true
+		} else {
+			best = tieBreak(best, val)
+		}
+	}
+	return best, found
+}
+
+func applySelectedRuleFields(eff *EffectivePolicy, rules []compiledRule) {
+	if m, ok := selectBestScoped(rules,
+		func(r compiledRule) (string, bool) { return r.mode, r.mode != "" },
+		func(cur, cand string) string {
+			if modeStrictness[cand] > modeStrictness[cur] {
+				return cand
+			}
+			return cur
+		},
+	); ok {
+		eff.Mode = m
+	}
+	if eff.Denied || eff.AirgapMode {
+		eff.Mode = ModeDeny
+	}
+	if od, ok := selectBestScoped(rules,
+		func(r compiledRule) (string, bool) { return r.onDenied, r.onDenied != "" },
+		func(cur, cand string) string {
+			if cur != OnDeniedReject && cand == OnDeniedReject {
+				return cand
+			}
+			return cur
+		},
+	); ok {
+		eff.OnDenied = od
+	}
+	if up, ok := selectBestScoped(rules,
+		func(r compiledRule) (bool, bool) {
+			if r.allowUpstreamState == nil {
+				return false, false
+			}
+			return *r.allowUpstreamState, true
+		},
+		func(cur, cand bool) bool { return cur && cand },
+	); ok {
+		eff.AllowUpstreamState = up
+	}
+	if ch, ok := selectBestScoped(rules,
+		func(r compiledRule) ([]string, bool) { return slices.Clone(r.chain), len(r.chain) > 0 },
+		intersectChain,
+	); ok {
+		eff.Chain = ch
+	}
+}
+
+type searchModeBits uint8
+
+const (
+	modeBitNative searchModeBits = 1 << iota
+	modeBitGateway
+)
+
+func modeBits(mode string, vpcOnly bool) searchModeBits {
+	var b searchModeBits
+	switch mode {
+	case ModeNativeWithFallback:
+		b = modeBitNative | modeBitGateway
+	case ModeNativeOnly:
+		b = modeBitNative
+	case ModeGatewayOnly:
+		b = modeBitGateway
+	}
+	if vpcOnly {
+		b &^= modeBitNative
+	}
+	return b
+}
+
+func modeFromBits(b searchModeBits) string {
+	switch b {
+	case modeBitNative | modeBitGateway:
+		return ModeNativeWithFallback
+	case modeBitNative:
+		return ModeNativeOnly
+	case modeBitGateway:
+		return ModeGatewayOnly
+	default:
+		return ModeDeny
+	}
+}
+
+// Tighten monotonically narrows a pinned request policy against a live reload snapshot.
+func Tighten(pinned, live EffectivePolicy) EffectivePolicy {
+	out := pinned
+	out.AirgapMode = pinned.AirgapMode || live.AirgapMode
+	out.VPCOnly = pinned.VPCOnly || live.VPCOnly
+	out.Mode, out.Denied = tightenMode(pinned, live, out.AirgapMode, out.VPCOnly)
+	out.AllowCodeExecSearch = pinned.AllowCodeExecSearch && live.AllowCodeExecSearch
+	tightenLimitsAndDomains(&out, pinned, live)
+	allowFetch := pinned.AllowWebFetchEffective() && live.AllowWebFetchEffective() && !out.AirgapMode && !out.VPCOnly && !out.SearchDenied()
+	out.AllowWebFetch = new(allowFetch)
+	allowX := pinned.AllowXSearchEffective() && live.AllowXSearchEffective() && !out.AirgapMode && !out.VPCOnly && !out.SearchDenied() && out.Mode != ModeGatewayOnly
+	out.AllowXSearch = new(allowX)
+	return out
+}
+
+func tightenMode(pinned, live EffectivePolicy, airgap, vpcOnly bool) (string, bool) {
+	if pinned.Denied || live.Denied || airgap || live.Mode == ModeDeny {
+		return ModeDeny, true
+	}
+	mode := modeFromBits(modeBits(pinned.Mode, vpcOnly) & modeBits(live.Mode, vpcOnly))
+	return mode, mode == ModeDeny
+}
+
+func tightenLimitsAndDomains(out *EffectivePolicy, pinned, live EffectivePolicy) {
+	if live.MaxSensitivity != "" {
+		out.MaxSensitivity = pickSensitivity(pinned.MaxSensitivity, live.MaxSensitivity, live.SensitivityRank, true)
+		if len(live.SensitivityRank) > 0 {
+			out.SensitivityRank = live.SensitivityRank
+			out.HighestSensitivityRank = live.HighestSensitivityRank
+		}
+	}
+	pinnedHasBudget := pinned.ExplicitMaxUses != nil || pinned.GatewayMaxUses > 0
+	liveHasBudget := live.ExplicitMaxUses != nil || live.GatewayMaxUses > 0
+	switch {
+	case pinnedHasBudget && liveHasBudget:
+		budget := min(pinned.GatewayBudget(), live.GatewayBudget())
+		out.GatewayMaxUses = budget
+		if pinned.ExplicitMaxUses != nil || live.ExplicitMaxUses != nil {
+			out.ExplicitMaxUses = new(budget)
+		} else {
+			out.ExplicitMaxUses = nil
+		}
+	case liveHasBudget:
+		out.GatewayMaxUses = live.GatewayMaxUses
+		out.ExplicitMaxUses = clonePtr(live.ExplicitMaxUses)
+	}
+	if live.AllowedDomainsDenyAll {
+		out.AllowedDomains, out.AllowedDomainsDenyAll = nil, true
+	} else if len(live.AllowedDomains) > 0 {
+		out.AllowedDomains, out.AllowedDomainsDenyAll = intersectDomainLists(out.AllowedDomains, out.AllowedDomainsDenyAll, live.AllowedDomains)
+	}
+	if len(live.BlockedDomains) > 0 {
+		out.BlockedDomains = unionDomainLists(out.BlockedDomains, live.BlockedDomains)
+	}
+	out.AllowedDomains, out.AllowedDomainsDenyAll, out.BlockedDomains = pruneDomainFilters(out.AllowedDomains, out.AllowedDomainsDenyAll, out.BlockedDomains)
+	out.Chain = intersectChain(pinned.Chain, live.Chain)
+}
+
+// CheckSensitivity enforces the sensitivity ladder across trusted and opt-in client sources.
+func CheckSensitivity(eff EffectivePolicy, jwtSens string, edge websearchctx.EdgeInput) (denied, unknownLabel bool) {
+	headerSens := strings.ToLower(strings.TrimSpace(edge.Sensitivity))
+	jwtNorm := strings.ToLower(strings.TrimSpace(jwtSens))
+	defNorm := strings.ToLower(strings.TrimSpace(eff.DefaultSensitivity))
+
+	if len(eff.SensitivityRank) > 0 {
+		for _, label := range []string{jwtNorm, headerSens} {
+			if label != "" {
+				if _, ok := eff.SensitivityRank[label]; !ok {
+					return true, true
+				}
+			}
+		}
+	}
+	if eff.MaxSensitivity == "" {
+		return false, false
+	}
+	maxRank, ok := eff.SensitivityRank[eff.MaxSensitivity]
+	if !ok {
+		return true, true
+	}
+	best := -1
+	consider := func(label string) {
+		if r, exists := eff.SensitivityRank[label]; exists && r > best {
+			best = r
+		}
+	}
+	consider(defNorm)
+	consider(jwtNorm)
+	if edge.FromTrustedProxy || eff.AllowClientRaise {
+		consider(headerSens)
+	}
+	if best < 0 {
+		best = eff.HighestSensitivityRank
+	}
+	return best > maxRank, false
+}
+
+func pickSensitivity(cur, next string, ranks map[string]int, lowerWins bool) string {
+	if cur == "" {
+		return next
+	}
+	if next == "" {
+		return cur
+	}
+	cr, cok := ranks[cur]
+	nr, nok := ranks[next]
+	if !nok {
+		return cur
+	}
+	if !cok || (lowerWins && nr < cr) || (!lowerWins && nr > cr) {
+		return next
+	}
+	return cur
+}
+
+func minIntPtr(a, b *int) *int {
+	if a == nil {
+		return clonePtr(b)
+	}
+	if b == nil || *a <= *b {
+		return clonePtr(a)
+	}
+	return clonePtr(b)
+}
+
+func combineOptionalBoolStrict(a, b *bool) *bool {
+	if b == nil {
+		return a
+	}
+	if a == nil {
+		return clonePtr(b)
+	}
+	return new(*a && *b)
+}
+
+func intersectChain(a, b []string) []string {
+	if len(a) == 0 || len(b) == 0 {
+		return nil
+	}
+	allowed := make(map[string]bool, len(b))
+	for _, s := range b {
+		allowed[s] = true
+	}
+	var out []string
+	for _, s := range a {
+		if allowed[s] {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func parseAndNormalizeDomain(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", errors.New("domain cannot be empty")
+	}
+	if strings.Contains(s, "://") || strings.ContainsAny(s, " \t\r\n/\\:?#@") {
+		return "", fmt.Errorf("invalid domain %q: must be a bare hostname without scheme, port, path, or whitespace", raw)
+	}
+	s = strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(strings.ToLower(s), "*."), "."), ".")
+	if s == "" || strings.Contains(s, "*") {
+		return "", fmt.Errorf("invalid domain %q", raw)
+	}
+	ascii, err := strictDomainProfile.ToASCII(s)
+	if err != nil || ascii == "" {
+		return "", fmt.Errorf("invalid domain %q", raw)
+	}
+	return strings.ToLower(ascii), nil
+}
+
+func validateAndNormalizeDomainList(in []string) ([]string, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		d, err := parseAndNormalizeDomain(raw)
+		if err != nil {
+			return nil, err
+		}
+		if !seen[d] {
+			seen[d] = true
+			out = append(out, d)
+		}
+	}
+	return out, nil
+}
+
+func normalizeDomain(raw string) string {
+	d, _ := parseAndNormalizeDomain(raw)
+	return d
+}
+
+func dedupNormalizedDomains(lists ...[]string) []string {
+	var total int
+	for _, l := range lists {
+		total += len(l)
+	}
+	if total == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, total)
+	out := make([]string, 0, total)
+	for _, list := range lists {
+		for _, raw := range list {
+			if d := normalizeDomain(raw); d != "" && !seen[d] {
+				seen[d] = true
+				out = append(out, d)
+			}
+		}
+	}
+	return out
+}
+
+func normalizeDomainList(in []string) []string { return dedupNormalizedDomains(in) }
+
+func unionDomainLists(a, b []string) []string { return dedupNormalizedDomains(a, b) }
+
+// pruneDomainFilters drops allowed domains completely shadowed by blocked domains
+// (returning denyAll=true if none survive) and drops blocked domains outside every allowed domain.
+func pruneDomainFilters(allowed []string, denyAll bool, blocked []string) ([]string, bool, []string) {
+	if denyAll {
+		return nil, true, nil
+	}
+	if len(allowed) == 0 || len(blocked) == 0 {
+		return allowed, false, blocked
+	}
+	keptAllowed := make([]string, 0, len(allowed))
+	for _, a := range allowed {
+		if !slices.ContainsFunc(blocked, func(b string) bool { return domainMatches(a, b) }) {
+			keptAllowed = append(keptAllowed, a)
+		}
+	}
+	if len(keptAllowed) == 0 {
+		return nil, true, nil
+	}
+	keptBlocked := make([]string, 0, len(blocked))
+	for _, b := range blocked {
+		if slices.ContainsFunc(keptAllowed, func(a string) bool { return domainMatches(b, a) }) {
+			keptBlocked = append(keptBlocked, b)
+		}
+	}
+	if len(keptBlocked) == 0 {
+		keptBlocked = nil
+	}
+	return keptAllowed, false, keptBlocked
+}
+
+func intersectDomainLists(cur []string, curDenyAll bool, add []string) ([]string, bool) {
+	if curDenyAll {
+		return nil, true
+	}
+	norm := normalizeDomainList(add)
+	if len(norm) == 0 {
+		return cur, false
+	}
+	if len(cur) == 0 {
+		return norm, false
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, a := range cur {
+		for _, b := range norm {
+			if narrow, ok := narrowDomainPair(a, b); ok && !seen[narrow] {
+				seen[narrow] = true
+				out = append(out, narrow)
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil, true
+	}
+	return out, false
+}
+
+func narrowDomainPair(a, b string) (string, bool) {
+	if a == b || strings.HasSuffix(a, "."+b) {
+		return a, true
+	}
+	if strings.HasSuffix(b, "."+a) {
+		return b, true
+	}
+	return "", false
+}
+
+func domainAllowed(host string, allowed []string, denyAll bool, blocked []string) bool {
+	if denyAll {
+		return false
+	}
+	h := normalizeDomain(host)
+	if h == "" || slices.ContainsFunc(blocked, func(b string) bool { return domainMatches(h, b) }) {
+		return false
+	}
+	if len(allowed) == 0 {
+		return true
+	}
+	return slices.ContainsFunc(allowed, func(a string) bool { return domainMatches(h, a) })
+}
+
+func domainMatches(host, rule string) bool {
+	return host == rule || strings.HasSuffix(host, "."+rule)
+}
+
+func normalizeStringList(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if v := strings.ToLower(strings.TrimSpace(s)); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func toLowerSet(in []string) map[string]bool {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(in))
+	for _, s := range in {
+		if v := strings.ToLower(strings.TrimSpace(s)); v != "" {
+			out[v] = true
+		}
+	}
+	return out
+}
