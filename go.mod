@@ -29,6 +29,7 @@ require (
 	github.com/stretchr/testify v1.12.1
 	github.com/tidwall/gjson v1.20.7
 	github.com/tidwall/sjson v1.2.11
+	github.com/tiendc/go-deepcopy v1.7.2
 	github.com/valyala/fasthttp v1.81.0
 	github.com/wasilibs/go-re2 v1.13.0
 	go.opentelemetry.io/contrib/instrumentation/runtime v0.73.0
