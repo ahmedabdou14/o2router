@@ -43,8 +43,8 @@ const (
 
 // ErrFallback marks a backend error as eligible for failover to the next backend
 // in the configured chain. Built-in HTTP backends wrap transport errors, timeouts,
-// 429, and 5xx responses with ErrFallback; other 4xx errors and context.Canceled
-// stop failover.
+// rejected credentials (401, 403), 429, and 5xx responses with ErrFallback; other
+// 4xx errors and context.Canceled stop failover.
 var ErrFallback = errors.New("websearch: fallback")
 
 type retryAfterError struct {
@@ -467,6 +467,15 @@ func parseRetryAfterValue(raw string, now time.Time) (time.Duration, bool) {
 	return 0, false
 }
 
+func isFailoverStatus(status int) bool {
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests:
+		return true
+	default:
+		return status >= http.StatusInternalServerError
+	}
+}
+
 func doSearchHTTP(ctx context.Context, client *http.Client, req *http.Request, nowFn func() time.Time) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -482,7 +491,7 @@ func doSearchHTTP(ctx context.Context, client *http.Client, req *http.Request, n
 		_, _ = io.CopyN(io.Discard, resp.Body, maxErrorBodyDrainBytes)
 		_ = resp.Body.Close()
 	}()
-	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError {
+	if isFailoverStatus(resp.StatusCode) {
 		if ra := parseRetryAfter(resp.Header.Get("Retry-After"), resp.StatusCode, nowFn()); ra > 0 {
 			return nil, &retryAfterError{status: resp.StatusCode, retryAfter: ra}
 		}
