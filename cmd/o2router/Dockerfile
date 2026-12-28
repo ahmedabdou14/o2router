@@ -24,7 +24,7 @@ RUN --network=none --mount=type=cache,id=o2router-go-api-test,target=/root/.cach
 # Build the live tests here: the Valkey server needs a newer glibc than this stage has.
 FROM source AS valkey-test-build
 RUN --network=none --mount=type=cache,id=o2router-go-api-test,target=/root/.cache/go-build \
-    set -e; for p in cluster plugins/limits plugins/routing testkit/conformance; do go test -c -race -o "/out/${p##*/}.test" "./$p"; done
+    go test -c -race -o /out/ ./cluster ./plugins/limits ./plugins/routing ./testkit/conformance
 
 # Runs them against a standalone Valkey and a three-shard Valkey Cluster on loopback.
 FROM valkey/valkey:9.2.2@sha256:1789cb9924bde095461d6d1f4543deefa5929aaff7808a86f4b8f0f275a60b91 AS valkey-test
@@ -67,7 +67,7 @@ pg initdb -D /tmp/pgdata -U o2router -E UTF8 --no-locale --auth=trust --no-sync 
 pg pg_ctl -D /tmp/pgdata -w -s \
     -o "-c listen_addresses=127.0.0.1 -c unix_socket_directories= -c fsync=off -c log_min_messages=warning" start
 O2ROUTER_TEST_POSTGRES_DSN="postgres://o2router:o2router@127.0.0.1:5432/postgres?sslmode=disable" \
-    go test -race -shuffle=on -run '^(TestPostgresSource_Live|TestProfiles_Boot)$' ./plugins/apikeys ./profiles
+    go test -race -shuffle=on -run '^TestPostgresSource_Live$|^TestProfiles_Boot$/^cluster$' ./plugins/apikeys ./profiles
 SH
 
 FROM source AS lint

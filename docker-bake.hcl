@@ -19,12 +19,12 @@ group "check-gateway" {
 }
 
 group "check-static" {
-  targets = ["workflows", "dockerfile", "api-lint", "govulncheck", "betterleaks", "alerts-test"]
+  targets = ["workflows", "api-lint", "govulncheck", "betterleaks", "alerts-test"]
 }
 
-// Keep the runtime scan and browser suite with the UI build they share.
+// The browser Dockerfile check also pulls in the UI image.
 group "check-delivery" {
-  targets = ["ui-test", "ui-lint", "dashboard-e2e", "site-test", "chart-test", "trivy"]
+  targets = ["dockerfile", "ui-test", "ui-lint", "dashboard-e2e", "site-test", "chart-test", "trivy"]
 }
 
 // actionlint and zizmor on .github, shellcheck, Markdown links, and the base image pin check.

@@ -315,63 +315,63 @@ func TestProfiles_Boot(t *testing.T) {
 	mock := httptest.NewServer(testkit.DefaultMockUpstream())
 	t.Cleanup(mock.Close)
 	for _, name := range profiles(t) {
-		if name == "cluster" && !clusterServices(t) {
-			t.Log("cluster: not booted, set O2ROUTER_TEST_POSTGRES_DSN")
-			continue
-		}
-		dir, cfg := appDir(t, name, mock.URL, true)
-		if _, ok := dashboardConfig(t, name, true); ok {
-			// profiles/run.sh passes -admin-listen 127.0.0.1:8081 for the dashboard.
-			admin := gateway.AdminAPIConfig{}
-			if cfg.AdminAPI != nil {
-				admin = *cfg.AdminAPI
+		t.Run(name, func(t *testing.T) {
+			if name == "cluster" {
+				clusterServices(t)
 			}
-			admin.Enabled, admin.Listen = true, "127.0.0.1:8081"
-			cfg.AdminAPI = &admin
-		}
-		gw, err := gateway.New(append(options(t, name, cfg), gateway.WithAppDir(dir))...)
-		if err != nil {
-			t.Fatalf("%s: gateway.New: %v", name, err)
-		}
-		ctx, cancel := context.WithCancel(t.Context())
-		t.Cleanup(cancel)
-		err = gw.Bootstrap(ctx)
-		if err != nil {
-			t.Fatalf("%s: Bootstrap: %v", name, err)
-		}
-		h := &testkit.Harness{Gateway: gw}
-		if resp := h.Do("GET", "/livez", nil, nil); resp.StatusCode() != 200 {
-			t.Errorf("%s: /livez = %d", name, resp.StatusCode())
-		}
-		if name == "sovereign" && gw.Server().Config.LogsStore != nil {
-			t.Error("sovereign booted with a request log store")
-		}
-		if name == "minimal" || name == "cluster" {
-			const prompt = "profile-retention-sample"
-			body := []byte(`{"model":"openai/mock-gpt-4o","messages":[{"role":"user","content":"` + prompt + `"}]}`)
-			headers := map[string]string{"Content-Type": "application/json", "x-bf-vk": profileEnv["O2ROUTER_DEMO_VK"]}
-			resp := h.Do("POST", "/v1/chat/completions", headers, body)
-			if resp.StatusCode() != 200 {
-				t.Errorf("%s: chat completion = %d %s", name, resp.StatusCode(), resp.Body())
-			} else if name == "minimal" {
-				checkSQLiteRetention(t, gw.Server().Config.LogsStore, dir, prompt, resp)
+			dir, cfg := appDir(t, name, mock.URL, true)
+			if _, ok := dashboardConfig(t, name, true); ok {
+				// profiles/run.sh passes -admin-listen 127.0.0.1:8081 for the dashboard.
+				admin := gateway.AdminAPIConfig{}
+				if cfg.AdminAPI != nil {
+					admin = *cfg.AdminAPI
+				}
+				admin.Enabled, admin.Listen = true, "127.0.0.1:8081"
+				cfg.AdminAPI = &admin
 			}
-		}
-		if err := gw.Close(); err != nil {
-			t.Errorf("%s: Close: %v", name, err)
-		}
-		cancel()
+			gw, err := gateway.New(append(options(t, name, cfg), gateway.WithAppDir(dir))...)
+			if err != nil {
+				t.Fatalf("%s: gateway.New: %v", name, err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			t.Cleanup(cancel)
+			err = gw.Bootstrap(ctx)
+			if err != nil {
+				t.Fatalf("%s: Bootstrap: %v", name, err)
+			}
+			h := &testkit.Harness{Gateway: gw}
+			if resp := h.Do("GET", "/livez", nil, nil); resp.StatusCode() != 200 {
+				t.Errorf("%s: /livez = %d", name, resp.StatusCode())
+			}
+			if name == "sovereign" && gw.Server().Config.LogsStore != nil {
+				t.Error("sovereign booted with a request log store")
+			}
+			if name == "minimal" || name == "cluster" {
+				const prompt = "profile-retention-sample"
+				body := []byte(`{"model":"openai/mock-gpt-4o","messages":[{"role":"user","content":"` + prompt + `"}]}`)
+				headers := map[string]string{"Content-Type": "application/json", "x-bf-vk": profileEnv["O2ROUTER_DEMO_VK"]}
+				resp := h.Do("POST", "/v1/chat/completions", headers, body)
+				if resp.StatusCode() != 200 {
+					t.Errorf("%s: chat completion = %d %s", name, resp.StatusCode(), resp.Body())
+				} else if name == "minimal" {
+					checkSQLiteRetention(t, gw.Server().Config.LogsStore, dir, prompt, resp)
+				}
+			}
+			if err := gw.Close(); err != nil {
+				t.Errorf("%s: Close: %v", name, err)
+			}
+			cancel()
+		})
 	}
 }
 
 // clusterServices points the cluster profile at the Postgres server named by
-// O2ROUTER_TEST_POSTGRES_DSN and an in-process miniredis for Valkey. It reports
-// false without a DSN.
-func clusterServices(t *testing.T) bool {
+// O2ROUTER_TEST_POSTGRES_DSN and an in-process miniredis for Valkey.
+func clusterServices(t *testing.T) {
 	t.Helper()
 	dsn := os.Getenv("O2ROUTER_TEST_POSTGRES_DSN")
 	if dsn == "" {
-		return false
+		t.Skip("O2ROUTER_TEST_POSTGRES_DSN is not set")
 	}
 	pg, err := pgx.ParseConfig(dsn)
 	if err != nil {
@@ -383,5 +383,4 @@ func clusterServices(t *testing.T) bool {
 	t.Setenv("O2ROUTER_PG_PASSWORD", pg.Password)
 	t.Setenv("O2ROUTER_PG_DB", pg.Database)
 	t.Setenv("O2ROUTER_VALKEY_URL", "redis://"+miniredis.RunT(t).Addr()+"/0")
-	return true
 }
