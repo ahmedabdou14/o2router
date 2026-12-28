@@ -100,6 +100,19 @@ func TestPreLLMHookPolicyModesHeadersAndFallbacks(t *testing.T) {
 			wantHeader: outcomeModeNative,
 		},
 		{
+			name:       "native_only_under_vpc_only_rejects_before_the_model_call",
+			cfg:        Config{Enabled: true, Mode: ModeNativeOnly, VPCOnly: true, DefaultChain: []string{"stub"}},
+			req:        newOpenAIWebSearchChatReq,
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:        "fallback_mode_under_vpc_only_uses_vpc_safe_backend",
+			cfg:         Config{Enabled: true, Mode: ModeNativeWithFallback, VPCOnly: true, DefaultChain: []string{"stub"}},
+			req:         newOpenAIWebSearchChatReq,
+			wantHeader:  outcomeModeGateway,
+			wantRemoved: true,
+		},
+		{
 			name:        "client_override_off_strips_search",
 			cfg:         Config{Enabled: true, Mode: ModeNativeOnly, OnDenied: OnDeniedStrip, AllowClientOverride: true},
 			edge:        websearchctx.EdgeInput{WebSearch: "off"},
@@ -127,7 +140,7 @@ func TestPreLLMHookPolicyModesHeadersAndFallbacks(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			cfg := tc.cfg
-			cfg.SearchProviders = map[string]ProviderConfig{"stub": {Type: "sdk"}}
+			cfg.SearchProviders = map[string]ProviderConfig{"stub": {Type: "sdk", VPCSafe: true}}
 			p, err := New(cfg, loopbackDeps(), WithBackend("stub", stub))
 			if err != nil {
 				t.Fatal(err)

@@ -1280,6 +1280,9 @@ func (p *Plugin) chooseExecutionMode(req *schemas.BifrostRequest, plan attemptPl
 	}
 	eligibleGateway := p.hasEligibleGatewayBackend(plan.eff, overrideChain)
 	if plan.eff.VPCOnly {
+		if plan.eff.Mode == ModeNativeOnly {
+			return false, false, p.denyShortCircuit(http.StatusForbidden, errCodePolicyDenied, "native_only search mode cannot be satisfied under vpc_only policy.")
+		}
 		if !eligibleGateway {
 			return false, false, p.denyShortCircuit(http.StatusForbidden, "policy_websearch_vpc_backend_unavailable", "No VPC-safe gateway search backend is available under vpc_only policy.")
 		}
