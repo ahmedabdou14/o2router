@@ -52,8 +52,35 @@ var (
 	refreshLua string
 	refreshScr = redis.NewScriptServerSHA(refreshLua)
 
+	//go:embed rolling_window.lua
+	rollingWindowLua string
+
+	//go:embed admit_rolling.lua
+	admitRollingLua string
+	admitRollingScr = redis.NewScriptServerSHA(rollingWindowLua + admitRollingLua)
+
+	//go:embed finish_rolling.lua
+	finishRollingLua string
+	finishRollingScr = redis.NewScriptServerSHA(rollingWindowLua + finishRollingLua)
+
+	//go:embed rollback_rolling.lua
+	rollbackRollingLua string
+	rollbackRollingScr = redis.NewScriptServerSHA(rollingWindowLua + rollbackRollingLua)
+
+	//go:embed refresh_rolling.lua
+	refreshRollingLua string
+	refreshRollingScr = redis.NewScriptServerSHA(refreshRollingLua)
+
+	//go:embed pressure.lua
+	pressureLua string
+	pressureScr = redis.NewScriptServerSHA(pressureLua)
+
 	readinessScr = redis.NewScriptServerSHA("return 1")
-	scripts      = []*redis.Script{admitScr, finishScr, rollbackScr, refreshScr}
+	scripts      = []*redis.Script{
+		admitScr, finishScr, rollbackScr, refreshScr,
+		admitRollingScr, finishRollingScr, rollbackRollingScr, refreshRollingScr,
+		pressureScr,
+	}
 )
 
 const (
@@ -171,12 +198,19 @@ type ValkeyStore struct {
 	fallback         *MemoryStore
 	log              *slog.Logger
 	nowFn            func() time.Time
+	customClock      bool
+	rolling          bool
+	priorityOn       bool
+	spanSec          int64
+	burstSec         int64
+	aimd             aimdSettings
 
 	stopRenewal context.CancelFunc
 	done        chan struct{}
 	retryNotify chan struct{}
 
 	valkeyErrors atomic.Int64
+	utilBits     atomic.Uint64
 
 	probeMu    sync.Mutex
 	probeUntil time.Time
@@ -204,6 +238,11 @@ type ValkeyOptions struct {
 	FinishRetryDelay time.Duration
 	FailMode         FailMode
 	Now              func() time.Time
+	Rolling          bool
+	RollingSpan      time.Duration
+	BurstSpan        time.Duration
+	PriorityOn       bool
+	AIMD             aimdSettings
 }
 
 // NewValkeyStore creates a ValkeyStore over rdb and starts its background lease renewer.
@@ -229,9 +268,27 @@ func NewValkeyStore(rdb redis.Scripter, closer func() error, opts ValkeyOptions,
 	if opts.FailMode == "" {
 		opts.FailMode = FailOpen
 	}
+	customClock := opts.Now != nil
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
+	}
+	var spanSec, burstSec int64
+	if opts.Rolling {
+		span := opts.RollingSpan
+		if span <= 0 {
+			span = defaultRollingSpan
+		}
+		burst := opts.BurstSpan
+		if burst <= 0 {
+			burst = defaultBurstSpan
+		}
+		spanSec = int64(span / time.Second)
+		burstSec = int64(burst / time.Second)
+	}
+	aimd := opts.AIMD
+	if aimd.floor <= 0 {
+		aimd = aimdFrom(fillPressure(PressureConfig{Enabled: true}))
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -245,13 +302,23 @@ func NewValkeyStore(rdb redis.Scripter, closer func() error, opts ValkeyOptions,
 		finishRetryDelay: opts.FinishRetryDelay,
 		failMode:         opts.FailMode,
 		fallback: NewMemoryStoreWithOptions(MemoryOptions{
-			Window:  opts.Window,
-			Lease:   opts.Lease,
-			MaxHold: opts.MaxHold,
-			Now:     nowFn,
+			Window:      opts.Window,
+			Lease:       opts.Lease,
+			MaxHold:     opts.MaxHold,
+			Now:         nowFn,
+			Rolling:     opts.Rolling,
+			RollingSpan: opts.RollingSpan,
+			BurstSpan:   opts.BurstSpan,
+			PriorityOn:  opts.PriorityOn,
 		}),
 		log:         log,
 		nowFn:       nowFn,
+		customClock: customClock,
+		rolling:     opts.Rolling,
+		priorityOn:  opts.PriorityOn,
+		spanSec:     spanSec,
+		burstSec:    burstSec,
+		aimd:        aimd,
 		stopRenewal: cancel,
 		done:        make(chan struct{}),
 		retryNotify: make(chan struct{}, 1),
@@ -268,6 +335,9 @@ func NewValkeyStore(rdb redis.Scripter, closer func() error, opts ValkeyOptions,
 func (v *ValkeyStore) Admit(ctx context.Context, tenant, requestID string, scopes []ScopeLimit, estimate int) (Held, *Refusal) {
 	if len(scopes) == 0 {
 		return Held{}, nil
+	}
+	if v.enhanced() {
+		return v.admitRolling(ctx, tenant, requestID, scopes, estimate)
 	}
 	if !v.up() {
 		return v.handleUnavailable(ctx, tenant, requestID, scopes, estimate)
@@ -455,7 +525,7 @@ func validAdmitExpiry(raw any, hasCounter bool) bool {
 // reach.
 func (v *ValkeyStore) rollback(ctx context.Context, tenant, requestID string, scopes []ScopeLimit, groups [][]int, held Held, deadline time.Time) {
 	for _, idx := range groups {
-		r := v.newRetry(rollbackScr, tenant, requestID, scopes, idx, held, scriptArgs{})
+		r := v.newRetry(v.rollbackScript(), tenant, requestID, scopes, idx, held, scriptArgs{})
 		r.deadline = deadline
 		_, err := v.call(ctx, r.script, r.member, r.scopes, r.args)
 		switch {
@@ -540,7 +610,7 @@ func (v *ValkeyStore) Finish(ctx context.Context, tenant, requestID string, scop
 	var callErr error
 	charged := true
 	for _, idx := range tagGroups(scopes) {
-		r := v.newRetry(finishScr, tenant, requestID, scopes, idx, held, a)
+		r := v.newRetry(v.finishScript(), tenant, requestID, scopes, idx, held, a)
 		r.deadline = deadline
 		if !up {
 			failed = append(failed, r)
@@ -920,7 +990,11 @@ func (v *ValkeyStore) renewOne(ctx context.Context, r openSlot) (closed bool, er
 		if !hasInFlightCap(sub) {
 			continue
 		}
-		if _, err = v.call(ctx, refreshScr, r.held.member, sub, scriptArgs{arg: max(ttl.Milliseconds(), 1)}); err != nil {
+		a := scriptArgs{arg: max(ttl.Milliseconds(), 1)}
+		if v.enhanced() {
+			a.held = subHeld(r.held, r.scopes, idx)
+		}
+		if _, err = v.call(ctx, v.refreshScript(), r.held.member, sub, a); err != nil {
 			break
 		}
 	}
@@ -988,6 +1062,9 @@ func (v *ValkeyStore) noteOutcome(tenant string, err error) {
 // of a scope carries the tag {<scope>:<id>}, so callers sharing a scope
 // instance share its counters and one call never spans cluster slots.
 func (v *ValkeyStore) call(ctx context.Context, script *redis.Script, member string, scopes []ScopeLimit, a scriptArgs) (any, error) {
+	if isRollingScript(script) {
+		return v.callRolling(ctx, script, member, scopes, a)
+	}
 	n := len(scopes)
 	ks := make([]string, 2*n+2, 2*n+3)
 	tag := scopeTag(scopes[0])
@@ -1066,6 +1143,9 @@ func subHeld(held Held, scopes []ScopeLimit, idx []int) Held {
 	offsets := windowOffsets(scopes)
 	for _, i := range idx {
 		sub.windows = append(sub.windows, at(held.windows, i))
+		if len(held.charges) > 0 {
+			sub.charges = append(sub.charges, at(held.charges, i))
+		}
 		for w := range scopes[i].Windows {
 			sub.windowStarts = append(sub.windowStarts, at(held.windowStarts, offsets[i]+w))
 		}

@@ -453,15 +453,22 @@ func TestAIMDCooldownDoesNotRecover(t *testing.T) {
 	}
 }
 
-func TestValkeyRejectsRollingAndPriority(t *testing.T) {
+func TestValkeyAcceptsRollingAndPriority(t *testing.T) {
 	t.Parallel()
-	_, err := New(Config{
-		Backend: backendValkey, ValkeyURL: "redis://127.0.0.1:6379",
+	p, err := New(Config{
+		Backend: backendValkey, ValkeyURL: "redis://127.0.0.1:1",
 		Rolling:  &RollingConfig{Enabled: true},
 		Priority: &PriorityConfig{Enabled: true},
 	}, discardLog())
-	if err == nil {
-		t.Fatal("valkey accepted rolling and priority")
+	if err != nil {
+		t.Fatalf("valkey rejected rolling and priority: %v", err)
+	}
+	_ = p.Cleanup()
+	if _, err := New(Config{
+		Backend: backendValkey, ValkeyURL: "redis://127.0.0.1:1",
+		Rolling: &RollingConfig{Enabled: true, Window: 10 * time.Second, BurstWindow: 10 * time.Second},
+	}, discardLog()); err == nil {
+		t.Fatal("valkey accepted invalid rolling burst_window >= window")
 	}
 }
 

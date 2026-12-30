@@ -156,6 +156,11 @@ func (r *trackedRequest) takeBilled() (int, int64) {
 	return tokens, cost
 }
 
+type sharedPressureStore interface {
+	HeadroomMilli(ctx context.Context, provider, model string, now time.Time) (int, time.Time, time.Time, int64, error)
+	ObserveUpstream429(ctx context.Context, provider, model string, now time.Time) (int, time.Time, time.Time, int64, error)
+}
+
 // Plugin implements Bifrost LLMPlugin, HTTPTransportPlugin (backstop & Retry-After header),
 // and plugin.Drainer (releasing active leases before shutdown closes the store).
 type Plugin struct {
@@ -168,6 +173,7 @@ type Plugin struct {
 	refresher     LeaseRefresher
 	valkeyRef     *ValkeyStore
 	postgresRef   *PostgresStore
+	pressureRef   sharedPressureStore
 	aimd          *pressure
 	priorityPol   priorityPolicy
 	shedTotal     atomic.Int64
@@ -417,13 +423,7 @@ func buildBackendStore(cfg Config, backend string, log *slog.Logger) (Store, *Va
 		if err != nil {
 			return nil, nil, err
 		}
-		vstore := NewValkeyStore(rdb, rdb.Close, ValkeyOptions{
-			Timeout:  cfg.Timeout,
-			Lease:    lease,
-			Window:   window,
-			MaxHold:  maxHold,
-			FailMode: cfg.FailMode,
-		}, log)
+		vstore := NewValkeyStore(rdb, rdb.Close, valkeyOptions(cfg, window, lease, maxHold), log)
 		return vstore, vstore, nil
 	default:
 		return nil, nil, fmt.Errorf("limits: unknown backend %q (want memory, valkey, or postgres)", backend)
@@ -490,6 +490,7 @@ func (p *Plugin) finishInit(cfg Config, backend string, vstore *ValkeyStore) {
 	} else if pg, ok := baseStore.(*PostgresStore); ok {
 		p.postgresRef = pg
 	}
+	p.pressureRef = resolvePressureStore(p.store, baseStore, vstore)
 	p.priorityPol = policyFrom(cfg.priorityCfg())
 	if cfg.pressureCfg().Enabled {
 		p.aimd = newPressure(aimdFrom(cfg.pressureCfg()))
@@ -499,6 +500,19 @@ func (p *Plugin) finishInit(cfg Config, backend string, vstore *ValkeyStore) {
 	p.policy = compileRules(cfg)
 	p.wireLateSettlement(vstore)
 	p.initMetrics()
+}
+
+func resolvePressureStore(store, base Store, vstore *ValkeyStore) sharedPressureStore {
+	if ps, ok := store.(sharedPressureStore); ok {
+		return ps
+	}
+	if ps, ok := base.(sharedPressureStore); ok {
+		return ps
+	}
+	if vstore != nil {
+		return vstore
+	}
+	return nil
 }
 
 func (p *Plugin) wireLateSettlement(vstore *ValkeyStore) {
@@ -1078,8 +1092,8 @@ func (p *Plugin) prepareScopes(ctx context.Context, req *schemas.BifrostRequest,
 
 func (p *Plugin) headroomMilli(ctx context.Context, provider, model string) int {
 	now := p.nowFn()
-	if p.postgresRef != nil {
-		milli, updated, cool, hits, err := p.postgresRef.HeadroomMilli(ctx, provider, model, now)
+	if p.pressureRef != nil {
+		milli, updated, cool, hits, err := p.pressureRef.HeadroomMilli(ctx, provider, model, now)
 		if err == nil {
 			if hits > 0 || milli < aimdFull {
 				p.aimd.adopt(provider, model, milli, updated, cool, hits)
@@ -1148,8 +1162,8 @@ func (p *Plugin) observeUpstream(ctx *schemas.BifrostContext, rec *trackedReques
 		provider = "unknown"
 	}
 	now := p.nowFn()
-	if p.postgresRef != nil {
-		if milli, updated, cool, hits, err := p.postgresRef.ObserveUpstream429(ctx, provider, model, now); err == nil {
+	if p.pressureRef != nil {
+		if milli, updated, cool, hits, err := p.pressureRef.ObserveUpstream429(ctx, provider, model, now); err == nil {
 			p.aimd.adopt(provider, model, milli, updated, cool, hits)
 			return
 		}
