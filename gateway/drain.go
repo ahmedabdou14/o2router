@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -83,24 +84,48 @@ func endAfterDrain(stopping <-chan struct{}, drainers []plugin.Drainer, drain ti
 		cut()
 		ctx, cancel := context.WithTimeout(context.Background(), settleTimeout)
 		defer cancel()
-		// In parallel, so one slow plugin cannot use up the others' settle time.
-		var wg sync.WaitGroup
-		for _, d := range drainers {
-			wg.Go(func() {
-				n, err := d.EndRequests(ctx)
-				if err != nil {
-					log.Warn("drain ended with unsettled requests", "requests", n, "error", err)
-				} else if n > 0 {
-					log.Info("drain settled open requests", "requests", n)
-				}
-			})
-		}
-		wg.Wait()
+		_ = settleAll(ctx, drainers, log)
 	}()
 	return func() {
 		close(quit)
 		<-done
 	}
+}
+
+// settleAll ends open requests in parallel, so one slow plugin cannot use up the
+// others' settle time.
+func settleAll(ctx context.Context, drainers []plugin.Drainer, log *slog.Logger) error {
+	errs := make([]error, len(drainers))
+	var wg sync.WaitGroup
+	for i, d := range drainers {
+		wg.Go(func() {
+			n, err := d.EndRequests(ctx)
+			if err != nil {
+				log.Warn("drain ended with unsettled requests", "requests", n, "error", err)
+			} else if n > 0 {
+				log.Info("drain settled open requests", "requests", n)
+			}
+			errs[i] = err
+		})
+	}
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
+// Drain fails the readiness check for good and has every Drainer plugin settle
+// its open requests before ctx ends. Embedders call it once their own server has
+// stopped and before Close. Run drains by itself.
+func (g *Gateway) Drain(ctx context.Context) error {
+	g.draining.Store(true)
+	g.stopMu.Lock()
+	defer g.stopMu.Unlock()
+	g.bootMu.Lock()
+	drainers, closed := g.drainers, g.closed
+	g.bootMu.Unlock()
+	if closed {
+		return nil
+	}
+	return settleAll(ctx, drainers, g.log)
 }
 
 func startAndRelayStop(
