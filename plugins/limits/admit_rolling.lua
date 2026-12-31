@@ -185,7 +185,11 @@ for i = 1, n do
   if p.cap > 0 then
     local zkey = p.tier == 1 and KEYS[2 * n + i] or KEYS[n + i]
     redis.call('ZADD', zkey, now + ttl, ARGV[1])
-    redis.call('PEXPIRE', zkey, ttl)
+    -- PEXPIRE GT treats a key with no TTL (PTTL == -1, including a new ZSET) as
+    -- infinite and would leave it without an expiry. PTTL < ttl sets an expiry
+    -- on those keys and only lengthens a shorter one.
+    local cur = redis.call('PTTL', zkey)
+    if cur < ttl then redis.call('PEXPIRE', zkey, ttl) end
   end
 end
 for j, w in ipairs(wins) do

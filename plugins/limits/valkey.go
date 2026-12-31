@@ -985,19 +985,7 @@ func (v *ValkeyStore) renewOne(ctx context.Context, r openSlot) (closed bool, er
 			ttl = rem
 		}
 	}
-	for _, idx := range tagGroups(r.scopes) {
-		sub := pick(r.scopes, idx)
-		if !hasInFlightCap(sub) {
-			continue
-		}
-		a := scriptArgs{arg: max(ttl.Milliseconds(), 1)}
-		if v.enhanced() {
-			a.held = subHeld(r.held, r.scopes, idx)
-		}
-		if _, err = v.call(ctx, v.refreshScript(), r.held.member, sub, a); err != nil {
-			break
-		}
-	}
+	renewed, capped, parsed, err := v.renewGroups(ctx, r, ttl)
 	if isClosedErr(err) || ctx.Err() != nil {
 		return true, err
 	}
@@ -1006,8 +994,46 @@ func (v *ValkeyStore) renewOne(ctx context.Context, r openSlot) (closed bool, er
 		if !isOutage(err) {
 			v.replyFailed(r.tenant, err)
 		}
+		return false, err
 	}
-	return false, err
+	// Every capped group answered 0: the lease is settled, expired, or gone.
+	// Drop it so later passes do not keep sending no-op refreshes.
+	if parsed && capped > 0 && renewed == 0 {
+		v.mu.Lock()
+		delete(v.open, r.held.member)
+		v.mu.Unlock()
+	}
+	return false, nil
+}
+
+// renewGroups refreshes every capped hash-tag group. renewed is the sum of the
+// script replies, capped is how many groups were called, and parsed is false
+// when a reply was not the integer count those scripts return.
+func (v *ValkeyStore) renewGroups(ctx context.Context, r openSlot, ttl time.Duration) (renewed int64, capped int, parsed bool, err error) {
+	parsed = true
+	for _, idx := range tagGroups(r.scopes) {
+		sub := pick(r.scopes, idx)
+		if !hasInFlightCap(sub) {
+			continue
+		}
+		capped++
+		a := scriptArgs{arg: max(ttl.Milliseconds(), 1)}
+		if v.enhanced() {
+			a.held = subHeld(r.held, r.scopes, idx)
+		}
+		var res any
+		res, err = v.call(ctx, v.refreshScript(), r.held.member, sub, a)
+		if err != nil {
+			return renewed, capped, parsed, err
+		}
+		n, ok := res.(int64)
+		if !ok {
+			parsed = false
+			continue
+		}
+		renewed += n
+	}
+	return renewed, capped, parsed, nil
 }
 
 func (v *ValkeyStore) pruneAndList() (open, overdue []openSlot) {
