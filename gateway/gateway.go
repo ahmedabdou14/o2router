@@ -220,6 +220,7 @@ type Gateway struct {
 	draining     atomic.Bool
 
 	runMu  sync.Mutex
+	stopMu sync.Mutex // Keeps Drain and Close apart. Taken before bootMu.
 	bootMu sync.Mutex
 	booted bool
 	closed bool
@@ -631,7 +632,8 @@ func attachAuditSinks(a *auditLog, ac AuditConfig, eg egress.Options, log *slog.
 // is cancelled or SIGINT/SIGTERM arrives, then drains open requests and cleans up
 // plugins. Because BifrostHTTPServer.Start traps process signals internally, Run
 // sends SIGTERM to the current process when ctx cancels; library callers embedding
-// O2 Router inside a larger process should use Bootstrap, Handler, and Close directly.
+// O2 Router inside a larger process should use Bootstrap, Handler, Drain, and Close
+// directly.
 func (g *Gateway) Run(ctx context.Context) error {
 	if !g.runMu.TryLock() {
 		return errors.New("o2router: gateway is already running")
@@ -694,6 +696,8 @@ func (g *Gateway) Close() error {
 
 func (g *Gateway) close(bifrostStopped bool) error {
 	g.draining.Store(true)
+	g.stopMu.Lock()
+	defer g.stopMu.Unlock()
 	g.bootMu.Lock()
 	if g.closed {
 		g.bootMu.Unlock()

@@ -270,6 +270,9 @@ func hardBlocked(addr netip.Addr) bool {
 	return false
 }
 
+// IsPrivate reports whether addr is in the ranges AllowPrivate unlocks.
+func IsPrivate(addr netip.Addr) bool { return softBlocked(addr.Unmap()) }
+
 func softBlocked(addr netip.Addr) bool {
 	return addr.IsLoopback() || addr.IsPrivate() || cgnatPrefix.Contains(addr)
 }

@@ -114,6 +114,11 @@ func TestValidateConfigRejections(t *testing.T) {
 			cfg:     Config{MaxRedirects: -1},
 			wantErr: "max_redirects",
 		},
+		{
+			name:    "rejects negative max_response_bytes",
+			cfg:     Config{MaxResponseBytes: -1},
+			wantErr: "max_response_bytes",
+		},
 	}
 
 	for _, tc := range cases {

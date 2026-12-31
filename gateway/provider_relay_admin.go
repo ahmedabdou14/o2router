@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
@@ -195,12 +196,21 @@ func (g *Gateway) hasNoConfigStore() bool {
 	return g == nil || g.srv == nil || g.srv.Config == nil || g.srv.Config.ConfigStore == nil
 }
 
-func (g *Gateway) cleanProviderConfig(ctx context.Context, name string) *configstore.ProviderConfig {
+// storeReadContext bounds a config store read made for an admin request. The
+// request's own context is unsafe there: database/sql watches it from a goroutine
+// that can outlive the query, and fasthttp resets and reuses it.
+func storeReadContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), 5*time.Second)
+}
+
+func (g *Gateway) cleanProviderConfig(name string) *configstore.ProviderConfig {
 	if g == nil || name == "" {
 		return nil
 	}
 	var clean *configstore.ProviderConfig
 	if !g.hasNoConfigStore() {
+		ctx, cancel := storeReadContext()
+		defer cancel()
 		stored, err := g.srv.Config.ConfigStore.GetProviderConfig(ctx, schemas.ModelProvider(name))
 		if err == nil && stored != nil {
 			clean = stored.Redacted()
@@ -224,7 +234,7 @@ func (g *Gateway) sanitizeSingleProviderResponse(ctx *fasthttp.RequestCtx) (stri
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return "", nil
 	}
-	name, clean, changed := g.sanitizeProviderDoc(ctx, doc)
+	name, clean, changed := g.sanitizeProviderDoc(doc)
 	if !changed {
 		return name, clean
 	}
@@ -236,10 +246,7 @@ func (g *Gateway) sanitizeSingleProviderResponse(ctx *fasthttp.RequestCtx) (stri
 	return name, clean
 }
 
-func (g *Gateway) sanitizeProviderDoc(
-	ctx context.Context,
-	doc map[string]json.RawMessage,
-) (string, *configstore.ProviderConfig, bool) {
+func (g *Gateway) sanitizeProviderDoc(doc map[string]json.RawMessage) (string, *configstore.ProviderConfig, bool) {
 	rawName, ok := doc["name"]
 	if !ok {
 		return "", nil, false
@@ -248,7 +255,7 @@ func (g *Gateway) sanitizeProviderDoc(
 	if err := json.Unmarshal(rawName, &name); err != nil || name == "" {
 		return "", nil, false
 	}
-	clean := g.cleanProviderConfig(ctx, name)
+	clean := g.cleanProviderConfig(name)
 	changed := false
 	if g.providerRelay != nil && clean != nil {
 		if err := applyCleanFieldsToProviderDoc(doc, clean); err == nil {

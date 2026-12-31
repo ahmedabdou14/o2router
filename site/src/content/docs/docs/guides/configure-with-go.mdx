@@ -64,7 +64,7 @@ For another recipe, replace both `limits.Factory()` and `LimitsSettings()` with 
 
 Use `gw.Run(ctx)` only in a standalone command. It owns process signals, can send `SIGTERM` to the process on cancellation and calls `Close` before returning.
 
-In an existing server, call `gw.Bootstrap(ctx)` once and serve `gw.Handler()`. Keep the gateway for the lifetime of the process. On shutdown, stop accepting requests and drain your HTTP server, including open streams, before calling `gw.Close()`. The embedded server does not expose a shutdown hook for every background worker.
+In an existing server, call `gw.Bootstrap(ctx)` once and serve `gw.Handler()`. Keep the gateway for the lifetime of the process. On shutdown, stop accepting requests and drain your HTTP server, including open streams. Then call `gw.Drain(ctx)` so plugins settle requests that did not finish, and `gw.Close()` last. The embedded server does not expose a shutdown hook for every background worker.
 
 Make `Cleanup` idempotent for a plugin that implements both LLM and MCP hooks. Bifrost shuts down each registration separately, so the same instance can receive more than one cleanup call. Release shared resources only once.
 

@@ -44,6 +44,7 @@ type providerTarget struct {
 	hasProviderToken          bool
 	transport                 *http.Transport
 	disableDuplicatePOSTCheck bool
+	allowPrivate              bool
 }
 
 type attemptEntry struct {
@@ -52,6 +53,7 @@ type attemptEntry struct {
 	expiresAt          time.Time
 	expectedBodySHA256 [sha256.Size]byte
 	hasExpectedDigest  bool
+	sendOptions
 
 	mu        sync.Mutex
 	seenSends map[[sha256.Size]byte]struct{}
@@ -104,6 +106,7 @@ type Relay struct {
 	cfg            Config
 	resolver       egress.Resolver
 	policy         *egress.Policy
+	privatePolicy  *egress.Policy
 	transport      *http.Transport
 	ln             net.Listener
 	addr           string
@@ -127,6 +130,7 @@ type Relay struct {
 	redirectsBlocked  atomic.Int64
 	digestMismatches  atomic.Int64
 	authRejected      atomic.Int64
+	responsesTooLarge atomic.Uint64
 }
 
 // New starts a loopback provider send-boundary relay on 127.0.0.1:0.
@@ -140,6 +144,11 @@ func New(cfg Config) (*Relay, error) {
 	pol, err := egress.NewPolicy(egOpts)
 	if err != nil {
 		return nil, fmt.Errorf("providerrelay: egress policy: %w", err)
+	}
+	egOpts.AllowPrivate = true
+	privatePol, err := egress.NewPolicy(egOpts)
+	if err != nil {
+		return nil, fmt.Errorf("providerrelay: private egress policy: %w", err)
 	}
 	tr, err := buildRelayTransport(norm, resolver, "", 0)
 	if err != nil {
@@ -161,6 +170,7 @@ func New(cfg Config) (*Relay, error) {
 		cfg:            norm,
 		resolver:       resolver,
 		policy:         pol,
+		privatePolicy:  privatePol,
 		transport:      tr,
 		ln:             ln,
 		addr:           ln.Addr().String(),
@@ -221,14 +231,15 @@ func buildRelayTransport(
 	tr.MaxIdleConns = 0
 	tr.MaxIdleConnsPerHost = -1
 
-	baseDial := tr.DialContext
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if guard := dialGuardFromContext(ctx); guard != nil {
-			if !guard.CompareAndSwap(false, true) {
-				return nil, ErrDuplicateDial
-			}
+		h := hopFromContext(ctx)
+		if h == nil {
+			return nil, fmt.Errorf("%w: dial outside a checked relay hop", egress.ErrBlocked)
 		}
-		return baseDial(ctx, network, addr)
+		if !h.dialed.CompareAndSwap(false, true) {
+			return nil, ErrDuplicateDial
+		}
+		return h.policy.DialContext(ctx, network, addr)
 	}
 	return tr, nil
 }
@@ -420,6 +431,7 @@ func (r *Relay) buildProviderTarget(
 		hasProviderToken:          true,
 		transport:                 customTransport,
 		disableDuplicatePOSTCheck: opts.DisableDuplicatePOSTCheck,
+		allowPrivate:              opts.AllowPrivate,
 	}
 	if len(overrides) > 0 {
 		pt.overrides = make(map[string]targetSpec, len(overrides))
@@ -517,10 +529,11 @@ func (r *Relay) BeginAttempt(provider string, opts AttemptOptions) (*Attempt, er
 	if r == nil {
 		return nil, ErrClosed
 	}
-	digest, hasDigest, err := parseExpectedDigest(opts.ExpectedBodySHA256)
+	entry, err := newAttempt(provider, opts)
 	if err != nil {
 		return nil, err
 	}
+	entry.allowHTTP = entry.allowHTTP && entry.upstream != nil
 
 	token, hash, err := generateToken()
 	if err != nil {
@@ -539,13 +552,9 @@ func (r *Relay) BeginAttempt(provider string, opts AttemptOptions) (*Attempt, er
 	if len(r.attempts) >= r.cfg.MaxActiveAttempts {
 		return nil, ErrTooManyAttempts
 	}
-	r.attempts[hash] = &attemptEntry{
-		hash:               hash,
-		provider:           provider,
-		expiresAt:          now.Add(r.cfg.AttemptTTL),
-		expectedBodySHA256: digest,
-		hasExpectedDigest:  hasDigest,
-	}
+	entry.hash = hash
+	entry.expiresAt = now.Add(r.cfg.AttemptTTL)
+	r.attempts[hash] = entry
 	return &Attempt{
 		relay: r,
 		hash:  hash,
@@ -593,6 +602,7 @@ func (r *Relay) Status() Status {
 		RedirectsBlocked:  r.redirectsBlocked.Load(),
 		DigestMismatches:  r.digestMismatches.Load(),
 		AuthRejected:      r.authRejected.Load(),
+		ResponsesTooLarge: r.responsesTooLarge.Load(),
 	}
 }
 
@@ -663,9 +673,18 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	upstreamURL, err := r.resolveCheckedUpstreamURL(w, route, target, spec, req.URL.RawQuery)
-	if err != nil {
-		return
+	var opts sendOptions
+	if attempt != nil {
+		opts = attempt.sendOptions
+	}
+	upstreamURL := opts.upstream
+	if upstreamURL == nil {
+		var err error
+		upstreamURL, err = buildUpstreamURL(spec, route.rawSubpath, route.decodedSubpath, req.URL.RawQuery)
+		if err != nil {
+			r.handleUpstreamError(req.Context(), w, req, route.provider, "", err)
+			return
+		}
 	}
 
 	checkDup := attempt != nil && !isIdempotentMethod(req.Method) && !target.disableDuplicatePOSTCheck
@@ -686,67 +705,9 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 
-	r.dispatchUpstream(w, req, route.provider, target, upstreamURL, prep)
-}
-
-func (r *Relay) resolveCheckedUpstreamURL(
-	w http.ResponseWriter,
-	route parsedRoute,
-	target *providerTarget,
-	spec targetSpec,
-	rawQuery string,
-) (*url.URL, error) {
-	upstreamURL, err := buildUpstreamURL(spec, route.rawSubpath, route.decodedSubpath, rawQuery)
+	resp, hopCtx, err := r.forward(req, route.provider, target, opts, upstreamURL, prep)
 	if err != nil {
-		r.ssrfBlocked.Add(1)
-		r.cfg.Logger.Warn("providerrelay: blocked invalid provider URL", "provider", route.provider)
-		r.writeError(w, http.StatusForbidden, "ssrf_blocked", "provider target blocked by egress policy")
-		return nil, err
-	}
-	if target.credential != nil && !sameOrigin(target.base.parsed, upstreamURL) {
-		r.ssrfBlocked.Add(1)
-		r.cfg.Logger.Warn("providerrelay: blocked credential injection to off-origin target",
-			"provider", route.provider,
-			"target_host", upstreamURL.Hostname(),
-		)
-		r.writeError(w, http.StatusForbidden, "credential_origin_mismatch", "provider credential cannot be injected for an off-origin URL")
-		return nil, errors.New("credential origin mismatch")
-	}
-	return upstreamURL, nil
-}
-
-func (r *Relay) dispatchUpstream(
-	w http.ResponseWriter,
-	req *http.Request,
-	provider string,
-	target *providerTarget,
-	upstreamURL *url.URL,
-	prep preparedBody,
-) {
-	hopCtx := withPinnedDNS(withDialGuard(req.Context()))
-	firstAddrs, err := r.validateTargetURL(hopCtx, upstreamURL)
-	if err != nil {
-		closeBodyQuiet(prep.body)
-		r.handleUpstreamError(hopCtx, w, req, provider, upstreamURL.Hostname(), err)
-		return
-	}
-
-	outReq, err := buildOutboundRequest(hopCtx, req, upstreamURL, prep.body, prep.contentLength, target.credential)
-	if err != nil {
-		closeBodyQuiet(prep.body)
-		r.writeError(w, http.StatusBadGateway, "upstream_request_error", "failed to prepare upstream request")
-		return
-	}
-
-	tr := target.transport
-	if tr == nil {
-		tr = r.transport
-	}
-
-	r.requestsSent.Add(1)
-	resp, lastHopCtx, err := r.executeWithRedirects(tr, outReq, target.credential, firstAddrs)
-	if err != nil {
-		r.handleUpstreamError(lastHopCtx, w, req, provider, upstreamURL.Hostname(), err)
+		r.handleUpstreamError(hopCtx, w, req, route.provider, upstreamURL.Hostname(), err)
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -766,7 +727,7 @@ func (r *Relay) authenticateRequest(req *http.Request, provider string, target *
 	if len(req.Header.Values(HeaderToken)) > 0 {
 		return r.authenticateAttempt(req, provider)
 	}
-	if target == nil || !target.hasProviderToken {
+	if r.cfg.RequireAttempt || target == nil || !target.hasProviderToken {
 		return nil, false
 	}
 	vals := req.Header.Values(HeaderProviderToken)
@@ -830,10 +791,22 @@ type bodyCheckError struct {
 
 func (e *bodyCheckError) Error() string { return e.message }
 
+var errBodyTooLarge = &bodyCheckError{
+	status:  http.StatusRequestEntityTooLarge,
+	code:    "request_body_too_large",
+	message: "request body exceeds relay size limit",
+}
+
 type preparedBody struct {
 	body          io.ReadCloser
 	contentLength int64
-	bodyDigest    [sha256.Size]byte
+	// bodyDigest covers only a prefix of the body unless hasFullBodyDigest.
+	bodyDigest        [sha256.Size]byte
+	hasFullBodyDigest bool
+}
+
+func emptyBody() preparedBody {
+	return preparedBody{body: http.NoBody, bodyDigest: sha256.Sum256(nil), hasFullBodyDigest: true}
 }
 
 func (r *Relay) prepareBody(
@@ -846,18 +819,10 @@ func (r *Relay) prepareBody(
 		return r.readAndVerifyBody(req, attempt.expectedBodySHA256)
 	}
 	if req.ContentLength > r.cfg.MaxBodyBytes {
-		return preparedBody{}, &bodyCheckError{
-			status:  http.StatusRequestEntityTooLarge,
-			code:    "request_body_too_large",
-			message: "request body exceeds relay size limit",
-		}
+		return preparedBody{}, errBodyTooLarge
 	}
 	if req.Body == nil || req.Body == http.NoBody {
-		return preparedBody{
-			body:          http.NoBody,
-			contentLength: 0,
-			bodyDigest:    sha256.Sum256(nil),
-		}, nil
+		return emptyBody(), nil
 	}
 	limited := http.MaxBytesReader(w, req.Body, r.cfg.MaxBodyBytes)
 	if !needDedupDigest {
@@ -884,11 +849,7 @@ func (r *Relay) readBodyForDedup(limited io.ReadCloser, contentLength int64) (pr
 	buf, err := io.ReadAll(io.LimitReader(limited, prefixLimit+1))
 	if err != nil {
 		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
-			return preparedBody{}, &bodyCheckError{
-				status:  http.StatusRequestEntityTooLarge,
-				code:    "request_body_too_large",
-				message: "request body exceeds relay size limit",
-			}
+			return preparedBody{}, errBodyTooLarge
 		}
 		return preparedBody{}, &bodyCheckError{
 			status:  http.StatusBadRequest,
@@ -898,9 +859,10 @@ func (r *Relay) readBodyForDedup(limited io.ReadCloser, contentLength int64) (pr
 	}
 	if int64(len(buf)) <= prefixLimit {
 		return preparedBody{
-			body:          io.NopCloser(bytes.NewReader(buf)),
-			contentLength: int64(len(buf)),
-			bodyDigest:    sha256.Sum256(buf),
+			body:              io.NopCloser(bytes.NewReader(buf)),
+			contentLength:     int64(len(buf)),
+			bodyDigest:        sha256.Sum256(buf),
+			hasFullBodyDigest: true,
 		}, nil
 	}
 	// Body exceeds the 4 MiB dedup buffer; stitch the prefix back onto the
@@ -952,11 +914,7 @@ func (r *Relay) readAndVerifyBody(
 		_ = req.Body.Close()
 		if err != nil {
 			if errors.Is(err, egress.ErrResponseTooLarge) {
-				return preparedBody{}, &bodyCheckError{
-					status:  http.StatusRequestEntityTooLarge,
-					code:    "request_body_too_large",
-					message: "request body exceeds relay size limit",
-				}
+				return preparedBody{}, errBodyTooLarge
 			}
 			return preparedBody{}, &bodyCheckError{
 				status:  http.StatusBadRequest,
@@ -967,6 +925,7 @@ func (r *Relay) readAndVerifyBody(
 	}
 	actual := sha256.Sum256(data)
 	if subtle.ConstantTimeCompare(actual[:], expected[:]) != 1 {
+		r.digestMismatches.Add(1)
 		return preparedBody{}, &bodyCheckError{
 			status:  http.StatusBadRequest,
 			code:    "body_digest_mismatch",
@@ -975,16 +934,16 @@ func (r *Relay) readAndVerifyBody(
 		}
 	}
 	return preparedBody{
-		body:          io.NopCloser(bytes.NewReader(data)),
-		contentLength: int64(len(data)),
-		bodyDigest:    actual,
+		body:              io.NopCloser(bytes.NewReader(data)),
+		contentLength:     int64(len(data)),
+		bodyDigest:        actual,
+		hasFullBodyDigest: true,
 	}, nil
 }
 
 func (r *Relay) writeBodyError(w http.ResponseWriter, provider string, err error) {
 	if bErr, ok := errors.AsType[*bodyCheckError](err); ok {
 		if bErr.digest {
-			r.digestMismatches.Add(1)
 			r.cfg.Logger.Warn("providerrelay: blocked request with body digest mismatch", "provider", provider)
 		}
 		r.writeError(w, bErr.status, bErr.code, bErr.message)
@@ -993,7 +952,9 @@ func (r *Relay) writeBodyError(w http.ResponseWriter, provider string, err error
 	r.writeError(w, http.StatusBadRequest, "body_error", "invalid request body")
 }
 
+// validateTargetURL checks u under the policy of the hop in ctx.
 func (r *Relay) validateTargetURL(ctx context.Context, u *url.URL) ([]netip.Addr, error) {
+	h := hopFromContext(ctx)
 	if u == nil {
 		return nil, fmt.Errorf("%w: missing URL", egress.ErrBlocked)
 	}
@@ -1001,7 +962,7 @@ func (r *Relay) validateTargetURL(ctx context.Context, u *url.URL) ([]netip.Addr
 	switch scheme {
 	case "https":
 	case "http":
-		if !r.cfg.AllowHTTP {
+		if !r.cfg.AllowHTTP && !h.allowHTTP {
 			return nil, fmt.Errorf("%w: plain http requires allow_http", egress.ErrBlocked)
 		}
 	default:
@@ -1018,9 +979,13 @@ func (r *Relay) validateTargetURL(ctx context.Context, u *url.URL) ([]netip.Addr
 	if host == "" {
 		return nil, fmt.Errorf("%w: missing host", egress.ErrBlocked)
 	}
-	addrs, err := r.policy.Resolve(ctx, host)
+	addrs, err := h.policy.Resolve(ctx, host)
 	if err != nil {
 		return nil, err
+	}
+	if scheme == "http" && !r.cfg.AllowHTTP &&
+		slices.ContainsFunc(addrs, func(a netip.Addr) bool { return !egress.IsPrivate(a) }) {
+		return nil, fmt.Errorf("%w: plain http to a public address requires allow_http", egress.ErrBlocked)
 	}
 	if r.isSelfLoop(port, addrs) {
 		return nil, fmt.Errorf("%w: target resolves to relay listener", egress.ErrBlocked)
@@ -1073,31 +1038,41 @@ func (r *Relay) isSelfLoop(port uint16, addrs []netip.Addr) bool {
 }
 
 func (r *Relay) executeWithRedirects(
-	tr *http.Transport,
+	send *upstreamSend,
 	first *http.Request,
-	cred *CredentialConfig,
 	firstAddrs []netip.Addr,
 ) (*http.Response, context.Context, error) {
 	curr := first
 	currAddrs := firstAddrs
 	for hops := 0; ; hops++ {
-		resp, err := tr.RoundTrip(curr)
+		h := hopFromContext(curr.Context())
+		tr, out := http.RoundTripper(h), curr
+		if send.wrapTransport != nil {
+			// The clone keeps headers a wrapper adds off the next, possibly cross-origin, hop.
+			tr, out = send.wrapTransport(h), curr.Clone(curr.Context())
+		}
+		resp, err := tr.RoundTrip(out)
 		if err != nil {
 			return nil, curr.Context(), err
 		}
-		if !isRedirectStatus(resp.StatusCode) {
-			return resp, curr.Context(), nil
+		loc := ""
+		if isRedirectStatus(resp.StatusCode) {
+			loc = strings.TrimSpace(resp.Header.Get("Location"))
 		}
-		loc := strings.TrimSpace(resp.Header.Get("Location"))
 		// Pass through Location-less 3xx responses (for example Gemini's
 		// 308 Resume Incomplete during resumable file uploads).
 		if loc == "" {
+			if h.tooLarge.Load() {
+				_ = resp.Body.Close()
+				send.onTooLarge()
+				return nil, curr.Context(), egress.ErrResponseTooLarge
+			}
 			return resp, curr.Context(), nil
 		}
 		status := resp.StatusCode
 		_ = resp.Body.Close()
 
-		nextReq, nextCtx, nextAddrs, err := r.nextRedirectRequest(curr, loc, status, hops, cred, currAddrs)
+		nextReq, nextCtx, nextAddrs, err := r.nextRedirectRequest(send, curr, loc, status, hops, currAddrs)
 		if err != nil {
 			return nil, nextCtx, err
 		}
@@ -1107,10 +1082,10 @@ func (r *Relay) executeWithRedirects(
 }
 
 func (r *Relay) nextRedirectRequest(
+	send *upstreamSend,
 	curr *http.Request,
 	loc string,
 	status, hops int,
-	cred *CredentialConfig,
 	currAddrs []netip.Addr,
 ) (*http.Request, context.Context, []netip.Addr, error) {
 	if r.cfg.MaxRedirects <= 0 {
@@ -1123,7 +1098,7 @@ func (r *Relay) nextRedirectRequest(
 	if err != nil {
 		return nil, curr.Context(), nil, fmt.Errorf("%w: invalid redirect location", ErrRedirectBlocked)
 	}
-	hopCtx := withPinnedDNS(withDialGuard(curr.Context()))
+	hopCtx := send.withHop(curr.Context(), nextURL, emptyBody())
 	nextAddrs, err := r.validateTargetURL(hopCtx, nextURL)
 	if err != nil {
 		return nil, hopCtx, nil, err
@@ -1131,7 +1106,7 @@ func (r *Relay) nextRedirectRequest(
 	if sameOrigin(curr.URL, nextURL) && !isSubsetOfAddrs(nextAddrs, currAddrs) {
 		return nil, hopCtx, nil, fmt.Errorf("%w: same-origin redirect DNS changed outside current-hop pinned addresses", ErrRedirectBlocked)
 	}
-	nextReq, err := buildRedirectRequest(hopCtx, curr, nextURL, status, cred)
+	nextReq, err := buildRedirectRequest(hopCtx, curr, nextURL, status, send.credential)
 	return nextReq, hopCtx, nextAddrs, err
 }
 
@@ -1145,41 +1120,50 @@ func (r *Relay) handleUpstreamError(
 	if req.Context().Err() != nil && errors.Is(err, context.Canceled) {
 		return
 	}
+	status, code, message := r.recordUpstreamError(hopCtx, provider, host, err)
+	r.writeError(w, status, code, message)
+}
+
+// recordUpstreamError counts and logs a failed send and maps it to the relay's
+// HTTP error.
+func (r *Relay) recordUpstreamError(hopCtx context.Context, provider, host string, err error) (status int, code, message string) {
 	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
-		r.writeError(w, http.StatusRequestEntityTooLarge, "request_body_too_large", "request body exceeds relay size limit")
-		return
+		return errBodyTooLarge.status, errBodyTooLarge.code, errBodyTooLarge.message
 	}
 	if dnsCache := pinnedDNSFromContext(hopCtx); dnsCache != nil && dnsCache.lookupErr() != nil {
 		r.cfg.Logger.Warn("providerrelay: upstream DNS lookup failed", "provider", provider, "target_host", host)
-		r.writeError(w, http.StatusBadGateway, "upstream_dns_error", "upstream provider DNS lookup failed")
-		return
+		return http.StatusBadGateway, "upstream_dns_error", "upstream provider DNS lookup failed"
+	}
+	if errors.Is(err, egress.ErrResponseTooLarge) {
+		return http.StatusBadGateway, "response_too_large", "provider response exceeds relay size limit"
+	}
+	if errors.Is(err, errCredentialOrigin) {
+		r.ssrfBlocked.Add(1)
+		r.cfg.Logger.Warn("providerrelay: blocked credential injection to off-origin target", "provider", provider, "target_host", host)
+		return http.StatusForbidden, "credential_origin_mismatch", "provider credential cannot be injected for an off-origin URL"
 	}
 	if errors.Is(err, egress.ErrBlocked) {
 		r.ssrfBlocked.Add(1)
 		r.cfg.Logger.Warn("providerrelay: blocked provider egress target", "provider", provider, "target_host", host)
-		r.writeError(w, http.StatusForbidden, "ssrf_blocked", "provider target blocked by egress policy")
-		return
+		return http.StatusForbidden, "ssrf_blocked", "provider target blocked by egress policy"
 	}
 	if errors.Is(err, ErrRedirectBlocked) {
 		r.redirectsBlocked.Add(1)
 		r.cfg.Logger.Warn("providerrelay: blocked provider redirect", "provider", provider, "target_host", host)
-		r.writeError(w, http.StatusForbidden, "redirect_blocked", "provider redirect blocked by policy")
-		return
+		return http.StatusForbidden, "redirect_blocked", "provider redirect blocked by policy"
 	}
 	if errors.Is(err, ErrDuplicateDial) {
 		r.duplicatesBlocked.Add(1)
 		r.cfg.Logger.Warn("providerrelay: blocked duplicate upstream dial", "provider", provider, "target_host", host)
-		r.writeError(w, http.StatusConflict, "duplicate_attempt", "duplicate upstream dial blocked")
-		return
+		return http.StatusConflict, "duplicate_attempt", "duplicate upstream dial blocked"
 	}
 	var netErr net.Error
 	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
 		r.cfg.Logger.Warn("providerrelay: upstream provider timed out", "provider", provider, "target_host", host)
-		r.writeError(w, http.StatusGatewayTimeout, "upstream_timeout", "upstream provider timed out")
-		return
+		return http.StatusGatewayTimeout, "upstream_timeout", "upstream provider timed out"
 	}
 	r.cfg.Logger.Warn("providerrelay: upstream provider request failed", "provider", provider, "target_host", host)
-	r.writeError(w, http.StatusBadGateway, "upstream_error", "upstream provider connection failed")
+	return http.StatusBadGateway, "upstream_error", "upstream provider connection failed"
 }
 
 func (r *Relay) streamResponse(w http.ResponseWriter, req *http.Request, resp *http.Response) {
@@ -1188,7 +1172,9 @@ func (r *Relay) streamResponse(w http.ResponseWriter, req *http.Request, resp *h
 	w.WriteHeader(resp.StatusCode)
 
 	rc := http.NewResponseController(w)
-	_ = rc.Flush()
+	if err := rc.Flush(); err != nil {
+		return
+	}
 
 	buf := make([]byte, streamCopyChunkSize)
 	for {
@@ -1197,7 +1183,9 @@ func (r *Relay) streamResponse(w http.ResponseWriter, req *http.Request, resp *h
 			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
 				return
 			}
-			_ = rc.Flush()
+			if err := rc.Flush(); err != nil {
+				return
+			}
 		}
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) {

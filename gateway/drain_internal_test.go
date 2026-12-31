@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -113,3 +115,63 @@ func TestStartAndRelayStop(t *testing.T) {
 		})
 	})
 }
+
+func TestGatewayDrain(t *testing.T) {
+	t.Parallel()
+
+	t.Run("settles every drainer and joins their errors", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			settled := false
+			gw := &Gateway{log: slog.New(slog.DiscardHandler), drainers: []plugin.Drainer{
+				drainerFunc(func(ctx context.Context) (int, error) { <-ctx.Done(); return 2, ctx.Err() }),
+				drainerFunc(func(ctx context.Context) (int, error) { settled = ctx.Err() == nil; return 1, nil }),
+			}}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			if err := gw.Drain(ctx); !errors.Is(err, context.DeadlineExceeded) || !settled || !gw.draining.Load() {
+				t.Fatalf("Drain = %v, second drainer settled in time %v, not ready %v", err, settled, gw.draining.Load())
+			}
+		})
+	})
+
+	t.Run("Close waits for settlement and ends draining", func(t *testing.T) {
+		t.Parallel()
+		entered, release := make(chan struct{}), make(chan struct{})
+		var settled, cleaned atomic.Bool
+		gw := &Gateway{
+			log: slog.New(slog.DiscardHandler),
+			drainers: []plugin.Drainer{drainerFunc(func(context.Context) (int, error) {
+				if cleaned.Load() {
+					t.Error("drainer called after its cleanup")
+					return 0, nil
+				}
+				close(entered)
+				<-release
+				settled.Store(true)
+				return 1, nil
+			})},
+			opts: options{plugins: []pluginEntry{{plugin: cleanupPlugin(func() {
+				if !settled.Load() {
+					t.Error("plugin torn down during settlement")
+				}
+				cleaned.Store(true)
+			})}}},
+		}
+		var wg sync.WaitGroup
+		wg.Go(func() { _ = gw.Drain(t.Context()) })
+		<-entered
+		wg.Go(func() { _ = gw.Close() })
+		time.Sleep(20 * time.Millisecond)
+		close(release)
+		wg.Wait()
+		if err := gw.Drain(t.Context()); err != nil || !cleaned.Load() {
+			t.Fatalf("Drain after Close = %v, cleaned up %v", err, cleaned.Load())
+		}
+	})
+}
+
+type cleanupPlugin func()
+
+func (cleanupPlugin) GetName() string  { return "test.cleanup" }
+func (p cleanupPlugin) Cleanup() error { p(); return nil }

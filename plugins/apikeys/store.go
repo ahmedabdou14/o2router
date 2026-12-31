@@ -86,21 +86,20 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
 const mmapSize = 256 << 20
 
-// readerDriver maps the database into memory on every read-only connection.
-var readerDriver = &sqlite3.SQLiteDriver{
-	ConnectHook: func(c *sqlite3.SQLiteConn) error {
-		_, err := c.Exec(fmt.Sprintf("PRAGMA mmap_size = %d", mmapSize), nil)
-		return err
-	},
-}
+type connector struct{ dsn, pragma string }
 
-type connector struct {
-	drv driver.Driver
-	dsn string
+// Connect avoids sqlite3.SQLiteConn methods, which cgo-free builds lack.
+func (c connector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.Driver().Open(c.dsn)
+	if err != nil || c.pragma == "" {
+		return conn, err
+	}
+	if _, err = conn.(driver.ExecerContext).ExecContext(ctx, c.pragma, nil); err != nil { //nolint:errcheck,forcetypeassert // The cgo driver is the only one that opens, and its connections implement it.
+		return nil, errors.Join(err, conn.Close())
+	}
+	return conn, nil
 }
-
-func (c connector) Connect(context.Context) (driver.Conn, error) { return c.drv.Open(c.dsn) }
-func (c connector) Driver() driver.Driver                        { return c.drv }
+func (connector) Driver() driver.Driver { return &sqlite3.SQLiteDriver{} }
 
 // Store is the local SQLite replica every lookup reads. One connection writes;
 // a pool of read-only, memory-mapped connections serves the request path through
@@ -128,7 +127,7 @@ func OpenStore(ctx context.Context, path string) (*Store, error) {
 	wq.Set("_synchronous", "NORMAL")
 	wq.Set("_txlock", "immediate")
 	wq.Set("_busy_timeout", "5000")
-	writer := sql.OpenDB(connector{drv: &sqlite3.SQLiteDriver{}, dsn: fileDSN(path, wq)})
+	writer := sql.OpenDB(connector{dsn: fileDSN(path, wq)})
 	writer.SetMaxOpenConns(1)
 	if _, err := writer.ExecContext(ctx, schemaSQL); err != nil {
 		_ = writer.Close()
@@ -139,7 +138,7 @@ func OpenStore(ctx context.Context, path string) (*Store, error) {
 	rq.Set("mode", "ro")
 	rq.Set("_query_only", "true")
 	rq.Set("_busy_timeout", "5000")
-	reader := sql.OpenDB(connector{drv: readerDriver, dsn: fileDSN(path, rq)})
+	reader := sql.OpenDB(connector{dsn: fileDSN(path, rq), pragma: fmt.Sprintf("PRAGMA mmap_size = %d", mmapSize)})
 	reader.SetMaxOpenConns(runtime.GOMAXPROCS(0))
 	lookup, err := reader.PrepareContext(ctx, lookupSQL)
 	if err != nil {

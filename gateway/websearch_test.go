@@ -7,12 +7,16 @@ import (
 	"net"
 	"testing"
 
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/tracing"
 	"github.com/maximhq/bifrost/plugins/semanticcache"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	bifrostserver "github.com/maximhq/bifrost/transports/v2/bifrost-http/server"
 	"github.com/valyala/fasthttp"
 
 	"github.com/ahmedabdou14/o2router/edge"
@@ -244,7 +248,8 @@ func TestWebSearchLiveStoreAndAdminGuards(t *testing.T) {
 func TestRetryRestoreTracerRestoresOnConvertorSpan(t *testing.T) {
 	t.Parallel()
 
-	inner := tracing.NewTracer(nil, nil, nil)
+	inner := tracing.NewTracer(nil, nil, bifrost.NewNoOpLogger())
+	t.Cleanup(inner.Stop)
 	tr := &retryRestoreTracer{Tracer: inner}
 
 	extra := map[string]any{}
@@ -258,5 +263,71 @@ func TestRetryRestoreTracerRestoresOnConvertorSpan(t *testing.T) {
 
 	if got, ok := extra["disable_search"].(bool); !ok || !got {
 		t.Fatalf("retryRestoreTracer did not restore protected ExtraParams key: %#v", extra)
+	}
+}
+
+// ctxRecordingStore records whether each config store read ran detached from the
+// pooled request that caused it.
+type ctxRecordingStore struct {
+	configstore.ConfigStore
+	detached map[string]bool
+}
+
+func (s *ctxRecordingStore) record(ctx context.Context, read string) {
+	_, bounded := ctx.Deadline()
+	s.detached[read] = bounded && ctx.Value("pooled") == nil
+}
+
+func (s *ctxRecordingStore) GetMCPClientByID(ctx context.Context, _ string) (*configstoreTables.TableMCPClient, error) {
+	s.record(ctx, "mcp client")
+	return nil, nil
+}
+
+func (s *ctxRecordingStore) GetOauthConfigByID(ctx context.Context, _ string) (*configstoreTables.TableOauthConfig, error) {
+	s.record(ctx, "oauth config")
+	return nil, nil
+}
+
+func (s *ctxRecordingStore) GetMCPClientByOauthConfigID(ctx context.Context, _ string) (*configstoreTables.TableMCPClient, error) {
+	s.record(ctx, "mcp client by oauth config")
+	return nil, nil
+}
+
+func (s *ctxRecordingStore) GetPlugin(ctx context.Context, _ string) (*configstoreTables.TablePlugin, error) {
+	s.record(ctx, "plugin")
+	return nil, nil
+}
+
+func (s *ctxRecordingStore) GetProviderConfig(ctx context.Context, _ schemas.ModelProvider) (*configstore.ProviderConfig, error) {
+	s.record(ctx, "provider")
+	return nil, nil
+}
+
+func TestWebSearchAdminStoreReadsOutliveThePooledRequest(t *testing.T) {
+	t.Parallel()
+	store := &ctxRecordingStore{detached: map[string]bool{}}
+	srv := &bifrostserver.BifrostHTTPServer{Config: &lib.Config{ConfigStore: store}}
+	gw := &Gateway{srv: srv, webSearch: &webSearchRuntime{srv: srv}}
+	reject := func(_ *fasthttp.RequestCtx, status int, reason string) {
+		t.Errorf("rejected with %d %s", status, reason)
+	}
+
+	var rc fasthttp.RequestCtx
+	rc.SetUserValue("pooled", true)
+	rc.SetUserValue("id", "client")
+	rc.SetUserValue("name", "telemetry")
+	rc.Request.SetBodyString(`{"enabled":true}`)
+	rc.Response.SetBodyString(`{"name":"openai"}`)
+	gw.guardWebSearchMCPAdmin(&rc, true, false, true, reject)
+	gw.guardWebSearchPluginWrite(&rc, false, reject)
+	gw.sanitizeSingleProviderResponse(&rc)
+
+	if len(store.detached) != 5 {
+		t.Fatalf("store reads = %v, want 5 kinds", store.detached)
+	}
+	for read, detached := range store.detached {
+		if !detached {
+			t.Errorf("%s read still uses the pooled request", read)
+		}
 	}
 }

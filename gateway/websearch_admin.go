@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
@@ -171,7 +170,9 @@ func (g *Gateway) guardWebSearchMCPAdmin(ctx *fasthttp.RequestCtx, hasID, hasBod
 	}
 	if hasID {
 		id := strings.TrimSpace(routeParamUnescaped(ctx, "id"))
-		if g.webSearch.isReservedMCPTarget(ctx, id, isCompleteOAuth) {
+		readCtx, cancel := storeReadContext()
+		defer cancel()
+		if g.webSearch.isReservedMCPTarget(readCtx, id, isCompleteOAuth) {
 			rejectWithAuth(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("MCP client identifier %q is reserved while websearch is active", mcp.BifrostMCPClientKey))
 			return true
 		}
@@ -220,7 +221,7 @@ func (g *Gateway) guardWebSearchPluginWrite(ctx *fasthttp.RequestCtx, isCreate b
 	if !payload.Enabled || name == "" {
 		return false
 	}
-	placement, order := g.resolveEffectivePluginOrder(ctx, name, isCreate, payload.Placement, payload.Order)
+	placement, order := g.resolveEffectivePluginOrder(name, isCreate, payload.Placement, payload.Order)
 	if isUnsafeSemanticCachePlacement(name, placement, order) {
 		rejectWithAuth(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("plugin %q placement cannot precede %s (builtin order %d) while websearch is active", name, webSearchCacheGuardPluginName, webSearchCacheGuardOrder))
 		return true
@@ -228,10 +229,12 @@ func (g *Gateway) guardWebSearchPluginWrite(ctx *fasthttp.RequestCtx, isCreate b
 	return false
 }
 
-func (g *Gateway) resolveEffectivePluginOrder(ctx context.Context, name string, isCreate bool, placement *schemas.PluginPlacement, order *int) (*schemas.PluginPlacement, *int) {
+func (g *Gateway) resolveEffectivePluginOrder(name string, isCreate bool, placement *schemas.PluginPlacement, order *int) (*schemas.PluginPlacement, *int) {
 	if isCreate || (placement != nil && order != nil) || g.hasNoConfigStore() {
 		return placement, order
 	}
+	ctx, cancel := storeReadContext()
+	defer cancel()
 	existing, err := g.srv.Config.ConfigStore.GetPlugin(ctx, name)
 	if err != nil || existing == nil {
 		return placement, order
