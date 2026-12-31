@@ -170,7 +170,9 @@ func (g *Gateway) guardWebSearchMCPAdmin(ctx *fasthttp.RequestCtx, hasID, hasBod
 	}
 	if hasID {
 		id := strings.TrimSpace(routeParamUnescaped(ctx, "id"))
-		if g.webSearch.isReservedMCPTarget(ctx, id, isCompleteOAuth) {
+		readCtx, cancel := storeReadContext()
+		defer cancel()
+		if g.webSearch.isReservedMCPTarget(readCtx, id, isCompleteOAuth) {
 			rejectWithAuth(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("MCP client identifier %q is reserved while websearch is active", mcp.BifrostMCPClientKey))
 			return true
 		}

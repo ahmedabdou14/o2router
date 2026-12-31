@@ -88,6 +88,9 @@ type RelayAttemptOptions = providerrelay.AttemptOptions
 type relayAttemptOptionsKey struct{}
 
 func relayAttemptOptions(ctx context.Context) RelayAttemptOptions {
+	if ctx == nil {
+		return RelayAttemptOptions{}
+	}
 	opts, _ := ctx.Value(relayAttemptOptionsKey{}).(RelayAttemptOptions)
 	return opts
 }
@@ -101,6 +104,9 @@ func WithRelayAttemptOptions(ctx context.Context, opts RelayAttemptOptions) cont
 
 // SetRelayAttemptOptions is WithRelayAttemptOptions for a BifrostContext.
 func SetRelayAttemptOptions(ctx *schemas.BifrostContext, opts RelayAttemptOptions) {
+	if ctx == nil {
+		return
+	}
 	ctx.SetValue(relayAttemptOptionsKey{}, opts)
 }
 
@@ -113,6 +119,9 @@ func WithExpectedBodySHA256(ctx context.Context, sha256Hex string) context.Conte
 
 // SetExpectedBodySHA256 is WithExpectedBodySHA256 for a BifrostContext.
 func SetExpectedBodySHA256(ctx *schemas.BifrostContext, sha256Hex string) {
+	if ctx == nil {
+		return
+	}
 	opts := relayAttemptOptions(ctx)
 	opts.ExpectedBodySHA256 = sha256Hex
 	SetRelayAttemptOptions(ctx, opts)
@@ -132,9 +141,12 @@ func RelayBodyDigest(ctx context.Context) ([sha256.Size]byte, bool) {
 // its own origin. An empty provider lends nothing. Call it after Bootstrap: every
 // send fails when provider_relay is off or closed.
 func (g *Gateway) RelayRoundTripper(provider string, opts RelayAttemptOptions) http.RoundTripper {
+	g.bootMu.Lock()
+	rt := g.providerRelay
+	g.bootMu.Unlock()
 	var relay *providerrelay.Relay
-	if g.providerRelay != nil {
-		relay = g.providerRelay.relay
+	if rt != nil {
+		relay = rt.relay
 	}
 	return relay.RoundTripper(provider, opts)
 }

@@ -70,6 +70,7 @@ var (
 	ErrRedirectBlocked = errors.New("providerrelay: upstream redirect blocked")
 
 	errCredentialOrigin = errors.New("providerrelay: provider credential cannot be sent to another origin")
+	errNoURL            = errors.New("providerrelay: request has no URL")
 )
 
 // Config configures a loopback provider send-boundary Relay.
@@ -106,8 +107,9 @@ type ProviderOptions struct {
 	CACertPEM                 string
 	ResponseHeaderTimeout     time.Duration
 	DisableDuplicatePOSTCheck bool
-	// AllowPrivate admits private addresses for this provider's registered URLs.
-	// DenyCIDRs, link-local and metadata addresses stay blocked.
+	// AllowPrivate admits private addresses for this provider's registered URLs,
+	// not for a redirect to another origin. DenyCIDRs, link-local and metadata
+	// addresses stay blocked.
 	AllowPrivate bool
 }
 
@@ -133,8 +135,8 @@ type AttemptOptions struct {
 	// UpstreamURL replaces the provider's URL, path and query included. A
 	// configured provider credential still only goes to the provider's origin.
 	UpstreamURL string
-	// AllowPrivate admits private addresses. DenyCIDRs, link-local and metadata
-	// addresses stay blocked.
+	// AllowPrivate admits private addresses on every redirect hop. DenyCIDRs,
+	// link-local and metadata addresses stay blocked.
 	AllowPrivate bool
 	// AllowHTTP admits plain HTTP to an UpstreamURL that resolves only to
 	// private addresses. AllowPrivate must still admit those.

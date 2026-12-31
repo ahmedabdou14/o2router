@@ -282,9 +282,9 @@ func TestRelayWrapTransport(t *testing.T) {
 			want := http.StatusForbidden
 			if name == "veto" {
 				want = http.StatusBadGateway
-				if sent := r.Status().RequestsSent; sent != 0 {
-					t.Errorf("veto counted %d requests_sent", sent)
-				}
+			}
+			if sent := r.Status().RequestsSent; sent != 0 {
+				t.Errorf("%s counted %d requests_sent", name, sent)
 			}
 			if status != want || hits.Load() != before || landed.Load() != nil {
 				t.Errorf("%s = %d %s, want %d and nothing sent", name, status, body, want)
@@ -323,6 +323,38 @@ func TestRelayWrapTransport(t *testing.T) {
 			t.Fatalf("got %d %s after %d hops, want 403 ssrf_blocked after 1", status, body, hop)
 		}
 	})
+}
+
+func TestRelayProviderPrivateAccessStopsAtItsOrigin(t *testing.T) {
+	var landed atomic.Bool
+	other := newUpstream(t, func(http.ResponseWriter, *http.Request) { landed.Store(true) })
+	upstream := newUpstream(t, func(w http.ResponseWriter, req *http.Request) {
+		if to := req.URL.Query().Get("to"); to != "" {
+			http.Redirect(w, req, to, http.StatusFound)
+		}
+	})
+	r := newTestRelay(t, Config{AllowHTTP: true, MaxRedirects: 1})
+	cases := map[string]struct {
+		to      string
+		attempt AttemptOptions
+		status  int
+		landed  bool
+	}{
+		"same origin":                       {to: "/done", status: http.StatusOK},
+		"another loopback port":             {to: other.URL, status: http.StatusForbidden},
+		"another private host":              {to: "http://10.0.0.1/", status: http.StatusForbidden},
+		"attempt AllowPrivate covers a hop": {to: other.URL, attempt: AttemptOptions{AllowPrivate: true}, status: http.StatusOK, landed: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			landed.Store(false)
+			mustSetProvider(t, r, "p", upstream.URL+"?to="+tc.to, nil, nil, ProviderOptions{AllowPrivate: true})
+			status, body, _ := sendAttempt(t, r, "p", tc.attempt, "{}")
+			if status != tc.status || landed.Load() != tc.landed || (status == http.StatusForbidden) != strings.Contains(body, "ssrf_blocked") {
+				t.Fatalf("got %d %s, other origin reached %v", status, body, landed.Load())
+			}
+		})
+	}
 }
 
 func TestRelayRequireAttempt(t *testing.T) {
@@ -439,6 +471,13 @@ func TestRelayRoundTripper(t *testing.T) {
 	capped := AttemptOptions{AllowPrivate: true, AllowHTTP: true, MaxResponseBytes: 1}
 	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, upstream.URL, strings.NewReader("{}"))
 	wantRefused(t, r.RoundTripper("", capped), req, egress.ErrResponseTooLarge)
+
+	unset := &closeRecorder{Reader: strings.NewReader("{}")}
+	wantRefused(t, r.RoundTripper("", open), nil, errNoURL)
+	wantRefused(t, r.RoundTripper("", open), &http.Request{Method: http.MethodPost, Body: unset}, errNoURL)
+	if !unset.closed.Load() {
+		t.Fatal("request body left open")
+	}
 
 	_ = r.Close()
 	var off *Relay

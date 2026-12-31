@@ -952,7 +952,9 @@ func (r *Relay) writeBodyError(w http.ResponseWriter, provider string, err error
 	r.writeError(w, http.StatusBadRequest, "body_error", "invalid request body")
 }
 
-func (r *Relay) validateTargetURL(ctx context.Context, send *upstreamSend, u *url.URL) ([]netip.Addr, error) {
+// validateTargetURL checks u under the policy of the hop in ctx.
+func (r *Relay) validateTargetURL(ctx context.Context, u *url.URL) ([]netip.Addr, error) {
+	h := hopFromContext(ctx)
 	if u == nil {
 		return nil, fmt.Errorf("%w: missing URL", egress.ErrBlocked)
 	}
@@ -960,7 +962,7 @@ func (r *Relay) validateTargetURL(ctx context.Context, send *upstreamSend, u *ur
 	switch scheme {
 	case "https":
 	case "http":
-		if !r.cfg.AllowHTTP && !send.allowHTTP {
+		if !r.cfg.AllowHTTP && !h.allowHTTP {
 			return nil, fmt.Errorf("%w: plain http requires allow_http", egress.ErrBlocked)
 		}
 	default:
@@ -977,7 +979,7 @@ func (r *Relay) validateTargetURL(ctx context.Context, send *upstreamSend, u *ur
 	if host == "" {
 		return nil, fmt.Errorf("%w: missing host", egress.ErrBlocked)
 	}
-	addrs, err := send.policy.Resolve(ctx, host)
+	addrs, err := h.policy.Resolve(ctx, host)
 	if err != nil {
 		return nil, err
 	}
@@ -1060,7 +1062,7 @@ func (r *Relay) executeWithRedirects(
 		// Pass through Location-less 3xx responses (for example Gemini's
 		// 308 Resume Incomplete during resumable file uploads).
 		if loc == "" {
-			if h.tooLarge {
+			if h.tooLarge.Load() {
 				_ = resp.Body.Close()
 				send.onTooLarge()
 				return nil, curr.Context(), egress.ErrResponseTooLarge
@@ -1097,7 +1099,7 @@ func (r *Relay) nextRedirectRequest(
 		return nil, curr.Context(), nil, fmt.Errorf("%w: invalid redirect location", ErrRedirectBlocked)
 	}
 	hopCtx := send.withHop(curr.Context(), nextURL, emptyBody())
-	nextAddrs, err := r.validateTargetURL(hopCtx, send, nextURL)
+	nextAddrs, err := r.validateTargetURL(hopCtx, nextURL)
 	if err != nil {
 		return nil, hopCtx, nil, err
 	}

@@ -54,11 +54,12 @@ func newAttempt(provider string, opts AttemptOptions) (*attemptEntry, error) {
 // upstreamSend is what every redirect hop of one provider send shares.
 type upstreamSend struct {
 	sendOptions
-	credential *CredentialConfig
-	policy     *egress.Policy
-	transport  *http.Transport
-	onSend     func()
-	onTooLarge func()
+	relay         *Relay
+	privateOrigin *url.URL // Where the provider's own AllowPrivate applies, if anywhere.
+	credential    *CredentialConfig
+	transport     *http.Transport
+	onSend        func()
+	onTooLarge    func()
 }
 
 type hopKey struct{}
@@ -69,13 +70,18 @@ type hopKey struct{}
 type hop struct {
 	*upstreamSend
 	url      *url.URL
+	policy   *egress.Policy
 	body     preparedBody
 	dialed   atomic.Bool
-	tooLarge bool
+	tooLarge atomic.Bool
 }
 
 func (s *upstreamSend) withHop(ctx context.Context, u *url.URL, body preparedBody) context.Context {
-	return withPinnedDNS(context.WithValue(ctx, hopKey{}, &hop{upstreamSend: s, url: u, body: body}))
+	policy := s.relay.policy
+	if s.allowPrivate || sameOrigin(s.privateOrigin, u) {
+		policy = s.relay.privatePolicy
+	}
+	return withPinnedDNS(context.WithValue(ctx, hopKey{}, &hop{upstreamSend: s, url: u, policy: policy, body: body}))
 }
 
 func hopFromContext(ctx context.Context) *hop {
@@ -95,9 +101,9 @@ func BodyDigest(ctx context.Context) ([sha256.Size]byte, bool) {
 }
 
 func (h *hop) RoundTrip(req *http.Request) (*http.Response, error) {
-	if !sameOrigin(h.url, req.URL) {
+	if hopFromContext(req.Context()) != h || !sameOrigin(h.url, req.URL) {
 		closeBodyQuiet(req.Body)
-		return nil, fmt.Errorf("%w: request left its checked origin", egress.ErrBlocked)
+		return nil, fmt.Errorf("%w: request left its checked hop", egress.ErrBlocked)
 	}
 	h.onSend()
 	resp, err := h.transport.RoundTrip(req)
@@ -105,7 +111,7 @@ func (h *hop) RoundTrip(req *http.Request) (*http.Response, error) {
 		return resp, err
 	}
 	// Capped below any wrapper, so a wrapper that buffers the body is bounded too.
-	h.tooLarge = resp.ContentLength > h.maxResponseBytes
+	h.tooLarge.Store(resp.ContentLength > h.maxResponseBytes)
 	resp.Body = &cappedBody{http.MaxBytesReader(nil, resp.Body, h.maxResponseBytes), h.onTooLarge}
 	return resp, nil
 }
@@ -135,19 +141,13 @@ func (r *Relay) forward(
 	upstreamURL *url.URL,
 	body preparedBody,
 ) (*http.Response, context.Context, error) {
-	// A provider's private-network allowance covers its registered URLs, not
-	// whatever URL an attempt names.
-	policy, onOrigin := r.policy, sameOrigin(target.base.parsed, upstreamURL)
-	if opts.allowPrivate || (target.allowPrivate && (opts.upstream == nil || onOrigin)) {
-		policy = r.privatePolicy
-	}
 	if limit := r.cfg.MaxResponseBytes; opts.maxResponseBytes == 0 || (limit > 0 && limit < opts.maxResponseBytes) {
 		opts.maxResponseBytes = limit
 	}
 	send := &upstreamSend{
 		sendOptions: opts,
+		relay:       r,
 		credential:  target.credential,
-		policy:      policy,
 		transport:   target.transport,
 		onSend:      sync.OnceFunc(func() { r.requestsSent.Add(1) }),
 		onTooLarge: sync.OnceFunc(func() {
@@ -158,13 +158,19 @@ func (r *Relay) forward(
 	if send.transport == nil {
 		send.transport = r.transport
 	}
+	// A provider's private-network allowance covers its registered URLs, not
+	// whatever URL an attempt or a redirect names.
+	onOrigin := sameOrigin(target.base.parsed, upstreamURL)
+	if target.allowPrivate && (opts.upstream == nil || onOrigin) {
+		send.privateOrigin = upstreamURL
+	}
 
 	ctx := send.withHop(in.Context(), upstreamURL, body)
 	if target.credential != nil && !onOrigin {
 		closeBodyQuiet(body.body)
 		return nil, ctx, errCredentialOrigin
 	}
-	addrs, err := r.validateTargetURL(ctx, send, upstreamURL)
+	addrs, err := r.validateTargetURL(ctx, upstreamURL)
 	if err != nil {
 		closeBodyQuiet(body.body)
 		return nil, ctx, err
@@ -190,7 +196,13 @@ func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 func (r *Relay) RoundTripper(provider string, opts AttemptOptions) http.RoundTripper {
 	attempt, optsErr := newAttempt(provider, opts)
 	return roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		if req == nil {
+			return nil, errNoURL
+		}
 		target, err := r.directTarget(provider)
+		if req.URL == nil && opts.UpstreamURL == "" {
+			err = errors.Join(err, errNoURL)
+		}
 		if err = errors.Join(optsErr, err); err != nil {
 			closeBodyQuiet(req.Body)
 			return nil, err

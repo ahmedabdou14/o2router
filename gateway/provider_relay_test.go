@@ -857,4 +857,11 @@ func TestRelayAttemptOptionsShareOneContextKey(t *testing.T) {
 	if got := relayAttemptOptions(bctx); got.MaxResponseBytes != 5 || !ws.HasExpectedBodySHA256(bctx) {
 		t.Fatalf("SetExpectedBodySHA256 left %+v", got)
 	}
+
+	var none context.Context
+	SetRelayAttemptOptions(nil, RelayAttemptOptions{MaxResponseBytes: 5})
+	SetExpectedBodySHA256(nil, digest)
+	if got := relayAttemptOptions(none); got.MaxResponseBytes != 0 {
+		t.Fatalf("nil context carries %+v", got)
+	}
 }
