@@ -45,7 +45,7 @@ The minute window is 61 one-second buckets. A bucket stays visible while its age
 
 The burst window is the newest 11 of those seconds (age less than 11). Its ceiling is `requests_per_minute * 11 / 61`, and at least 1 when the minute cap is positive. A caller cannot spend the whole minute quota inside 11 seconds. Both windows are configurable. The burst must be a whole number of seconds and shorter than the rolling window, which itself is at most 5 minutes.
 
-The memory store uses the same buckets when `rolling.enabled` is set. Postgres always uses them. Fixed one-minute buckets stay the memory and Valkey default so existing rules keep their current behavior.
+The memory and Valkey stores use the same buckets when `rolling.enabled` is set, and Valkey also supports `priority.enabled` and idempotent `Release` through single-slot Lua scripts (`admit_rolling.lua`, `finish_rolling.lua`, `rollback_rolling.lua`, and `refresh_rolling.lua`). Postgres always uses rolling windows. Fixed one-minute buckets stay the memory and Valkey default so existing rules keep their current behavior.
 
 ### Priority floors
 
@@ -53,7 +53,7 @@ The memory store uses the same buckets when `rolling.enabled` is set. Postgres a
 
 ### AIMD
 
-`pressure.enabled` is off until set. After an upstream `429` that this plugin did not generate, the headroom for that provider and model is halved, to a floor of 0.25, and it does not halve again for 10 seconds. Each clean minute adds 0.05, up to 1. The factor is thousandths, so 0.5, 0.25, and 0.05 stay exact. Admission multiplies `requests_per_minute`, `tokens_per_minute`, and `max_in_flight` by that factor and keeps at least 1. Budgets and long-window quotas are not scaled. With Postgres, the factor is a row locked per provider and model, so replicas share one multiplier. The status snapshot reports the multiplier, the latest rolling utilization, and the shed counter. It does not include DSNs, passwords, or tenant identifiers.
+`pressure.enabled` is off until set. After an upstream `429` that this plugin did not generate, the headroom for that provider and model is halved, to a floor of 0.25, and it does not halve again for 10 seconds. Each clean minute adds 0.05, up to 1. The factor is thousandths, so 0.5, 0.25, and 0.05 stay exact. Admission multiplies `requests_per_minute`, `tokens_per_minute`, and `max_in_flight` by that factor and keeps at least 1. Budgets and long-window quotas are not scaled. With Postgres (a locked row per provider and model) or Valkey (`pressure.lua` keyed per `{provider:model}`), replicas share one multiplier. The status snapshot reports the multiplier, the latest rolling utilization, and the shed counter. It does not include DSNs, passwords, or tenant identifiers.
 
 Cluster readiness treats `backend: postgres` as distributed, including its budgets, and reports it degraded while Postgres cannot be reached. That matches Valkey.
 

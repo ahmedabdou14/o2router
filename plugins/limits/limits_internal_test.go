@@ -223,6 +223,9 @@ func (c *controllableScripter) evalScript(ctx context.Context, sha string, keys 
 		case c.finishOKCh <- call:
 		default:
 		}
+	case refreshScr.Hash(), refreshRollingScr.Hash():
+		// A live lease renews one member. Zero would drop it from the open set.
+		cmd.SetVal(int64(1))
 	default:
 		cmd.SetVal(int64(0))
 	}

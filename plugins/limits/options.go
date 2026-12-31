@@ -154,9 +154,6 @@ func validateBackend(cfg Config, backend string) error {
 		if hasPG {
 			return errors.New("limits: postgres.dsn and valkey_url are mutually exclusive")
 		}
-		if cfg.rollingCfg().Enabled || cfg.priorityCfg().Enabled {
-			return errors.New("limits: rolling and priority require backend memory or postgres")
-		}
 	}
 	return nil
 }
@@ -408,5 +405,20 @@ func postgresOptions(cfg Config) PostgresOptions {
 		QueryTimeout: cfg.Timeout, Schema: pg.Schema, TablePrefix: pg.TablePrefix,
 		Lease: cfg.Lease, MaxHold: cfg.MaxHold, Span: span, Burst: burst, FailMode: cfg.FailMode,
 		PriorityOn: cfg.priorityCfg().Enabled, AIMD: aimdFrom(fillPressure(cfg.pressureCfg())),
+	}
+}
+
+func valkeyOptions(cfg Config, window, lease, maxHold time.Duration) ValkeyOptions {
+	return ValkeyOptions{
+		Timeout:     cfg.Timeout,
+		Lease:       lease,
+		Window:      window,
+		MaxHold:     maxHold,
+		FailMode:    cfg.FailMode,
+		Rolling:     cfg.rollingCfg().Enabled,
+		RollingSpan: cfg.rollingCfg().Window,
+		BurstSpan:   cfg.rollingCfg().BurstWindow,
+		PriorityOn:  cfg.priorityCfg().Enabled,
+		AIMD:        aimdFrom(fillPressure(cfg.pressureCfg())),
 	}
 }

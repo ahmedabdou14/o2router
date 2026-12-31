@@ -26,9 +26,9 @@ Give each virtual key a rate limit and a monthly budget. This example uses local
 | `backend` | `memory` | `memory`, `valkey`, or `postgres`. Setting only `valkey_url` selects `valkey`. Setting only `postgres.dsn` selects `postgres`. The two stores cannot both be set. |
 | `fail_mode` | `fail_open` | What happens while Valkey or Postgres is unreachable: `fail_open` admits, `fail_closed` answers `503`, `local_fallback` enforces the rules per process. |
 | `postgres.dsn` | none | Postgres connection string for `backend: postgres`. Use a whole-value `env.*` reference. It is never logged or returned by status. |
-| `rolling.enabled` | off | Count per-minute limits in 1 second buckets over 61 seconds, with an 11 second burst ceiling, on the memory store. Postgres always uses those windows. |
+| `rolling.enabled` | off | Count per-minute limits in 1 second buckets over 61 seconds, with an 11 second burst ceiling, on the memory and valkey stores. Postgres always uses those windows. |
 | `priority.enabled` | off | Reserve `reserved_floor_percent` (default 30) for the protected tier. Other tiers shed with `429` when utilization crosses `shed_above`. The tier is the `X-O2-Priority` header, or the `o2_priority` extra parameter. |
-| `pressure.enabled` | off | Halve admission headroom for a provider and model after an upstream `429`, then add it back after quiet minutes. |
+| `pressure.enabled` | off | Halve admission headroom for a provider and model after an upstream `429`, then add it back after quiet minutes. Shared across replicas on Valkey and Postgres. |
 | `rules[]` | none | One entry per `scope` (`vk`, `team`, `customer`, `user`, `global`) with `requests_per_minute`, `tokens_per_minute`, `max_in_flight`, `quotas` and `budgets`. Zero or unset means no limit. |
 | `rules[].quotas[]` | none | `window` plus `max_requests` or `max_tokens`, each up to 2^53. |
 | `rules[].budgets[]` | none | `window`, `limit_usd` (from `0.000001`) and optional `alert_thresholds`, fractions between 0 and 1. |
