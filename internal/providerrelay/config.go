@@ -62,10 +62,14 @@ var (
 	ErrTooManyAttempts = errors.New("providerrelay: active attempt limit reached")
 	// ErrInvalidDigest is returned when an expected body SHA-256 hex digest is malformed.
 	ErrInvalidDigest = errors.New("providerrelay: expected body sha256 must be 64 hex characters")
+	// ErrInvalidOptions is returned when other AttemptOptions are malformed.
+	ErrInvalidOptions = errors.New("providerrelay: invalid attempt options")
 	// ErrDuplicateDial is returned if net/http attempts more than one upstream dial per hop.
 	ErrDuplicateDial = errors.New("providerrelay: duplicate upstream dial blocked")
 	// ErrRedirectBlocked is returned when an upstream redirect is disallowed by policy.
 	ErrRedirectBlocked = errors.New("providerrelay: upstream redirect blocked")
+
+	errCredentialOrigin = errors.New("providerrelay: provider credential cannot be sent to another origin")
 )
 
 // Config configures a loopback provider send-boundary Relay.
@@ -77,6 +81,8 @@ type Config struct {
 	DenyCIDRs             []string
 	MaxRedirects          int
 	MaxBodyBytes          int64
+	MaxResponseBytes      int64 // 0 means unlimited.
+	RequireAttempt        bool  // Refuse the per-provider process token.
 	AttemptTTL            time.Duration
 	MaxActiveAttempts     int
 	DialTimeout           time.Duration
@@ -100,6 +106,9 @@ type ProviderOptions struct {
 	CACertPEM                 string
 	ResponseHeaderTimeout     time.Duration
 	DisableDuplicatePOSTCheck bool
+	// AllowPrivate admits private addresses for this provider's registered URLs.
+	// DenyCIDRs, link-local and metadata addresses stay blocked.
+	AllowPrivate bool
 }
 
 // ProviderRegistration is returned by SetProvider with the loopback base URL
@@ -116,6 +125,28 @@ type AttemptOptions struct {
 	// SHA-256 digest before any upstream dial occurs. Intended for single-send
 	// requests rather than multi-step operations or payload-mutating retries.
 	ExpectedBodySHA256 string
+
+	// MaxResponseBytes tightens Config.MaxResponseBytes and can never raise it.
+	// 0 inherits it.
+	MaxResponseBytes int64
+
+	// UpstreamURL replaces the provider's URL, path and query included. A
+	// configured provider credential still only goes to the provider's origin.
+	UpstreamURL string
+	// AllowPrivate admits private addresses. DenyCIDRs, link-local and metadata
+	// addresses stay blocked.
+	AllowPrivate bool
+	// AllowHTTP admits plain HTTP to an UpstreamURL that resolves only to
+	// private addresses. AllowPrivate must still admit those.
+	AllowHTTP bool
+
+	// WrapTransport decorates the transport of each redirect hop, after its
+	// egress checks. The request it sees is final and may carry the provider
+	// credential. Check its URL before adding a secret: a redirect can leave the
+	// first origin. To refuse the send, return a response or an error without
+	// calling the wrapped transport. A second call on one hop fails with
+	// ErrDuplicateDial.
+	WrapTransport func(http.RoundTripper) http.RoundTripper
 }
 
 // Status is a secret-free snapshot exposed on /api/o2router/status.
@@ -131,6 +162,7 @@ type Status struct {
 	RedirectsBlocked  int64    `json:"redirects_blocked"`
 	DigestMismatches  int64    `json:"digest_mismatches"`
 	AuthRejected      int64    `json:"auth_rejected"`
+	ResponsesTooLarge uint64   `json:"responses_too_large"`
 }
 
 // ValidateConfig checks cfg and returns a normalized copy with defaults applied.
@@ -169,6 +201,9 @@ func validateLimitsConfig(cfg *Config) error {
 	}
 	if cfg.MaxBodyBytes == 0 {
 		cfg.MaxBodyBytes = defaultMaxBodyBytes
+	}
+	if cfg.MaxResponseBytes < 0 {
+		return errors.New("providerrelay: max_response_bytes must not be negative")
 	}
 	if cfg.MaxActiveAttempts < 0 {
 		return errors.New("providerrelay: max_active_attempts must not be negative")

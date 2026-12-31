@@ -839,3 +839,22 @@ func TestFindForbiddenRelayWrite(t *testing.T) {
 		})
 	}
 }
+
+func TestRelayAttemptOptionsShareOneContextKey(t *testing.T) {
+	t.Parallel()
+	digest := strings.Repeat("a", 64)
+	ctx := WithExpectedBodySHA256(WithRelayAttemptOptions(t.Context(), RelayAttemptOptions{MaxResponseBytes: 5}), digest)
+	bctx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
+	ws := &webSearchRuntime{}
+	if got := relayAttemptOptions(bctx); got.MaxResponseBytes != 5 || got.ExpectedBodySHA256 != digest || !ws.HasExpectedBodySHA256(bctx) {
+		t.Fatalf("options = %+v, websearch sees a digest %v", got, ws.HasExpectedBodySHA256(bctx))
+	}
+	SetRelayAttemptOptions(bctx, RelayAttemptOptions{MaxResponseBytes: 5})
+	if ws.HasExpectedBodySHA256(bctx) {
+		t.Fatal("websearch still sees a digest after the options were replaced")
+	}
+	SetExpectedBodySHA256(bctx, digest)
+	if got := relayAttemptOptions(bctx); got.MaxResponseBytes != 5 || !ws.HasExpectedBodySHA256(bctx) {
+		t.Fatalf("SetExpectedBodySHA256 left %+v", got)
+	}
+}

@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -48,6 +49,8 @@ type ProviderRelayConfig struct {
 	DenyCIDRs             []string                             `json:"deny_cidrs,omitempty" yaml:"deny_cidrs,omitempty"`
 	MaxRedirects          int                                  `json:"max_redirects,omitempty" yaml:"max_redirects,omitempty"`
 	MaxBodyBytes          int64                                `json:"max_body_bytes,omitempty" yaml:"max_body_bytes,omitempty"`
+	MaxResponseBytes      int64                                `json:"max_response_bytes,omitempty" yaml:"max_response_bytes,omitempty"`
+	RequireAttempt        bool                                 `json:"require_attempt,omitempty" yaml:"require_attempt,omitempty"`
 	AttemptTTL            time.Duration                        `json:"attempt_ttl,omitempty" yaml:"attempt_ttl,omitempty"`
 	MaxActiveAttempts     int                                  `json:"max_active_attempts,omitempty" yaml:"max_active_attempts,omitempty"`
 	DialTimeout           time.Duration                        `json:"dial_timeout,omitempty" yaml:"dial_timeout,omitempty"`
@@ -78,23 +81,62 @@ func WithProviderRelay(cfg ProviderRelayConfig) Option {
 	}
 }
 
-type expectedBodySHA256Key struct{}
+// RelayAttemptOptions sets the provider_relay limits, target and transport of
+// one provider attempt.
+type RelayAttemptOptions = providerrelay.AttemptOptions
 
-// WithExpectedBodySHA256 attaches an expected 64-character hex SHA-256 request
-// body digest to ctx. When provider_relay is enabled, the relay verifies the
-// outgoing provider HTTP request body against this digest before dialing.
-func WithExpectedBodySHA256(ctx context.Context, sha256Hex string) context.Context {
-	return context.WithValue(ctx, expectedBodySHA256Key{}, strings.TrimSpace(sha256Hex))
+type relayAttemptOptionsKey struct{}
+
+func relayAttemptOptions(ctx context.Context) RelayAttemptOptions {
+	opts, _ := ctx.Value(relayAttemptOptionsKey{}).(RelayAttemptOptions)
+	return opts
 }
 
-// SetExpectedBodySHA256 attaches an expected 64-character hex SHA-256 request
-// body digest to a BifrostContext from a PreLLMHook running before the provider
-// relay plugin.
+// WithRelayAttemptOptions applies opts to every relayed attempt under ctx,
+// fallbacks included. To vary them by attempt, call SetRelayAttemptOptions from
+// a PreLLMHook that runs before the provider relay plugin.
+func WithRelayAttemptOptions(ctx context.Context, opts RelayAttemptOptions) context.Context {
+	return context.WithValue(ctx, relayAttemptOptionsKey{}, opts)
+}
+
+// SetRelayAttemptOptions is WithRelayAttemptOptions for a BifrostContext.
+func SetRelayAttemptOptions(ctx *schemas.BifrostContext, opts RelayAttemptOptions) {
+	ctx.SetValue(relayAttemptOptionsKey{}, opts)
+}
+
+// WithExpectedBodySHA256 sets only RelayAttemptOptions.ExpectedBodySHA256.
+func WithExpectedBodySHA256(ctx context.Context, sha256Hex string) context.Context {
+	opts := relayAttemptOptions(ctx)
+	opts.ExpectedBodySHA256 = sha256Hex
+	return WithRelayAttemptOptions(ctx, opts)
+}
+
+// SetExpectedBodySHA256 is WithExpectedBodySHA256 for a BifrostContext.
 func SetExpectedBodySHA256(ctx *schemas.BifrostContext, sha256Hex string) {
-	if ctx == nil {
-		return
+	opts := relayAttemptOptions(ctx)
+	opts.ExpectedBodySHA256 = sha256Hex
+	SetRelayAttemptOptions(ctx, opts)
+}
+
+// RelayBodyDigest returns the SHA-256 of the whole provider request body to a
+// RelayAttemptOptions.WrapTransport transport. It reports false when the relay
+// streams the body without hashing all of it.
+func RelayBodyDigest(ctx context.Context) ([sha256.Size]byte, bool) {
+	return providerrelay.BodyDigest(ctx)
+}
+
+// RelayRoundTripper sends requests that do not go through Bifrost under the
+// provider_relay egress policy, limits and opts. The target is the request URL
+// unless opts.UpstreamURL replaces it. A named provider must be relayed and lends
+// its CA bundle and timeout, plus its credential and private-network allowance on
+// its own origin. An empty provider lends nothing. Call it after Bootstrap: every
+// send fails when provider_relay is off or closed.
+func (g *Gateway) RelayRoundTripper(provider string, opts RelayAttemptOptions) http.RoundTripper {
+	var relay *providerrelay.Relay
+	if g.providerRelay != nil {
+		relay = g.providerRelay.relay
 	}
-	ctx.SetValue(expectedBodySHA256Key{}, strings.TrimSpace(sha256Hex))
+	return relay.RoundTripper(provider, opts)
 }
 
 func cloneProviderRelayConfig(cfg ProviderRelayConfig) ProviderRelayConfig {
@@ -170,6 +212,8 @@ func toRelayConfig(cfg ProviderRelayConfig, eg egress.Options, log *slog.Logger)
 		DenyCIDRs:             cfg.DenyCIDRs,
 		MaxRedirects:          cfg.MaxRedirects,
 		MaxBodyBytes:          cfg.MaxBodyBytes,
+		MaxResponseBytes:      cfg.MaxResponseBytes,
+		RequireAttempt:        cfg.RequireAttempt,
 		AttemptTTL:            cfg.AttemptTTL,
 		MaxActiveAttempts:     cfg.MaxActiveAttempts,
 		DialTimeout:           cfg.DialTimeout,
@@ -736,9 +780,11 @@ func (rt *providerRelayRuntime) buildProviderOptions(
 		CACertPEM:                 caCertPEM,
 		DisableDuplicatePOSTCheck: baseType == schemas.Runware,
 	}
-	if rt.cfg.ResponseHeaderTimeout == 0 && rec.Config.NetworkConfig != nil &&
-		rec.Config.NetworkConfig.DefaultRequestTimeoutInSeconds > 0 {
-		opts.ResponseHeaderTimeout = time.Duration(rec.Config.NetworkConfig.DefaultRequestTimeoutInSeconds) * time.Second
+	if nc := rec.Config.NetworkConfig; nc != nil {
+		opts.AllowPrivate = nc.AllowPrivateNetwork
+		if rt.cfg.ResponseHeaderTimeout == 0 && nc.DefaultRequestTimeoutInSeconds > 0 {
+			opts.ResponseHeaderTimeout = time.Duration(nc.DefaultRequestTimeoutInSeconds) * time.Second
+		}
 	}
 	return opts
 }
@@ -963,14 +1009,14 @@ func (p *providerRelayPlugin) PreLLMHook(
 		return req, sc, nil
 	}
 
-	expectedDigest, _ := ctx.Value(expectedBodySHA256Key{}).(string)
-	attempt, err := p.relay.BeginAttempt(name, providerrelay.AttemptOptions{
-		ExpectedBodySHA256: expectedDigest,
-	})
+	attempt, err := p.relay.BeginAttempt(name, relayAttemptOptions(ctx))
 	if err != nil {
 		setExtraRelayToken(ctx, "")
 		if errors.Is(err, providerrelay.ErrInvalidDigest) {
 			return req, relayShortCircuit(http.StatusBadRequest, "invalid_body_digest", err.Error()), nil
+		}
+		if errors.Is(err, providerrelay.ErrInvalidOptions) {
+			return req, relayShortCircuit(http.StatusBadRequest, "invalid_relay_options", err.Error()), nil
 		}
 		return req, relayShortCircuit(http.StatusServiceUnavailable, "provider_relay_unavailable", "provider send relay unavailable"), nil
 	}

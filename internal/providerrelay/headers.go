@@ -15,26 +15,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"golang.org/x/net/idna"
 
 	"github.com/ahmedabdou14/o2router/internal/egress"
 )
-
-type dialGuardKey struct{}
-
-func withDialGuard(ctx context.Context) context.Context {
-	return context.WithValue(ctx, dialGuardKey{}, &atomic.Bool{})
-}
-
-func dialGuardFromContext(ctx context.Context) *atomic.Bool {
-	if ctx == nil {
-		return nil
-	}
-	guard, _ := ctx.Value(dialGuardKey{}).(*atomic.Bool)
-	return guard
-}
 
 type pinnedDNSKey struct{}
 

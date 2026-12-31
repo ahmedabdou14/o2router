@@ -661,8 +661,7 @@ func (ws *webSearchRuntime) HasExpectedBodySHA256(ctx *schemas.BifrostContext) b
 	if ctx == nil {
 		return false
 	}
-	digest, _ := ctx.Value(expectedBodySHA256Key{}).(string)
-	return digest != ""
+	return strings.TrimSpace(relayAttemptOptions(ctx).ExpectedBodySHA256) != ""
 }
 
 func (ws *webSearchRuntime) HasCodeModeMCPClients() bool {
