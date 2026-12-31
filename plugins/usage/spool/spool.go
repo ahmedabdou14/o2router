@@ -407,17 +407,18 @@ func countAndSum(rows *sql.Rows, err error) (n, sum int64, _ error) {
 
 type sqliteConnector struct{ dsn string }
 
-var spoolDriver = &sqlite3.SQLiteDriver{
-	ConnectHook: func(c *sqlite3.SQLiteConn) error {
-		_, err := c.Exec(fmt.Sprintf("PRAGMA journal_size_limit = %d", walLimit), nil)
-		return err
-	},
+// Connect avoids sqlite3.SQLiteConn methods, which cgo-free builds lack.
+func (c sqliteConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.Driver().Open(c.dsn)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = conn.(driver.ExecerContext).ExecContext(ctx, fmt.Sprintf("PRAGMA journal_size_limit = %d", walLimit), nil); err != nil { //nolint:errcheck,forcetypeassert // The cgo driver is the only one that opens, and its connections implement it.
+		return nil, errors.Join(err, conn.Close())
+	}
+	return conn, nil
 }
-
-func (c sqliteConnector) Connect(context.Context) (driver.Conn, error) {
-	return spoolDriver.Open(c.dsn)
-}
-func (c sqliteConnector) Driver() driver.Driver { return spoolDriver }
+func (sqliteConnector) Driver() driver.Driver { return &sqlite3.SQLiteDriver{} }
 
 func createSQLite(ctx context.Context, path string) (*sql.DB, error) {
 	if err := rejectSymlinks(path); err != nil {
