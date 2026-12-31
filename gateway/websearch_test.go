@@ -7,6 +7,7 @@ import (
 	"net"
 	"testing"
 
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
@@ -244,7 +245,8 @@ func TestWebSearchLiveStoreAndAdminGuards(t *testing.T) {
 func TestRetryRestoreTracerRestoresOnConvertorSpan(t *testing.T) {
 	t.Parallel()
 
-	inner := tracing.NewTracer(nil, nil, nil)
+	inner := tracing.NewTracer(nil, nil, bifrost.NewNoOpLogger())
+	t.Cleanup(inner.Stop)
 	tr := &retryRestoreTracer{Tracer: inner}
 
 	extra := map[string]any{}
